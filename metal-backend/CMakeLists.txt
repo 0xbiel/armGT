@@ -22,6 +22,14 @@ configure_file(src/metal_metalfx_flow_source.h.in generated/metal_metalfx_flow_s
 
 add_library(armgt_metal_backend STATIC
     src/metal_backend.mm
+    src/metal_direct.mm
+    src/metal_direct_compute.cpp
+    src/metal_direct_geometry.cpp
+    src/metal_direct_link.cpp
+    src/metal_direct_images.cpp
+    src/metal_direct_preflight.cpp
+    src/metal_direct_image_view.mm
+    src/metal_direct_signal.mm
     src/metal_color_attachment.cpp
     src/metal_color_reinterpret.mm
     src/metal_color_surface.cpp
@@ -115,6 +123,7 @@ target_link_libraries(armgt_metal_backend
     PUBLIC
         armgt_daemon_core
     PRIVATE
+        armgt_direct
         ${ARMGT_SPIRV_CROSS_LIBS}
         ${ARMGT_SPIRV_TOOLS_LIBS}
         compression

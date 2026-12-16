@@ -1,4 +1,10 @@
 #include "metal_raster_pipeline.h"
+#include "metal_direct.h"
+#include "metal_direct_link.h"
+#include "metal_direct_ui.h"
+#include "metal_direct_eqaa.h"
+#include "metal_direct_vertex_cache.h"
+#include "metal_direct_vertex_stage.h"
 #include "metal_pixel_sampling.h"
 #include "metal_fragment_direct.h"
 #include "metal_fragment_partners.h"
@@ -646,6 +652,209 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Create(
                  sample_count, archives, std::nullopt);
 }
 
+// Every projected channel must be present in the compiled fragment and
+// backed by the same typed layout on cache hits and on fresh builds.
+static bool DirectFloatLayout(const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors) {
+    const auto& link = *fragment.link;
+    const auto& io = link.io;
+    if (link.raster_samples != 1 || link.rg_zero_alpha || io.z_export_format ||
+        io.depth_shader_control != 0x10 || io.target_mask != io.shader_mask ||
+        (link.raw_colors[0] != 15 && link.raw_colors[0] != 255 && link.raw_colors[0] != 65535) ||
+        link.raw_colors[1] != io.shader_mask || link.raw_colors[2] != io.spi_color_format ||
+        (io.target_mask & link.raw_colors[0]) != io.target_mask ||
+        !std::holds_alternative<MetalDirectAir>(fragment.code)) return false;
+    const auto out = fragment.Outputs();
+    const unsigned count = out == 15 ? 4 : out == 3 ? 2 : out == 1 ? 1 : 0;
+    if (!count || (count == 4 && (io.target_mask != 0x1337 || io.spi_color_format != 0x4444)) ||
+        (count == 2 && ((io.target_mask != 0xff && io.target_mask != 0x71) || io.spi_color_format != 0x44)) ||
+        (count == 1 && (io.target_mask > 7 || (io.spi_color_format != 4 &&
+                                              !(io.target_mask == 1 && io.spi_color_format == 1))))) return false;
+    MetalRasterColorLayout expected{};
+    unsigned reverse = 0;
+    for (unsigned i = count; i < link.float_info.size(); ++i)
+        if (link.float_info[i]) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto info = link.float_info[i];
+        const auto mask = (io.target_mask >> (4 * i)) & 15;
+        const auto blend = colors[i].state.blend;
+        if ((blend & (1u << 30)) || io.targets[i] != direct::IoTarget::Float ||
+            !metal::DirectFloatChannels(info, mask)) return false;
+        MTLPixelFormat format;
+        switch (info) {
+        case 0x40708: format = MTLPixelFormatR16Float; break;
+        case 0x40710: format = MTLPixelFormatR32Float; break;
+        case 0x40714: format = MTLPixelFormatRG16Float; break;
+        case 0x40718: case 0x42718: case 0x4171c: format = MTLPixelFormatRG11B10Float; break;
+        case 0x41730: reverse |= 1u << i; [[fallthrough]];
+        case 0x40730: format = MTLPixelFormatRGBA16Float; break;
+        default: return false;
+        }
+        expected[i] = {format, {blend, info & 0x187cu, mask}};
+    }
+    return colors == expected && reverse == (fragment.info ? fragment.info->reversed_float_targets : 0);
+}
+
+// Check both cache admission and isolated PSO construction. In particular,
+// never widen an RGB-only guest write to RGBA on the native attachment.
+bool DirectPrimaryWriteMask(const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors,
+                            bool native_vertex) {
+    const auto* link = fragment.link.get();
+    if (link && link->io.samples != 1 && link->raster_samples != 2) return false;
+    if (fragment.info && fragment.info->abgr_source_alpha &&
+        (!native_vertex || !link || link->raster_samples != 2)) return false;
+    if (fragment.info && fragment.info->abgr_source_factors &&
+        (!native_vertex || !link || link->raster_samples != 1 ||
+         colors[0].format != MTLPixelFormatRGBA8Unorm || colors[0].state.info != 0x9028 ||
+         colors[0].state.write_mask != 15 ||
+         (colors[0].state.blend != 0x65010504 && colors[0].state.blend != 0x64000401))) return false;
+    if (link && link->float_info[0]) return native_vertex && DirectFloatLayout(fragment, colors);
+    if (fragment.Outputs() == 15 || (fragment.info && fragment.info->reversed_float_targets)) return false;
+    const auto mask = colors[0].state.write_mask;
+    if (mask != 7 && (!link || link->io.target_mask != 7)) return mask == 15;
+    MetalRasterColorLayout expected{};
+    const auto blend = colors[0].state.blend;
+    expected[0] = {MTLPixelFormatRGBA16Float, {blend, 0x30, 7}};
+    return native_vertex && link && colors == expected && !(blend & (1u << 30)) &&
+        fragment.Outputs() == 1 && std::holds_alternative<MetalDirectAir>(fragment.code) &&
+        link->raster_samples == 1 && !link->rg_zero_alpha &&
+        (link->raw_colors == std::array{0x77777777u, 15u, 4u} ||
+         (link->raw_colors == std::array{7u, 15u, 4u} && !link->vs_output_control &&
+          link->io.fused_interpolation_only && link->io.num_interp == 2 &&
+          !link->io.input_cntl[0] && link->io.input_cntl[1] == 1 &&
+          metal::DirectRgbPolygonProfile(link->resources, blend))) &&
+        link->io.target_mask == 7 && link->io.shader_mask == 15 && link->io.spi_color_format == 4 &&
+        link->io.assembly == direct::TriangleAssembly::Fan && !link->io.triplet &&
+        link->io.input_addr == 1 && link->io.input_ena == 1 && !link->io.baryc &&
+        !link->io.z_export_format && link->io.depth_shader_control == 0x10;
+}
+
+bool DirectEqaaPipeline(const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors,
+                        MTLPixelFormat depth, bool stencil) {
+    MetalRasterColorLayout expected{};
+    if (!fragment.Outputs()) {
+        const auto* link = fragment.link.get();
+        return link && link->raster_samples == 2 && colors == expected &&
+            depth == MTLPixelFormatDepth32Float && !stencil && fragment.info &&
+            fragment.info->raster_depth_only && !fragment.info->writes_depth &&
+            !fragment.info->abgr_source_alpha && std::holds_alternative<MetalDirectAir>(fragment.code) &&
+            !link->rg_zero_alpha && !link->vertex_layer && link->raw_colors == std::array{0u,15u,4u} &&
+            !link->io.target_mask && link->io.shader_mask == 15 && link->io.spi_color_format == 4 &&
+            link->io.assembly == direct::TriangleAssembly::Strip && link->io.input_addr == 2 &&
+            link->io.input_ena == 2 && !link->io.triplet && !link->io.baryc &&
+            !link->io.z_export_format && link->io.depth_shader_control == 0x50 &&
+            metal::DirectEqaaEnabled() && metal::DirectEqaaBlendEnabled() && metal::DirectEqaaDepthEnabled();
+    }
+    if (const auto* link = fragment.link.get(); link && link->io.samples != 1) {
+        const auto blend = colors[0].state.blend;
+        expected[0] = {MTLPixelFormatRGBA8Unorm, {blend, 0x9028, 15}};
+        return link->raster_samples == 2 && colors == expected && depth == MTLPixelFormatInvalid && !stencil &&
+            fragment.Outputs() == 1 && std::holds_alternative<MetalDirectAir>(fragment.code) &&
+            (!fragment.info || (!fragment.info->abgr_source_alpha && !fragment.info->writes_depth &&
+                !fragment.info->may_discard)) && !link->rg_zero_alpha && !link->vertex_layer &&
+            link->raw_colors == std::array{link->raw_colors[0] == 15 ? 15u : ~0u, 15u, 4u} &&
+            !link->vs_output_control && link->io.SupportedSampleRate() &&
+            metal::DirectEqaaSampleProfile(link->resources, blend);
+    }
+    const bool reverse = fragment.info && fragment.info->abgr_source_alpha;
+    if (reverse && (!metal::DirectEqaaEnabled() || !metal::DirectEqaaBlendEnabled())) return false;
+    expected[0] = {MTLPixelFormatRGBA8Unorm, reverse ? MetalColorPipelineState{0x65000504, 0x9028, 15}
+                                                     : MetalColorPipelineState{0x65010504, 0x8028, 15}};
+    const auto* link = fragment.link.get();
+    const auto raw = reverse ? std::array{link && link->raw_colors[0] == 15 ? 15u : ~0u, 15u, 4u}
+                             : std::array{15u, 0x3fu, 0x44u};
+    return link && link->raster_samples == 2 && colors == expected && fragment.Outputs() == 1 &&
+        std::holds_alternative<MetalDirectAir>(fragment.code) && !link->rg_zero_alpha &&
+        link->raw_colors == raw && link->io.target_mask == 15 && link->io.shader_mask == 15 &&
+        link->io.spi_color_format == 4 && link->io.input_addr == 2 &&
+        link->io.input_ena == 2 && !link->io.triplet && !link->io.baryc &&
+        !link->io.z_export_format && link->io.depth_shader_control == 0x50;
+}
+
+std::optional<MetalRasterPipeline> MetalRasterPipeline::CreateDirect(
+    id<MTLDevice> device, std::span<const std::uint32_t> vertex_spirv, bool flip,
+    MetalDirectFragment fragment, const MetalRasterColorLayout& layout, MTLPixelFormat depth,
+    bool stencil, MetalFunctionCache& isolated_functions, std::string& error,
+    const MetalDirectAir* native_vertex, const metal::DirectVertexLoad* vertex_load) {
+    const auto samples = fragment.link ? fragment.link->raster_samples : 1;
+    if (samples != 1 && (!native_vertex || !DirectEqaaPipeline(fragment, layout, depth, stencil))) {
+        error = "Unsupported Direct multisample layout";
+        return std::nullopt;
+    }
+    const auto outputs = fragment.Outputs();
+    const bool writes_depth = fragment.info && fragment.info->writes_depth;
+    const bool raster_depth = fragment.info && fragment.info->raster_depth_only;
+    const bool depth_only = outputs == 0 && (writes_depth || raster_depth);
+    const auto* io = fragment.link ? &fragment.link->io : nullptr;
+    if ((writes_depth || raster_depth) && (!native_vertex || !io || depth == MTLPixelFormatInvalid ||
+        !std::holds_alternative<MetalDirectAir>(fragment.code) ||
+        (raster_depth ? writes_depth || outputs || !direct::IsRasterDepthOnly(
+            io->z_export_format, io->depth_shader_control, io->target_mask)
+         : depth_only ? io->target_mask || !direct::IsGreaterDepthExport(io->z_export_format, io->depth_shader_control)
+                    : outputs != 3 || !direct::IsLessDepthExport(io->z_export_format, io->depth_shader_control)))) {
+        error = "Unsupported Direct depth export";
+        return std::nullopt;
+    }
+    if (!device || vertex_spirv.empty() != bool(native_vertex) || (vertex_load && !native_vertex) ||
+        !fragment.Valid() || (!depth_only && outputs != 1u && outputs != 3u && outputs != 15u) ||
+        (!depth_only && (layout[0].format == MTLPixelFormatInvalid ||
+                         !DirectPrimaryWriteMask(fragment, layout, native_vertex != nullptr) ||
+                         NeedsReversedAlphaFetch(layout[0].state.info, layout[0].state.blend))) ||
+        (outputs == 3u && (layout[1].format == MTLPixelFormatInvalid ||
+                           ((!fragment.link || !fragment.link->float_info[0]) && layout[1].state.write_mask != 3) ||
+                           NeedsReversedAlphaFetch(layout[1].state.info, layout[1].state.blend))) ||
+        std::ranges::any_of(layout.begin() + (depth_only ? 0 : outputs == 15u ? 4 : outputs == 3u ? 2 : 1), layout.end(),
+            [](const auto& slot) { return slot.format != MTLPixelFormatInvalid; })) {
+        error = "Unsupported Direct fragment or attachment layout";
+        return std::nullopt;
+    }
+    std::optional<MetalGuestRasterMslPrograms> guest;
+    id<MTLFunction> vertex = nil, native = nil;
+    if (native_vertex) {
+        if (!metal::DirectVertexMatches(*native_vertex, fragment, flip)) {
+            error = "Direct vertex AIR does not match the linked exports";
+            return std::nullopt;
+        }
+        guest.emplace();
+        if (!PrepareMetalDirectVertexStage(*native_vertex, guest->vertex, error)) return std::nullopt;
+        if (!metal::DirectVertexShape(guest->vertex)) {
+            error = "Unsupported Direct vertex resource layout";
+            return std::nullopt;
+        }
+    } else {
+        guest = PrepareMetalGuestRasterPrograms({vertex_spirv, {}, true, flip}, error);
+        if (!guest) return std::nullopt;
+        if (fragment.link && !metal::VerifyDirectVertex(*fragment.link, guest->vertex.shader, error))
+            return std::nullopt;
+    }
+    guest->fragment.emplace();
+    if (!DescribeMetalDirectFragment(fragment, *guest->fragment, error)) return std::nullopt;
+    if (native_vertex) {
+        const auto* joint = metal::CombineDirectStages()
+            ? std::get_if<MetalDirectAir>(&fragment.code) : nullptr;
+        const auto stages = vertex_load
+            ? vertex_load->GetStages(device,*native_vertex,joint,error)
+            : metal::LoadDirectVertexStages(device,*native_vertex,joint,16u<<20,error);
+        vertex = stages.vertex;
+        native = stages.fragment;
+        if (!vertex) return std::nullopt;
+        if (!native && joint && vertex_load) native = vertex_load->FindFragment(device);
+    }
+    if (auto* msl = std::get_if<MetalMslSource>(&fragment.code)) {
+        guest->fragment->shader = std::move(*msl);
+    } else if (!native) {
+        native = LoadMetalDirectFunction(device, std::get<MetalDirectAir>(fragment.code), error);
+        if (!native) return std::nullopt;
+    }
+    guest->fragment_color_outputs = outputs;
+    guest->fragment_dual_source = fragment.info &&
+                                  (fragment.info->abgr_source_alpha || fragment.info->abgr_source_factors);
+    // No legacy fragment translation, pairing, archive recipe or cached
+    // reflection. Reflect the actual linked pair, including all VS bindings.
+    return Build(device, {.guest_bindings = true}, layout, error, depth,
+                 MTLPrimitiveTopologyClassTriangle, stencil, &isolated_functions, samples,
+                 nullptr, std::move(guest), nullptr, true, native, vertex);
+}
+
 std::optional<MetalRasterPipeline> MetalRasterPipeline::Replay(
     id<MTLDevice> device, const MetalRasterStagePair& stages, const MetalRasterColorLayout& layout,
     std::string& error, MTLPixelFormat depth, MTLPrimitiveTopologyClass topology, bool stencil,
@@ -668,10 +877,16 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
     std::string& error, MTLPixelFormat depth_format, MTLPrimitiveTopologyClass topology_class, bool stencil,
     MetalFunctionCache* functions, NSUInteger sample_count, MetalPipelineArchives* archives,
     std::optional<MetalGuestRasterMslPrograms> guest, MTLRenderPipelineDescriptor* __strong* captured,
-    bool shared_fragment) {
+    bool isolated_fragment, id<MTLFunction> native_fragment, id<MTLFunction> native_vertex) {
     error.clear();
     if (!device) {
         error = "Metal raster pipeline requires a device";
+        return std::nullopt;
+    }
+    if (native_vertex && (!isolated_fragment || !programs.guest_bindings || !guest ||
+        !native_fragment || native_vertex.functionType != MTLFunctionTypeVertex ||
+        native_fragment.functionType != MTLFunctionTypeFragment || archives || captured)) {
+        error = "Invalid isolated Direct vertex and fragment functions";
         return std::nullopt;
     }
     if (![device supportsTextureSampleCount:sample_count]) {
@@ -725,7 +940,7 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                     const char* value = std::getenv("ARMGT_METAL_PIXEL_SAMPLERS");
                     return value && std::strcmp(value, "1") == 0;
                 }();
-                if (!shared_fragment && !pixel_samplers && programs.fragment_lookup &&
+                if (!isolated_fragment && !pixel_samplers && programs.fragment_lookup &&
                     sample_count == 1 && color_mask == 1 && guest->fragment &&
                     guest->fragment_color_outputs == 1 && !guest->fragment_dual_source &&
                     guest->fragment->shader.source.size() >= 35000 && functions &&
@@ -768,7 +983,7 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                     if (result) return result;
                     error.clear();
                 }
-                if (pixel_samplers && !depth_only && sample_count == 1 && guest->fragment &&
+                if (!isolated_fragment && pixel_samplers && !depth_only && sample_count == 1 && guest->fragment &&
                     metal::pixels::Candidate(guest->fragment->shader.source) &&
                     std::ranges::any_of(guest->fragment->resources, [](const auto& binding) {
                         return binding.kind == MetalTessellationResourceKind::PushConstants &&
@@ -788,8 +1003,8 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                         error.clear(); // Preserve normal compile, PSO and reflection fallback.
                     }
                 }
-                vertex_msl = std::move(guest->vertex.shader);
-                if (guest->fragment) fragment_msl = std::move(guest->fragment->shader);
+                if (!native_vertex) vertex_msl = std::move(guest->vertex.shader);
+                if (guest->fragment && !native_fragment) fragment_msl = std::move(guest->fragment->shader);
                 if (depth_only && fragment_msl && DepthOnlyFragmentIsInert(fragment_msl->source)) {
                     fragment_msl.reset();
                     g_depth_only_fragment_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -816,14 +1031,15 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                 return functions ? functions->Get(device, program, stage, error)
                                  : CompileMetalFunction(device, program, stage, error);
             };
-            id<MTLFunction> vertex = compile(*vertex_msl, "Vertex shader");
+            id<MTLFunction> vertex = native_vertex;
+            if (!vertex) vertex = compile(*vertex_msl, "Vertex shader");
             if (!vertex) {
                 return std::nullopt;
             }
-            id<MTLFunction> fragment = nil;
+            id<MTLFunction> fragment = native_fragment;
             if (fragment_msl) {
                 std::optional<metal::FragmentAliasScope> alias;
-                if (!shared_fragment && metal::FragmentAliasWorker::Active() && guest &&
+                if (!isolated_fragment && metal::FragmentAliasWorker::Active() && guest &&
                     guest->fragment && !fetch_alpha) {
                     alias.emplace(*guest->fragment, guest->fragment_color_outputs, guest->fragment_dual_source,
                                   metal::FragmentAliasKind::Raster, &*fragment_msl);
@@ -893,7 +1109,7 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
             std::optional<StageReflectionKey> refl_key;
             std::array<GuestStage, 2> guest_stages;
             bool refl_hit = false;
-            if (guest && !shared_fragment) {
+            if (guest && !isolated_fragment) {
                 refl_key = StageReflectionKey{
                     hash_msl(*vertex_msl),
                     fragment_msl ? hash_msl(*fragment_msl) : 0ull,
@@ -929,8 +1145,19 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                     stage.bindings = std::move(msl.resources);
                     return true;
                 };
+                // A Direct VS has only read-only buffer inputs. Validate actual
+                // Metal accesses as well as the reader's expected bindings.
+                if (native_vertex) {
+                    for (id<MTLBinding> arg in reflection.vertexBindings) {
+                        if (arg.isArgument && arg.isUsed &&
+                            (arg.type != MTLBindingTypeBuffer || arg.access != MTLBindingAccessReadOnly)) {
+                            error = "Unsupported reflected Direct vertex access";
+                            return std::nullopt;
+                        }
+                    }
+                }
                 if (!reflect(guest->vertex, reflection.vertexBindings, guest_stages[0]) ||
-                    (guest->fragment && fragment_msl &&
+                    (guest->fragment && fragment &&
                      !reflect(*guest->fragment, reflection.fragmentBindings, guest_stages[1]))) {
                     return std::nullopt;
                 }

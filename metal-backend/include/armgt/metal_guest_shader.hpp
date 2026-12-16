@@ -91,6 +91,9 @@ static_assert(sizeof(MetalShadGtAuxData) == 80);
 struct MetalGuestShader {
     std::vector<std::uint32_t> code;
     std::uint64_t hash;
+    // The OrbShdr record can be on a different page from the executable words.
+    std::uint64_t record_offset = 0;
+    std::array<std::byte, 28> record{};
 };
 
 inline constexpr std::size_t kMaxMetalGraphicsShaderWords = 0x4000;

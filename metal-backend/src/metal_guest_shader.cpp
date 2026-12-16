@@ -132,6 +132,7 @@ struct ShaderMetadata {
     std::size_t code_bytes;
     std::uint64_t hash;
     std::uint64_t record_offset;
+    std::array<std::byte, kMetadataBytes> record{};
 };
 
 std::optional<ShaderMetadata> DecodeMetadata(const std::uint8_t* record,
@@ -149,7 +150,9 @@ std::optional<ShaderMetadata> DecodeMetadata(const std::uint8_t* record,
 
     std::uint64_t hash;
     std::memcpy(&hash, record + kHashOffset, sizeof(hash));
-    return ShaderMetadata{code_bytes, hash, record_offset};
+    ShaderMetadata result{code_bytes, hash, record_offset};
+    std::memcpy(result.record.data(), record, result.record.size());
+    return result;
 }
 
 std::optional<ShaderMetadata> FindMetadata(const GuestMemoryMap& memory, std::uint64_t address) {
@@ -1251,7 +1254,7 @@ std::optional<MetalGuestShader> ReadMetalGuestShader(const GuestMemoryMap& memor
     }
 
     MetalGuestShader shader{std::vector<std::uint32_t>(metadata->code_bytes / kWordBytes),
-                            metadata->hash};
+                            metadata->hash, metadata->record_offset, metadata->record};
     bool gpu_written = false;
     if (!memory.ReadSubresource(shader_address, shader.code.data(), metadata->code_bytes, &gpu_written) ||
         gpu_written) {

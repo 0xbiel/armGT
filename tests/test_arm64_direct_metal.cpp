@@ -240,11 +240,11 @@ int main(int argc, char** argv) {
         guest_u32[i] = static_cast<std::uint32_t>(0xA5000000u + i);
     }
 
-    // 2. Initialize Metal Backend (ZERO MoltenVK / Vulkan loaded!).
+    // 2. Initialize Direct Metal Backend (ZERO MoltenVK / Vulkan loaded!).
     armgt::MetalBackendConfig cfg{};
     cfg.window_width = 1280;
     cfg.window_height = 720;
-    cfg.window_title = "armGT Metal Backend - Gran Turismo 7 (Zero MoltenVK)";
+    cfg.window_title = "armGT Direct Metal Backend - Gran Turismo 7 (Zero MoltenVK)";
     cfg.game_dir = game_dir;
     cfg.create_window = true;
     cfg.compile_empty_compute = &armgt::CompileMinimalGcnComputeToSpirv;

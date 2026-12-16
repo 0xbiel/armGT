@@ -1,5 +1,6 @@
 #include "armgt/renderer_bridge.hpp"
 #include "armgt/timeline_trace.hpp"
+#include "self_profiler.hpp"
 #ifdef __APPLE__
 #include "launch_services.hpp"
 #endif
@@ -14,7 +15,6 @@
 #include "armgt/metal_graphics_pm4.hpp"
 #ifdef ARMGT_HAS_SHADGT_RECOMPILER
 #include "armgt/live_pad_publisher.hpp"
-#include "self_profiler.hpp"
 #include "armgt/shadgt_metal_graphics.hpp"
 #include "armgt/shadgt_recompiler_bridge.hpp"
 #endif
@@ -34,6 +34,10 @@
 #include <memory>
 #include <string>
 #include <thread>
+
+#if defined(ARMGT_DIRECT_ONLY) && (defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_HAS_SHADGT_RENDERER))
+#error "Direct-only diagnostics must be linked without legacy guest shader compilers"
+#endif
 
 namespace {
 std::atomic<bool> g_stop{false};
@@ -97,7 +101,7 @@ void PrintUsage(const char* prog) {
                  "          [--live-input <command file>] [--capture-every seconds]\n"
                  "          [--max-ops <N>]\n",
                  prog);
-#if defined(ARMGT_HAS_METAL_BACKEND) && defined(ARMGT_HAS_SHADGT_RECOMPILER)
+#if defined(ARMGT_HAS_METAL_BACKEND) && (defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_DIRECT_ONLY))
     std::fprintf(stderr, "          [--metal-native-graphics (experimental, requires --backend metal)]\n");
     std::fprintf(stderr, "          [--native-present-trace <new output path>]\n");
     std::fprintf(stderr, "          [--live-input-only (native Metal, requires --live-input)]\n");
@@ -240,7 +244,7 @@ private:
 } // namespace
 
 int main(int argc, char** argv) {
-#ifdef ARMGT_HAS_METAL_BACKEND
+#if defined(ARMGT_HAS_METAL_BACKEND) && !defined(ARMGT_DIRECT_ONLY)
     if (argc > 1 && std::strcmp(argv[1], "--prepare-shaders") == 0) {
         std::signal(SIGINT, OnSignal);
         std::signal(SIGTERM, OnSignal);
@@ -276,7 +280,7 @@ int main(int argc, char** argv) {
     bool fullscreen = false;
     std::string app_icon_path;
 #endif
-#if defined(ARMGT_HAS_METAL_BACKEND) && defined(ARMGT_HAS_SHADGT_RECOMPILER)
+#if defined(ARMGT_HAS_METAL_BACKEND) && (defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_DIRECT_ONLY))
     bool metal_native_graphics = false;
     bool live_input_only = false;
     std::string native_present_trace_path;
@@ -332,7 +336,7 @@ int main(int argc, char** argv) {
 #endif
         } else if (std::strcmp(argv[i], "--max-ops") == 0 && i + 1 < argc) {
             cfg.max_ops = std::strtoull(argv[++i], nullptr, 10);
-#if defined(ARMGT_HAS_METAL_BACKEND) && defined(ARMGT_HAS_SHADGT_RECOMPILER)
+#if defined(ARMGT_HAS_METAL_BACKEND) && (defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_DIRECT_ONLY))
         } else if (std::strcmp(argv[i], "--metal-native-graphics") == 0) {
             metal_native_graphics = true;
         } else if (std::strcmp(argv[i], "--live-input-only") == 0) {
@@ -358,7 +362,13 @@ int main(int argc, char** argv) {
         }
     }
 
-#if defined(ARMGT_HAS_METAL_BACKEND) && defined(ARMGT_HAS_SHADGT_RECOMPILER)
+#ifdef ARMGT_DIRECT_ONLY
+    if (cfg.backend != "metal" || !metal_native_graphics || live_input_only || !live_input_path.empty()) {
+        std::fprintf(stderr, "[armgt-direct-only] Requires native Metal and host controls\n");
+        return 2;
+    }
+#endif
+#if defined(ARMGT_HAS_METAL_BACKEND) && (defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_DIRECT_ONLY))
     if (metal_native_graphics && cfg.backend != "metal") {
         std::fprintf(stderr, "[armgt-daemon] --metal-native-graphics requires --backend metal\n");
         return 2;
@@ -514,9 +524,11 @@ int main(int argc, char** argv) {
                 return bridge.ProtectAckSeq();
             };
         }
-#ifdef ARMGT_HAS_SHADGT_RECOMPILER
+#if defined(ARMGT_HAS_SHADGT_RECOMPILER) || defined(ARMGT_DIRECT_ONLY)
         mcfg.native_present_trace_path = native_present_trace_path;
+#ifdef ARMGT_HAS_SHADGT_RECOMPILER
         mcfg.compile_empty_compute = &armgt::CompileMinimalGcnComputeToSpirv;
+#endif
         if (metal_native_graphics) {
             // Keep compute results GPU-resident and commit ACE work without CPU waits
             // (the PS4 GFX + ACE model) by default; allow opting out via ARMGT_METAL_ASYNC_COMPUTE=0.
@@ -543,6 +555,19 @@ int main(int argc, char** argv) {
             if (mcfg.async_compute_execution) {
                 std::fprintf(stderr, "[armgt-metal] Async GPU-resident compute enabled\n");
             }
+#ifdef ARMGT_DIRECT_ONLY
+            if (!armgt::MetalDirectAvailable()) {
+                std::fprintf(stderr, "[armgt-direct-only] AIR tools unavailable, stopping\n");
+                return 2;
+            }
+            mcfg.user_dir.clear();
+            mcfg.window_title = "armGT Direct only | Diagnostic preview";
+            mcfg.async_shader_compilation = true;
+            mcfg.compile_graphics_programs.direct_only = true;
+            mcfg.compile_graphics_programs.direct_fragment = &armgt::CompileMetalDirectFragment;
+            std::fprintf(stderr, "[armgt-direct-only] vertex=AIR fragment=AIR legacy_compiler=absent "
+                                 "legacy_cache=off unsupported=skip\n");
+#else
             mcfg.compile_compute_program = &armgt::CompileMetalComputeProgram;
             mcfg.compile_graphics_programs = {
                 &armgt::CompileMetalRasterPrograms, &armgt::CompileMetalPatchPrograms,
@@ -550,6 +575,18 @@ int main(int argc, char** argv) {
             };
             mcfg.compile_graphics_programs.restore_raster = &armgt::RestoreMetalRasterPrograms;
             mcfg.compile_graphics_programs.fragment_transition = &armgt::FindMetalFragmentTransition;
+            const char* direct = std::getenv("ARMGT_DIRECT_SHADERS");
+            if (direct && std::strcmp(direct, "1") == 0) {
+                if (mcfg.async_shader_compilation && armgt::MetalDirectAvailable()) {
+                    mcfg.compile_graphics_programs.direct_fragment = &armgt::CompileMetalDirectFragment;
+                    const auto* vertex = std::getenv("ARMGT_DIRECT_VERTEX");
+                    std::fprintf(stderr, "[armgt-metal] Experimental armGT Direct AIR %s enabled\n",
+                        vertex && std::strcmp(vertex, "1") == 0 ? "vertex + fragment" : "fragments");
+                } else {
+                    std::fprintf(stderr, "[armgt-metal] Direct requires asynchronous shaders and compatible Metal tools\n");
+                }
+            }
+#endif
             std::fprintf(stderr, "[armgt-metal] Experimental native graphics enabled\n");
         }
 #endif
@@ -638,7 +675,7 @@ int main(int argc, char** argv) {
             if (!pending_metal_capture.empty()) {
                 if (!metal_backend->FrameCapturePending()) {
                     if (metal_backend->CaptureFramePng(pending_metal_capture)) {
-                        std::printf("[armgt-daemon] Saved Metal capture -> %s\n", pending_metal_capture.c_str());
+                        std::printf("[armgt-daemon] Saved Direct Metal capture -> %s\n", pending_metal_capture.c_str());
                         std::fflush(stdout);
                     }
                     pending_metal_capture.clear();

@@ -1,3 +1,6 @@
+#if ARMGT_BUILD_COMPARE
+#import <CommonCrypto/CommonDigest.h>
+#endif
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <GameController/GameController.h>
@@ -12,12 +15,46 @@
 #include "armgt/native_memory_backing.hpp"
 #include "armgt/uniform_bytes.hpp"
 #include "metal_color_seed_word.h"
+#include "metal_window_delegate.h"
 #include "armgt/metal_backend.hpp"
 #include "armgt/metal_color_attachment.hpp"
 #include "armgt/metal_color_surface.hpp"
 #include "armgt/metal_compute_pm4.hpp"
 #include "armgt/metal_graphics_pm4.hpp"
+#ifdef ARMGT_COMPARE_CAPTURE
+#include "capture.hpp"
+#endif
 #include "armgt/metal_guest_shader.hpp"
+#include "metal_direct_buffers.h"
+#include "metal_direct_link.h"
+#include "metal_direct_compute.h"
+#include "metal_direct_color.h"
+#include "metal_direct_color_seed.h"
+#include "metal_direct_mip.h"
+#include "metal_direct_array_access.h"
+#include "metal_direct_vertex_mip.h"
+#include "metal_direct_readonly_depth.h"
+#include "metal_direct_volume.h"
+#include "metal_direct_probe.h"
+#include "metal_direct_pass_stats.h"
+#include "metal_direct_producer_probe.h"
+#include "metal_direct_volume_probe.h"
+#include "metal_direct_signal.h"
+#include "metal_direct_geometry_probe.h"
+#include "metal_direct_selector_probe.h"
+#include "metal_direct_geometry.h"
+#include "metal_direct_state.h"
+#include "metal_direct_ui.h"
+#include "metal_direct_cache.h"
+#include "metal_direct_vertex_bindings.h"
+#include "metal_direct_composite_probe.h"
+#include "metal_direct_stale_probe.h"
+#include "metal_direct_inline_color.h"
+#include "metal_direct_vertex_output.h"
+#include "metal_direct_triangle.h"
+#include "metal_direct_cube.h"
+#include "metal_direct_image_view.h"
+#include "armgt/metal_direct_preflight.hpp"
 #include "armgt/metal_shader_buffer_bounds.hpp"
 #include "armgt/metal_shader_selection.hpp"
 #include "metal_display_detile.metal"
@@ -59,7 +96,6 @@
 #include "metal_raster_selectors.h"
 #include "metal_tessellation_pipeline.h"
 #include "metal_metalfx.h"
-#include "metal_window_delegate.h"
 
 #include <dispatch/dispatch.h>
 #include <spirv_cross/spirv_cross_c.h>
@@ -407,6 +443,7 @@ struct GuestComputePipeline {
     std::vector<std::size_t> guarded_sampled_slots;
     std::vector<MetalComputeImageCoverage> image_coverages;
     MetalGuestComputeDispatch::WorkgroupIds workgroup_ids;
+    MetalDirectComputeGridCheck matches_grid = nullptr;
     struct ReadExtent {
         std::size_t binding;
         MetalComputeReadExtent proof;
@@ -850,6 +887,8 @@ using BlockRangeMask = metal::PendingWriteMask;
 // A proven full-width overwrite from the given row through the bottom of each target.
 using ColorOverwriteRows = std::array<std::optional<std::uint32_t>, kMetalColorTargetCount>;
 
+struct DirectCubeSnapshot;
+
 struct NativeRasterFrame {
     struct Color {
         MetalColorSurface surface;
@@ -865,8 +904,12 @@ struct NativeRasterFrame {
         // Bytes outside the visible rectangle still match the shared guest allocation.
         bool shared_padding_valid = false;
         std::optional<std::uint32_t> multisample_clear_word;
+        // Inclusive upper bound for color and compute layouts archived before
+        // this attachment was allocated. Never refreshed by a cache hit.
+        std::uint64_t prior_archives{};
         std::uint64_t last_invalidated_gen = 0;
         std::uint64_t write_gen = 0;
+        metal::DirectColorSeed direct_seed{};
         struct SampledCopy {
             std::uint32_t width = 0;
             std::uint32_t height = 0;
@@ -932,6 +975,7 @@ struct NativeRasterFrame {
         MetalDepthContents rewritten_htile_slices;
         bool borrowed_backing = false;
         std::vector<GuestMemoryRange> resident_depth_ranges;
+        std::shared_ptr<const MetalDirectDepthMapping> direct_depth_mapping;
         std::uint64_t last_invalidated_gen = 0;
         std::uint64_t depth_write_gen = 0;
         static std::uint64_t NextWriteGen() noexcept {
@@ -1262,6 +1306,8 @@ struct NativeRasterFrame {
         MetalRasterTarget target{};
     } cached_target{};
     std::shared_ptr<MetalPassProbe> pass_probe;
+    std::array<std::unique_ptr<metal::DirectCompositeSignal>, metal::DirectCompositeSeries::count>
+        composite_signals{};
 
     void EndActiveRenderPass(std::source_location site = std::source_location::current()) {
         cached_target.valid = false;
@@ -1273,9 +1319,22 @@ struct NativeRasterFrame {
                 cb_debug_notes += " E:" + std::to_string(site.line());
             }
             active_pass = {};
+            for (auto& signal : composite_signals) {
+                if (!signal) continue;
+                commands_dirty |= signal->Encode(commands);
+                signal.reset();
+            }
         }
     }
 
+    // Only the most recent read-only depth snapshot in this command buffer.
+    // Views apply the current descriptor's channel selectors after the lookup.
+    struct DirectReadOnlyDepth {
+        id<MTLTexture> source = nil, copy = nil;
+        std::uint64_t generation{}, mapping{};
+    } direct_read_only_depth;
+    std::vector<std::shared_ptr<DirectCubeSnapshot>> direct_cubes;
+    unsigned direct_cube_allocations{}, direct_atlas_allocations{};
     std::vector<std::shared_ptr<RasterPlaneSubmission>> encoded_targets;
     void TrackTarget(const std::shared_ptr<RasterPlaneSubmission>& submission) {
         if (!submission || submission->encoding == commands) return;
@@ -1286,6 +1345,7 @@ struct NativeRasterFrame {
 
     void ContinueWith(id<MTLCommandBuffer> next) {
         EndActiveRenderPass();
+        direct_read_only_depth = {};
         submitted_commands.push_back({commands, std::exchange(geometry_status, {})});
         while (!submitted_commands.empty()) {
             const auto& group = submitted_commands.front();
@@ -1316,6 +1376,7 @@ struct NativeRasterFrame {
     id<MTLBuffer> tessellation_scratch = nil;
     id<MTLBuffer> geometry_scratch = nil;
     std::size_t shader_bytes = 0;
+    metal::DirectBufferBudget direct_budget{};
     // Open-ended descriptors into the same allocation often share a large immutable suffix.
     struct OpenEndedSnapshot {
         id<MTLBuffer> buffer = nil;
@@ -1484,6 +1545,35 @@ struct PerfTelemetry {
     std::uint64_t frames = 0;
     std::uint64_t draws = 0;
     std::uint64_t skipped_raster_draws = 0, skipped_tess_draws = 0;
+    std::uint64_t direct_draws{}, direct_fallback{}, direct_buffers{}, direct_images{}, direct_triangles{};
+    std::uint64_t direct_vertex_draws{}, direct_vertex_buffers{}, direct_vertex_views{}, direct_gathers{};
+    metal::DirectVertexTrace direct_vertex_trace;
+    metal::DirectPixelTrace direct_pixel;
+    metal::DirectPassStats direct_passes;
+    metal::DirectProducerProbe direct_producers;
+    std::map<std::string_view, std::uint64_t> direct_image_reasons;
+    std::map<std::string_view, std::uint64_t> direct_seed_results;
+    std::uint64_t direct_image_attempts{}, direct_image_ready{}, direct_image_encoded{};
+    std::uint64_t strict_missing{}, strict_depth{}, strict_geometry{}, strict_patch{}, strict_compute{}, strict_empty{};
+    std::uint64_t strict_kernels{}, strict_dispatches{}, strict_scanout_missing{}, strict_scanout_blocked{};
+    std::uint64_t strict_storage_layers{};
+    std::uint64_t strict_scanout_draws{}, strict_copy_exhausted{}, strict_byte_exhausted{};
+    std::uint64_t strict_offscreen_limited{}, strict_depth_unavailable{}, strict_layer_rejected{};
+    std::uint64_t strict_z_only{}, strict_z_dual{}, strict_raster_depth{}, strict_color_slices{};
+    std::uint64_t strict_line_jobs{}, strict_line_failed{}, strict_line_empty{}, strict_line_draws{};
+    std::uint64_t direct_bound_colors{}, direct_feedback_copies{}, direct_color_regions{}, direct_bound_compute{}, direct_depth_float{};
+    std::uint64_t direct_peak_copies{}, direct_peak_bytes{};
+    std::map<std::array<std::uint32_t, 7>, std::uint64_t> strict_screen_passes;
+    struct ScreenWork {
+        std::uint64_t attempted{}, vertex{}, image{}, encoded{};
+        std::string_view last_image{};
+    };
+    std::map<std::size_t, ScreenWork> strict_screen_work;
+    std::map<std::array<std::uint32_t, 8>, std::uint64_t> strict_buffer_passes;
+    std::map<std::uint64_t, std::uint64_t> strict_compute_misses;
+    struct {
+        std::uint64_t stage{}, shape{}, hole{}, backing{}, gpu{}, hazard{}, upload{}, stale{}, bound{}, captures{};
+    } direct_prt;
     std::uint64_t render_passes = 0;
     std::uint64_t pass_splits = 0;
     std::uint64_t select_ns = 0;
@@ -1559,6 +1649,9 @@ struct PerfTelemetry {
     std::uint64_t present_ns = 0;
 };
 
+#if ARMGT_BUILD_COMPARE
+#include "metal_compare.h"
+#endif
 // CPU clocks measure scheduled work. Per-pass timers measure elapsed time,
 // can include waits, and sometimes nest (such as compilation inside raster).
 struct FrameCpuTrace {
@@ -1696,6 +1789,7 @@ struct PendingComputeBatch {
     bool gds_written = false;
     bool has_cpu_writebacks = false;
     bool retained_images = false;
+    bool direct_cube_output = false;
 
     bool Empty() const { return dispatches.empty(); }
     bool OverlapsDeferredFence(std::uint64_t address, std::uint64_t size) const {
@@ -2253,6 +2347,9 @@ struct RetainedComputeTexture {
     id<MTLTexture> alternate_texture = nil;
     std::weak_ptr<AttachmentProducer> alternate_reader;
     bool cpu_readback = false;
+    // Nonzero only after a proven whole-volume store retained older layouts
+    // for tiled padding. A later write must supply a new proof.
+    std::uint64_t volume_prior_archives = 0;
     // Empty means all layers are valid; non-empty tracks per-layer validity for single-mip
     // multi-layer Texture2DArray/Cube entries so partial CPU/GPU invalidations do not read back
     // or evict hundreds of untouched layers.
@@ -3158,6 +3255,500 @@ bool SaveBgraCaptureToPng(std::vector<std::uint8_t> pixels, std::size_t w, std::
 
 } // namespace
 
+// A direct profile owns one complete PSO. It never enters a SPIR-V key,
+// the persistent warm list or the race recipe cache.
+struct MetalDirectRasterPipeline {
+    MetalRasterPipeline pipeline;
+    MetalRasterColorLayout colors;
+    bool flip;
+    // Immutable binding provenance only. No live descriptor or address
+    // snapshot crosses the asynchronous pipeline boundary.
+    std::shared_ptr<const direct::FragmentInfo> info;
+    std::shared_ptr<const metal::DirectLink> link;
+    std::shared_ptr<const direct::air::VertexEntry> vertex;
+    std::shared_ptr<std::atomic<bool>> validate_images;
+};
+
+static void TraceDirectLineFailure(const char* stage, const MetalGuestDraw& draw, const std::string& error) {
+    if (!metal::TraceDirect()) return;
+    static std::atomic<unsigned> attempts{};
+    const auto n = attempts.fetch_add(1, std::memory_order_relaxed);
+    if (n >= 32 && (n % 65536 || n >= 64 * 65536)) return;
+    std::fprintf(stderr, "[armgt-direct-line-miss] stage=%s indexed=%d offset=%d instance=%d reason=%.124s\n",
+        stage, int(draw.indices.has_value()), int(draw.state.index_offset != 0), int(draw.first_instance != 0),
+        error.c_str());
+}
+
+static std::shared_ptr<const MetalDirectGeometryStages> CaptureDirectLineStages(
+        const MetalShaderInputMemory& memory, const MetalGuestDraw& draw,
+        const MetalGuestShader& copy, std::string& error) {
+    using Stage = MetalGuestGraphicsStage;
+    const auto read = [&](Stage stage, MetalVerifiedShaderProgram& out) {
+        const auto& live = draw.state.Program(stage);
+        if (!live.Address()) return false;
+        auto shader = ReadMetalGuestShader(memory, live.Address(), kMaxMetalGraphicsShaderWords);
+        if (!shader) return false;
+        out.gcn = MetalShaderWords(std::move(shader->code));
+        out.orb_hash = shader->hash;
+        out.resources1 = live.Resources1();
+        out.resources2 = live.Resources2();
+        out.spec_reg_mask = 0;
+        return true;
+    };
+    auto stages = std::make_shared<MetalDirectGeometryStages>();
+    if (!read(Stage::Es, stages->es) || !read(Stage::Gs, stages->gs)) {
+        error = "Missing Direct line stage";
+        return {};
+    }
+    stages->plan = metal::BuildDirectGeometry(draw, stages->es.gcn.Get(), stages->gs.gcn.Get(), copy.code, error);
+    if (!stages->plan) return {};
+    return stages;
+}
+
+static MetalDirectRasterCapture MakeDirectRasterCapture(
+    id<MTLDevice> device, MetalRasterProgramCompiler raster, MetalDirectFragmentCompiler translate,
+    bool direct_only = false) {
+    const auto* option = std::getenv("ARMGT_DIRECT_VERTEX");
+    const bool vertex_enabled = direct_only || (option && std::strcmp(option, "1") == 0);
+    const auto* rg = std::getenv("ARMGT_DIRECT_RG_ZERO_ALPHA");
+    const bool allow_rg_zero_alpha = rg && std::strcmp(rg, "1") == 0 &&
+        translate == &CompileMetalDirectFragment;
+    const auto allow = [&](const char* name) {
+        const auto* option = std::getenv(name);
+        return direct_only && translate == &CompileMetalDirectFragment && option && std::strcmp(option, "1") == 0;
+    };
+    const bool allow_depth_export = allow("ARMGT_DIRECT_DEPTH_EXPORT");
+    const bool allow_depth_only = allow("ARMGT_DIRECT_DEPTH_ONLY");
+    const bool allow_raster_depth = direct_only && translate == &CompileMetalDirectFragment &&
+                                    metal::DirectRasterDepthEnabled();
+    const bool allow_layered = allow("ARMGT_DIRECT_ARRAY_TARGETS");
+    return [device, raster = std::move(raster), translate, vertex_enabled, allow_rg_zero_alpha, direct_only,
+            allow_depth_export, allow_depth_only, allow_raster_depth, allow_layered,
+            cache = std::make_shared<metal::DirectPipelineCache>()](
+        const MetalShaderInputMemory& memory, const MetalGuestDraw& original,
+        std::size_t& owned_bytes) -> MetalDirectRasterBuild {
+        using Stage = MetalGuestGraphicsStage;
+        const bool line = direct_only && metal::DirectLineCandidate(original);
+        std::optional<MetalGuestDraw> normalized;
+        if (line) normalized = metal::DirectGeometryRaster(original, 3);
+        const auto& draw = line ? *normalized : original;
+        const auto& state = draw.state;
+        const auto& ps = state.Program(Stage::Ps);
+        const auto& vs = state.Program(Stage::Vs);
+        std::string error;
+        std::size_t pixel_words = 0;
+        const MetalGuestShader* diagnostic_ps = nullptr;
+        const MetalGuestShader* diagnostic_vs = nullptr;
+        std::span<const std::uint32_t> diagnostic_fetch;
+        const auto capture_probe = [&](const char* stage) {
+            if (!direct_only || line) return; // Geometry has its own four-stage probe.
+            static const auto* folder = std::getenv("ARMGT_DIRECT_PASS_PROBE");
+            if (!folder || !*folder) return;
+            auto& probe = metal::DirectPassProbe::Current();
+            if (diagnostic_ps && diagnostic_vs) {
+                // Race geometry often arrives after the ordinary probe fills.
+                // Spend late slots on distinct VS bodies, not PS permutations.
+                const bool vertex_failure = std::string_view(stage) == "vs" &&
+                    state.color.info == 0x42718 &&
+                    (error.ends_with("invalid vertex descriptor provenance") ||
+                     error.ends_with("unsupported explicit vertex format or address"));
+                const bool late = metal::DirectPassStats::Enabled() &&
+                    (vertex_failure || (std::string_view(stage) == "link" && state.color.info == 0x42718 &&
+                      (vs.Resources1() == 0x32c021a || vs.Resources1() == 0x32c021b) &&
+                      ps.Resources1() == 0x2c020f) ||
+                     (draw.count <= 4 && state.color_target_mask == 0xffff && state.color_export == 4 &&
+                      (pixel_words == 207 || ps.Resources1() == 0x2c0144)) ||
+                     (std::string_view(stage) == "ps" &&
+                      ((vs.Resources1() == 0x2c030f && ps.Resources1() == 0x2c0314 &&
+                        ps.Resources2() == 0xc && state.color_export == 0x44) ||
+                       error.find("unproven quad broadcast") != std::string::npos ||
+                       error.find("failure=8 pc=") != std::string::npos)));
+                if (pixel_words == 80 && diagnostic_vs->code.size() == 114 &&
+                    error.starts_with("VS pc=111 undefined vertex export"))
+                    metal::ProbeDirectSelector(memory.map, draw, diagnostic_fetch);
+                probe.Capture(draw, diagnostic_vs, diagnostic_ps, stage, false, late, diagnostic_fetch, vertex_failure);
+            } else if (const auto family = metal::DirectPassProbe::MrtProfile(draw);
+                       family && ps.Address() && vs.Address() && metal::DirectPassStats::Enabled()) {
+                // Capture selected early MRT declines without using the depth or normal budgets.
+                static std::array<std::atomic<unsigned>, 3> early_reads{};
+                if (early_reads[family - 1].fetch_add(1, std::memory_order_relaxed) >= 16) return;
+                auto p = ReadMetalGuestShader(memory.map, ps.Address(), kMaxMetalGraphicsShaderWords);
+                auto v = ReadMetalGuestShader(memory.map, vs.Address(), kMaxMetalGraphicsShaderWords);
+                if (p && v) probe.Capture(draw, &*v, &*p, stage, true);
+            } else if (ps.Address() && vs.Address() && !state.stage_enable &&
+                       (state.shaders.z_export_format == 1 || (!state.color_target_mask && state.color_export))) {
+                // Read-only CPU snapshots for declined depth passes, without
+                // triggering readback or running the compiler on rejected work.
+                static std::atomic<unsigned> remaining{};
+                if (remaining.fetch_add(1, std::memory_order_relaxed) >= 192) return;
+                auto p = ReadMetalGuestShader(memory.map, ps.Address(), kMaxMetalGraphicsShaderWords);
+                auto v = ReadMetalGuestShader(memory.map, vs.Address(), kMaxMetalGraphicsShaderWords);
+                if (p && v) probe.Capture(draw, &*v, &*p, stage);
+            }
+        };
+        const auto decline = [&](const char* stage) {
+            capture_probe(stage);
+#if ARMGT_BUILD_COMPARE
+            if (auto* capture = CompareRecorder::capturing) capture->Reject(stage, error);
+#endif
+            if (metal::TraceDirect()) {
+                static std::atomic<unsigned> logged{};
+                const auto n = logged.fetch_add(1, std::memory_order_relaxed);
+                if (n < 4096 || n % 256 == 0)
+                    std::fprintf(stderr, "[armgt-direct-decline] stage=%s words=%zu prim=%x masks=%x/%x/%x db=%x "
+                        "regs=%x/%x/%x/%x input=%x/%x/%x cb=%x/%x/%x blend=%x count=%u idx=%u "
+                        "z=%x layers=%x aa=%x depth=%x zinfo=%x sc_mode=%x sc_written=%u db_written=%u "
+                        "interp=%u ctl=%x/%x reason=%.120s\n", stage, pixel_words, state.primitive,
+                        state.color_target_mask, state.shaders.color_shader_mask, state.color_export,
+                        state.shaders.depth_shader_control, vs.Resources1(), vs.Resources2(),
+                        ps.Resources1(), ps.Resources2(), state.shaders.ps_input_ena, state.shaders.ps_input_addr,
+                        state.shaders.barycentric_control, state.color.info, state.color.attrib, state.color.view,
+                        state.shaders.blend_control[0], draw.count, unsigned(bool(draw.indices)),
+                        state.shaders.z_export_format, state.shaders.vs_output_control,
+                        state.shaders.aa_config, state.depth.control, state.depth.z_info, state.scissor.mode_control,
+                        unsigned(state.scissor.mode_control_written), unsigned(state.depth.control_written),
+                        state.shaders.num_interp, state.shaders.ps_inputs[0], state.shaders.ps_inputs[1], error.c_str());
+            }
+            return MetalDirectRasterBuild{};
+        };
+        const bool allow_depth_pass = state.shaders.z_export_format ? allow_depth_only : allow_raster_depth;
+        const auto masks = metal::DirectColors(state, allow_rg_zero_alpha, allow_depth_pass);
+        if (!ps.Address() || !vs.Address()) return decline("stages");
+        if (!masks) return decline("colors");
+        if (state.stage_enable || !metal::DirectRasterTopology(draw) || state.geometry.streamout_config)
+            return decline("topology");
+        const bool dual = masks->Dual();
+        const auto color_count = masks->Count();
+        if (masks->float_info[0] && (!direct_only || !vertex_enabled || line ||
+            translate != &CompileMetalDirectFragment)) return decline("float-targets");
+        const bool depth_only = masks->DepthOnly();
+        const auto z = state.shaders.z_export_format;
+        const auto db = state.shaders.depth_shader_control;
+        const bool raster_depth = depth_only && !z;
+        if (raster_depth && (!allow_raster_depth || !direct::IsRasterDepthOnly(z, db, state.color_target_mask)))
+            return decline("raster-depth");
+        if (z && !(depth_only ? allow_depth_only && direct::IsGreaterDepthExport(z, db)
+                              : allow_depth_export && dual && !masks->rg_zero_alpha &&
+                                    masks->exports == 0x44 && direct::IsLessDepthExport(z, db)))
+            return decline("topology");
+
+        const auto surfaces = depth_only ? std::optional{DrawColorSurfaces{}} : ResolveRasterColorSurfaces(state, error);
+        if (!surfaces) return decline("surfaces");
+        for (unsigned i = 0; i < color_count; ++i)
+            if (!(*surfaces)[i]) return decline("surfaces");
+        const auto& color = (*surfaces)[0];
+        const bool eqaa = ((color && color->IsMultisampled()) || raster_depth) &&
+            direct_only && !line && vertex_enabled && translate == &CompileMetalDirectFragment &&
+            metal::DirectEqaaBacking(memory.map, draw) && [device supportsTextureSampleCount:2];
+        const auto samples = eqaa ? 2u : 1u;
+        metal::DirectTargetLayers layers;
+        for (std::size_t slot = 0; slot < color_count; ++slot) {
+            const auto& surface = *(*surfaces)[slot];
+            const auto swap = (state.ColorTarget(slot).info >> 11) & 3u;
+            const auto format = ColorPixelFormat(surface);
+            const bool bgra = format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatBGRA8Unorm_sRGB ||
+                              format == MTLPixelFormatBGR10A2Unorm;
+            if (masks->float_info[slot]) {
+                if (swap && !(swap == 2 &&
+                    ((masks->float_info[slot] == 0x41730 && format == MTLPixelFormatRGBA16Float) ||
+                     (masks->float_info[slot] == 0x4171c && format == MTLPixelFormatRG11B10Float))))
+                    return decline("float-swap");
+            } else if (swap != unsigned(bgra)) {
+                const auto order = metal::DirectColorOrder(state.ColorTarget(slot).info,
+                                                          state.shaders.blend_control[slot], dual, eqaa);
+                if (!order || slot != 0 || translate != &CompileMetalDirectFragment || swap < 2 ||
+                    (*order == direct::air::ColorOrder::Rgba ? format != MTLPixelFormatRG11B10Float :
+                                                               format != MTLPixelFormatRGBA8Unorm))
+                    return decline("swap");
+            }
+            if (surface.RasterSampleCount() != samples || !layers.Include(surface.slices.first, surface.slices.count) ||
+                surface.width != color->width || surface.height != color->height) return decline("extent");
+            if (NeedsReversedAlphaFetch(state.ColorTarget(slot).info, state.shaders.blend_control[slot]))
+                return decline("blend");
+        }
+        const auto depth = ResolveMetalGuestDepth(state.depth, error);
+        if (!depth) return decline("depth");
+        const auto decline_eqaa = [&](const char* stage) {
+            if (state.color.info == 0xf028 && state.color.attrib == 0xa1ce &&
+                metal::TraceDirect() && metal::DirectPassStats::Enabled()) {
+                const auto cb = ResolveMetalColorTarget(state.color);
+                if (cb && cb->pitch) {
+                    const unsigned shape = cb->width == 400 && cb->height == 220 ? 1u :
+                        cb->width == 400 && cb->height == 240 ? 2u :
+                        cb->width == 500 && cb->height == 480 ? 4u : 0u;
+                    const unsigned bit = eqaa ? shape : (shape << 3);
+                    static std::atomic<unsigned> seen{};
+                    if (bit && !(seen.load(std::memory_order_relaxed) & bit) &&
+                        !(seen.fetch_or(bit, std::memory_order_relaxed) & bit))
+                        std::fprintf(stderr, "[armgt-direct-eqaa-size] stage=%s view=%ux%u storage=%ux%u "
+                            "db=%ux%u samples=%u/%u state=%u draw=%u\n", stage, cb->width, cb->height,
+                            cb->pitch, unsigned(cb->guest_storage_pixels / cb->pitch),
+                            ((state.depth.size & 0x7ffu) + 1) * 8, (((state.depth.size >> 11) & 0x7ffu) + 1) * 8,
+                            samples, unsigned(GuestDepthStencilSamples(depth)),
+                            unsigned(metal::DirectEqaaState(state)), unsigned(metal::DirectEqaaDraw(draw)));
+                }
+            }
+            return decline(stage);
+        };
+        if ((depth->surface || depth->stencil) && GuestDepthStencilSamples(depth) != samples)
+            return decline_eqaa("depth-samples");
+        if (eqaa && color && ((depth->surface && (depth->surface->sample_count != samples ||
+                    !metal::DirectEqaaExtent(*color, state.color.info, depth->surface->width, depth->surface->height) ||
+                    depth->slices.first || depth->slices.count != 1)) ||
+                (depth->stencil && (depth->stencil->sample_count != samples ||
+                    !metal::DirectEqaaExtent(*color, state.color.info, depth->stencil->width, depth->stencil->height) ||
+                    depth->stencil->slices.first || depth->stencil->slices.count != 1))))
+            return decline_eqaa("eqaa-depth");
+        if ((z || depth_only) && !depth->surface) return decline("depth-no-surface");
+        if ((z || depth_only) && DepthPixelFormat(depth->surface->format) == MTLPixelFormatInvalid)
+            return decline("depth-format");
+        const auto layer_reject = [&] {
+            error = "color=" + std::to_string(color ? color->slices.count : 0) + " depth=" +
+                std::to_string(depth->slices.first) + "+" + std::to_string(depth->surface ? depth->slices.count : 0);
+            if (depth->surface)
+                error += " size=" + std::to_string(depth->surface->width) + "x" + std::to_string(depth->surface->height);
+            return decline("target-layers");
+        };
+        // Preserve the single-color profile's existing subresource selection
+        // if a larger, otherwise unused depth view happens to be programmed.
+        const bool clamped_layers = depth_only &&
+            state.shaders.clipper_control == direct::air::vertex::kDepthClampControl;
+        if (depth->surface && (z || depth_only || layers.count > 1) &&
+            !layers.Include(depth->slices.first, depth->slices.count, clamped_layers || raster_depth))
+            return layer_reject();
+        if (depth->stencil && layers.count > 1 &&
+            !layers.Include(depth->stencil->slices.first, depth->stencil->slices.count)) return layer_reject();
+        const bool single_color = allow_layered && !line && metal::DirectSingleColorSliceEnabled() &&
+            metal::DirectSingleColorSlice(state, *surfaces, *depth).has_value();
+        if (!single_color && !layers.Ready(allow_layered, [device supportsFamily:MTLGPUFamilyApple7]))
+            return layer_reject();
+        auto shader = ReadMetalGuestShader(memory, ps.Address(), kMaxMetalGraphicsShaderWords);
+        if (!shader) return decline("read-ps");
+        pixel_words = shader->code.size();
+        auto vertex = ReadMetalGuestShader(memory, vs.Address(), kMaxMetalGraphicsShaderWords);
+        if (!vertex) return decline("read-vs");
+        std::shared_ptr<const MetalDirectGeometryStages> stages;
+        if (line) {
+            stages = CaptureDirectLineStages(memory, original, *vertex, error);
+            if (!stages) {
+                TraceDirectLineFailure("build", original, error);
+                return decline("line");
+            }
+        }
+        const auto vertex_words = line ? metal::DirectGeometryVertexWords(original.state.shaders.num_interp)
+                                       : std::span<const std::uint32_t>{vertex->code};
+        diagnostic_ps = &*shader;
+        diagnostic_vs = &*vertex;
+        const bool primitive_id = [device supportsFamily:MTLGPUFamilyApple7];
+        const metal::DirectLinkCaps caps{device.supportsShaderBarycentricCoordinates != NO,
+                                         primitive_id, true, primitive_id, masks->rg_zero_alpha,
+                                         allow_depth_export, allow_depth_pass, eqaa};
+        auto layout = metal::BuildDirectLink(memory, draw, vertex_words, shader->code, caps, error);
+        if (!layout || layout->raster_samples != samples) return decline("link");
+        if (line && layout->io.triplet) return decline("line-gather");
+        if (single_color ? layout->vertex_layer : !layers.Ready(allow_layered, layout->vertex_layer))
+            return layer_reject();
+        auto link = std::make_shared<const metal::DirectLink>(std::move(*layout));
+        if (link->io.triplet && link->io.triplet->single && !vertex_enabled)
+            return decline("native-gather");
+        auto program = translate(shader->code, state, error, MetalDirectInputs{&memory, link});
+        if (!program || !program->Valid() || program->Outputs() != masks->Outputs() ||
+            ((z || depth_only) && (!program->info || program->info->writes_depth != bool(z) ||
+                program->info->raster_depth_only != raster_depth || program->link != link ||
+                !std::holds_alternative<MetalDirectAir>(program->code)))) return decline("ps");
+        if (masks->rg_zero_alpha && (program->link != link || !link->rg_zero_alpha ||
+            !std::holds_alternative<MetalDirectAir>(program->code))) return decline("rg-alpha");
+        std::optional<MetalDirectAir> native;
+        std::optional<MetalVerifiedRasterPrograms> draft;
+        if (vertex_enabled && std::holds_alternative<MetalDirectAir>(program->code)) {
+            native = CompileMetalDirectVertex(vertex_words, state, memory, *link, error, shader->code);
+            if (!native) {
+                if (link->fetch_words <= link->fetch.size())
+                    diagnostic_fetch = std::span(link->fetch).first(link->fetch_words);
+                return decline("vs");
+            }
+            if ((clamped_layers || (raster_depth && link->vertex_layer)) &&
+                (!native->vertex || !native->vertex->uses_parameters || !native->vertex->layer_load))
+                return decline("depth-layer");
+            if (line && (!native->vertex || !native->vertex->uses_parameters || native->vertex->fetch))
+                return decline("line-vertex");
+            capture_probe("accepted");
+            auto& stage = draft.emplace().vertex;
+            stage.program.gcn = MetalShaderWords(std::move(vertex->code));
+            stage.program.orb_hash = vertex->hash;
+            stage.program.resources1 = original.state.Program(Stage::Vs).Resources1();
+            stage.program.resources2 = original.state.Program(Stage::Vs).Resources2();
+            stage.program.spec_reg_mask = 0;
+            if (native->vertex && native->vertex->fetch) {
+                stage.program.matches_specialization = [entry = native->vertex](
+                    const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& live) {
+                    return MatchMetalDirectVertex(*entry, memory, live);
+                };
+            }
+            stage.has_only_raster_effects = true;
+        } else {
+            if (direct_only || !raster) return decline("needs-legacy-vertex");
+            auto vertex_draw = draw;
+            vertex_draw.state.programs[static_cast<std::size_t>(Stage::Ps)] = {};
+            draft = raster(memory, vertex_draw, error);
+            if (!draft || draft->fragment || !draft->vertex.srt || draft->vertex.program.spirv.empty() ||
+                draft->vertex.program.gcn != vertex->code) return decline("legacy-vs");
+        }
+        program->link = std::move(link);
+        auto& fragment = draft->fragment.emplace();
+        fragment.program.gcn = MetalShaderWords(std::move(shader->code));
+        fragment.program.orb_hash = shader->hash;
+        fragment.program.resources1 = ps.Resources1();
+        fragment.program.resources2 = ps.Resources2();
+        fragment.program.spec_reg_mask = 0;
+        fragment.color_write_mask = masks->target & 15u;
+        fragment.color_write_masks.fill(0);
+        fragment.has_only_raster_effects = true;
+
+        MetalRasterColorLayout colors{};
+        for (unsigned i = 0; i < color_count; ++i) {
+            fragment.color_write_masks[i] = (masks->target >> (4 * i)) & 15u;
+            colors[i] = {ColorPixelFormat(*(*surfaces)[i]), ColorPipelineState(state, fragment, i)};
+        }
+        // PrepareRasterTarget supplies implicit depth for unprogrammed scanout draws.
+        const auto depth_format = depth->surface ? DepthPixelFormat(depth->surface->format)
+            : color && !state.depth.control_written && color->IsScanoutFormat() ? MTLPixelFormatDepth32Float
+            : MTLPixelFormatInvalid;
+        const bool flip = !state.viewport.programmed || MakeMetalShadGtAuxData(state.viewport).yscale >= 0;
+        if (!cache->CanQueue(device, draft->vertex.program.spirv.Get(), flip, *program, colors,
+                             depth_format, depth->stencil.has_value(), native ? &*native : nullptr))
+            return decline("pipeline-capacity");
+        std::array<MetalGuestColorTarget, 4> targets{};
+        const auto target_count = std::max(1u, color_count);
+        for (unsigned i = 0; i < target_count; ++i)
+            targets[i] = metal::DirectColorState(state.ColorTarget(i));
+        draft->matches_context = [vertex = std::move(draft->matches_context),
+            shaders = metal::DirectShaderState(state.shaders, dual, color_count == 4),
+            targets, target_count, db = metal::DirectDepthState(state.depth),
+            override_bits = state.depth_render_override, primitive = state.primitive,
+            export_format = state.color_export, target_mask = state.color_target_mask, flip](const MetalGraphicsState& live) {
+            for (unsigned i = 0; i < target_count; ++i)
+                if (metal::DirectColorState(live.ColorTarget(i)) != targets[i]) return false;
+            return !live.stage_enable && live.primitive == primitive && metal::DirectRasterPrimitive(live) &&
+                   !live.geometry.streamout_config &&
+                   metal::DirectShaderState(live.shaders, target_count == 2, target_count == 4) == shaders &&
+                   live.color_target_mask == target_mask &&
+                   live.color_export == export_format && metal::DirectDepthState(live.depth) == db &&
+                   live.depth_render_override == override_bits &&
+                   (!live.viewport.programmed || MakeMetalShadGtAuxData(live.viewport).yscale >= 0) == flip &&
+                   (!vertex || vertex(live));
+        };
+
+        if (line) {
+            draft->direct_geometry = stages;
+            draft->matches_context = [match = std::move(draft->matches_context), regs = original.state.geometry](
+                                        const MetalGraphicsState& live) {
+                if (live.primitive != 2 || live.stage_enable != 0xb0 || live.geometry != regs) return false;
+                return match(metal::DirectGeometryRaster({live, 2, 2, std::nullopt}, 3).state);
+            };
+        }
+        // Charge the closure's inline storage below. Count dynamic capacities
+        // here, including the native VS export metadata and linker sections.
+        const auto rows = [](const auto& values) { return values.capacity() * sizeof(values[0]); };
+        const auto text = [](const std::string& value) { return value.capacity() + 1; };
+        const auto& stage = draft->vertex;
+        const auto* air = std::get_if<MetalDirectAir>(&program->code);
+        const auto* msl = std::get_if<MetalMslSource>(&program->code);
+        owned_bytes = sizeof(metal::DirectLink) + sizeof(state) +
+            (air ? text(air->ir) + text(air->entry_point) : text(msl->source) + text(msl->entry_point)) +
+            (stage.program.gcn.size() + stage.program.spirv.size() + fragment.program.gcn.size()) *
+                sizeof(std::uint32_t) +
+            rows(stage.program.user_registers) + rows(stage.program.quick_desc_words) +
+            rows(stage.buffers) + rows(stage.images) + rows(stage.samplers);
+        if (stages) owned_bytes += sizeof(*stages) + metal::DirectGeometryPlanSize(*stages->plan) +
+            (stages->es.gcn.size() + stages->gs.gcn.size()) * sizeof(std::uint32_t);
+        if (const auto& info = program->info)
+            owned_bytes += sizeof(*info) + text(info->reason) + rows(info->bindings) + rows(info->images);
+        if (native) {
+            const auto& entry = *native->vertex;
+            owned_bytes += sizeof(entry) + text(native->ir) + text(native->entry_point) +
+                text(entry.name) + text(entry.reason) + rows(entry.bindings) + rows(entry.buffer_controls) +
+                rows(entry.sections.declarations) + text(entry.output.result_type) +
+                rows(entry.output.fields) + rows(entry.output.output_metas);
+            for (const auto& meta : entry.output.output_metas) owned_bytes += text(meta);
+            if (entry.fetch) owned_bytes += rows(entry.fetch->bindings) + rows(entry.fetch->attributes);
+        }
+        auto build = [device, cache, native = std::move(native), verified = std::move(*draft),
+                source = std::move(*program), colors,
+                depth_format, stencil = depth->stencil.has_value(), flip]() mutable
+            -> std::optional<MetalVerifiedRasterPrograms> {
+            @autoreleasepool {
+                auto info = source.info;
+                auto link = source.link;
+                auto pipeline = cache->Get(device, verified.vertex.program.spirv.Get(), flip, std::move(source),
+                                           colors, depth_format, stencil, native ? &*native : nullptr);
+                if (!pipeline) return std::nullopt;
+                std::shared_ptr<std::atomic<bool>> validate_images;
+                if (info && !info->images.empty()) {
+                    // Keep the common monomorphic case on its single draw-time
+                    // validation. Inactive images can have no Metal arguments,
+                    // so they require this check even on their first use.
+                    const bool inactive = std::ranges::any_of(info->bindings, [](const auto& b) {
+                        return b.image && b.image->IsInactive();
+                    });
+                    validate_images = std::make_shared<std::atomic<bool>>(
+                        inactive || MetalDirectPixelRepeatEligible(*info));
+                    verified.fragment->program.matches_specialization =
+                        [info, validate_images](const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& ps) {
+                            return !validate_images->load(std::memory_order_relaxed) ||
+                                   MatchMetalDirectImages(*info, memory, ps);
+                        };
+                }
+                if (pipeline->FragmentBindings().empty()) {
+                    if (info && !metal::CanDropDirectFragmentInfo(*info)) return std::nullopt;
+                    info.reset();
+                }
+                verified.direct = std::make_shared<MetalDirectRasterPipeline>(
+                    *pipeline, colors, flip, std::move(info), std::move(link), native ? native->vertex : nullptr,
+                    std::move(validate_images));
+                return std::move(verified);
+            }
+        };
+        owned_bytes += sizeof(build);
+        return build;
+    };
+}
+
+static bool BindDirectTriangle(const metal::DirectTriangle& triangle, const MetalRasterDraw& draw,
+                               const MetalTessellationBuffer& upload, const metal::DirectBufferUpload& buffers,
+                               std::span<const MetalTessellationBinding> rows,
+                               std::span<MetalFastResource> fragment) {
+    if (triangle.vertex_row >= draw.fast_resources[0].size()) return false;
+    const auto& vertex = draw.fast_resources[0][triangle.vertex_row];
+    if (vertex.tag != MetalFastResource::Tag::Buffer || !vertex.buffer ||
+        vertex.guest_length > vertex.length) return false;
+    const auto vertex_bytes = vertex.guest_length ? vertex.guest_length : vertex.length;
+    const auto params = triangle.Prepare(vertex.offset, vertex_bytes, vertex.buffer.length);
+    if (!params) return false;
+    // The index argument starts at byte zero. Params.first already includes
+    // the suballocation offset. Linear draws require a valid dummy argument.
+    auto indices = MetalFastResource::MakeBuffer(upload.buffer, upload.offset, 4, true);
+    if (triangle.draw.index_size) {
+        const auto* ib = std::get_if<MetalRasterIndexBuffer>(&draw.geometry);
+        if (!ib || ib->indirect_buffer || ib->offset != triangle.draw.index_offset ||
+            ib->buffer.contents != triangle.draw.index_snapshot.data()) return false;
+        indices = MetalFastResource::MakeBuffer(ib->buffer, 0, triangle.draw.index_snapshot.size(), true);
+    }
+    for (std::size_t n = 0; n < rows.size(); ++n) {
+        const auto binding = rows[n].descriptor_binding;
+        if (binding == MetalDirectFragment::kIndicesBinding) fragment[n] = indices;
+        if (binding == MetalDirectFragment::kVerticesBinding) fragment[n] = vertex;
+        if (binding == MetalDirectFragment::kTriangleBinding) {
+            const auto [offset, length] = buffers.slices[n];
+            if (length != sizeof(*params) || offset > upload.length ||
+                length > upload.length - offset || !upload.buffer.contents) return false;
+            auto* dst = static_cast<std::byte*>(upload.buffer.contents) + upload.offset + offset;
+            std::memcpy(dst, &*params, length);
+        }
+    }
+    return true;
+}
+
 struct DirectMetalBackend::Impl {
     MetalBackendConfig config;
     GuestMemoryMap* memory_map = nullptr;
@@ -3205,6 +3796,9 @@ struct DirectMetalBackend::Impl {
     std::atomic<bool> capture_requested{false};
     std::vector<id<MTLTexture>> free_capture_textures;
     std::shared_ptr<NativePresentTrace> native_present_trace;
+    metal::DirectSignal direct_signal;
+    std::uint64_t direct_signal_seq{};
+    metal::DirectCompositeSeries direct_composite_seq{};
     MetalFxPipeline metalfx;
     std::uint64_t last_present_ns = 0;
     std::shared_ptr<std::atomic<int>> in_flight_drawables = std::make_shared<std::atomic<int>>(0);
@@ -4047,6 +4641,9 @@ struct DirectMetalBackend::Impl {
     std::uint64_t probe_flip = UINT64_MAX;
     std::shared_ptr<MetalPassProbe> pass_probe;
     PerfTelemetry perf{};
+#if ARMGT_BUILD_COMPARE
+    CompareRecorder compare;
+#endif
     FrameCpuTrace frame_cpu_trace{};
     std::array<std::uint64_t, 5> prior_skips{};
     using TextureValidationKey = std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t,
@@ -4126,11 +4723,18 @@ struct DirectMetalBackend::Impl {
     }
 
     MetalGraphicsPm4Decoder graphics_decoder;
+#ifdef ARMGT_COMPARE_CAPTURE
+    std::unique_ptr<compare::Capture> compare_capture = compare::Capture::FromEnvironment();
+#endif
     MetalGraphicsProgramIndex graphics_program_index;
     // Background program builds (config.async_shader_compilation). The reader must outlive the
     // compiler, so it is declared first (destroyed last).
     std::unique_ptr<MetalShaderInputMemory> async_compile_memory;
     std::unique_ptr<MetalAsyncProgramCompiler> async_compiler;
+    std::unordered_set<std::uint64_t> strict_compute_seen;
+    metal::DirectVolumeProbe direct_volume_probe;
+    std::unordered_set<std::uint64_t> strict_compute_declined;
+    std::size_t strict_compute_bytes{};
     using RasterKey = std::tuple<std::size_t, MetalRasterColorLayout, MTLPixelFormat, bool,
                                  MTLPrimitiveTopologyClass, bool, NSUInteger>;
     struct RasterKeyHash {
@@ -5094,6 +5698,9 @@ struct DirectMetalBackend::Impl {
         }
     };
     std::unordered_map<MetalGuestSampler, id<MTLSamplerState>, GuestSamplerHash> guest_samplers;
+    // Pixel-coordinate samplers and normalized guest samplers cannot share a
+    // cache key. The Direct image planner checks every use of the sampler.
+    std::array<id<MTLSamplerState>, 4> direct_pixel_samplers{};
     // Samplers evicted from guest_samplers stay alive: raster batches and binding caches hold
     // them as __unsafe_unretained pointers, and releasing one crashed the daemon in
     // setVertexSamplerState. Sampler states are tiny and GT7 uses a bounded set of them.
@@ -5388,7 +5995,7 @@ struct DirectMetalBackend::Impl {
     // buffers), it is idle and goes back to the free pool instead of being freed.
     std::vector<id<MTLTexture>> issued_raster_textures;
     long raster_tex_idle_retain_count = 0; // 0 disables reclaim
-    std::uint64_t raster_reclaim_frame = UINT64_MAX;
+    bool raster_reclaim_pending = true;
     void ForgetIssuedRasterTexture(id<MTLTexture> tex) {
         for (std::size_t i = issued_raster_textures.size(); i > 0; --i) {
             if (issued_raster_textures[i - 1] == tex) {
@@ -5742,7 +6349,7 @@ struct DirectMetalBackend::Impl {
     std::optional<MetalRasterTarget> PrepareRasterTarget(NativeRasterFrame& frame,
         const DrawColorSurfaces& colors, const MetalGraphicsState& state,
         const ColorOverwriteRows& overwrite_rows = {},
-        bool discard_stencil = false);
+        bool discard_stencil = false, std::optional<MetalColorSlices> direct_slice = {});
     std::vector<std::optional<MetalRasterFullscreenProof>> raster_fullscreen_proofs;
     const MetalRasterFullscreenProof& RasterFullscreenProof(std::size_t shader_set);
     bool MaterializeColorFastClear(const MetalGraphicsState& state);
@@ -5788,7 +6395,78 @@ struct DirectMetalBackend::Impl {
     bool EncodeGeometrySubmission(std::span<const MetalGuestDraw> draws, std::size_t shader_set);
     std::optional<MetalTessellationBuffer> AssembleGeometryLines(const MetalGuestDraw& draw, NativeRasterFrame& frame);
     bool EncodeRasterSubmission(std::span<const MetalGuestDraw> draws, std::size_t shader_set,
-                                bool depth_only);
+                                bool depth_only, bool recaptured = false);
+    bool InitializeDeferredTargets(const MetalGraphicsState& state, bool include_depth = false);
+    struct DirectHtileRestore;
+    MetalDirectDepthSource DirectDepthSource(
+        const NativeRasterFrame* frame, const MetalDirectImageRequirement& req,
+        const MetalGuestSampledDepth& sample, id<MTLTexture> __strong& pinned,
+        std::unique_ptr<DirectHtileRestore>& restore) const;
+    const NativeRasterFrame::Depth* DirectFloatDepthSource(
+        const NativeRasterFrame&, const MetalGuestTexture&, std::string_view* reason = nullptr) const;
+    bool DirectDepthHazardFree(
+        const NativeRasterFrame* frame, const void* producer, GuestMemoryRange range,
+        const DirectHtileRestore* restore = nullptr, std::string_view* float_reason = nullptr) const;
+    bool EncodeOrdinaryRaster(std::span<const MetalGuestDraw> draws, unsigned site = __builtin_LINE(),
+        const MetalVerifiedRasterPrograms* verified = nullptr, const metal::DirectProducerProbe::Failure* failed_input = nullptr);
+    const NativeRasterFrame::Color* DirectArrayColorSource(
+        NativeRasterFrame&, GuestMemoryRange, const MetalGuestTexture&, std::string_view* reject = nullptr);
+    const NativeRasterFrame::Color* DirectColorSource(
+        NativeRasterFrame&, GuestMemoryRange, const MetalGuestTexture&, std::string_view* reject = nullptr,
+        bool* retained = nullptr);
+    RetainedComputeTexture* DirectComputeSource(NativeRasterFrame&, GuestMemoryRange,
+                                                std::size_t* level = nullptr, bool volume = false,
+                                                std::string_view* reject = nullptr);
+    id<MTLTexture> DirectComputeView(const RetainedComputeTexture&, std::size_t,
+        const MetalGuestTexture&, const MetalDirectImageRequirement&, id<MTLTexture> pinned = nil);
+    bool DirectCpuSampleSource(const NativeRasterFrame* frame, GuestMemoryRange range) {
+        const auto [address, size] = range;
+        return !(frame && frame->OverlapsAttachment(address, size)) &&
+            !pending_compute_batch.OverlapsDeferredFence(address, size) &&
+            !(pending_ace_release && AceReleaseConflicts(range)) &&
+            !HasPendingGuestWrites(range) && !OverlapsRetainedAttachment(address, size) &&
+            !OverlapsRetainedComputeBuffer(address, size) && !OverlapsRetainedComputeTexture(address, size);
+    }
+    struct DirectSamples {
+        struct ComputeRead {
+            GuestMemoryRange range;
+            std::shared_ptr<AttachmentProducer> writer;
+            id<MTLTexture> texture;
+            std::size_t level{};
+            id<MTLTexture> view = nil;
+            std::size_t binding{};
+        };
+        struct MipColor {
+            std::array<std::uint32_t, 8> words;
+            std::shared_ptr<RasterPlaneSubmission> submission;
+            id<MTLTexture> texture;
+            std::uint64_t generation;
+            std::size_t binding;
+        };
+        std::optional<MipColor> mip_color;
+        GuestMemoryRange selected_mip{};
+        unsigned mip_level{}, mip_owner{};
+        std::vector<ComputeRead> compute;
+        std::vector<std::shared_ptr<DirectCubeSnapshot>> cubes;
+        std::unique_ptr<metal::DirectCompositeSignal> signal;
+        std::vector<id<MTLTexture>> textures;
+        std::vector<id<MTLSamplerState>> samplers;
+        std::uint64_t mapping{}, writes{}, command{};
+        bool Stable(const GuestMemoryMap& map, const NativeRasterFrame& frame) const {
+            return mapping == map.MappingGeneration() && writes == map.RendererWriteSequence() &&
+                   command == frame.command_id;
+        }
+    };
+    bool TrackDirectComputeReads(NativeRasterFrame&, const DirectSamples&);
+    template<class MipVertex>
+    std::optional<DirectSamples> CaptureDirectSamples(NativeRasterFrame& frame,
+        const direct::FragmentInfo& info, const direct::BindingPlan& bindings,
+        const MipVertex& vertex_mip,
+        const MetalColorSurface* cpu_mip_target,
+        const MetalGuestDepthPass* read_only_depth, const std::function<bool(GuestMemoryRange)>& target_safe,
+        const std::function<bool(GuestMemoryRange)>& readable, std::size_t screen_words, std::size_t shader_words,
+        metal::DirectProducerProbe::Failure* failed_input);
+    bool HasPendingGuestWrites(GuestMemoryRange read);
     struct PrecomputedTessBatch {
         std::size_t batch_index = 0;
         MetalTessellationPipeline* pipeline = nullptr;
@@ -5866,7 +6544,8 @@ struct DirectMetalBackend::Impl {
                                               bool* stale_out = nullptr);
     void RetainComputeTexture(const MetalGuestTexture& image, id<MTLTexture> texture,
                               const std::shared_ptr<AttachmentProducer>& producer,
-                              std::uint32_t valid_levels, std::uint32_t dirty_levels);
+                              std::uint32_t valid_levels, std::uint32_t dirty_levels,
+                              std::uint64_t volume_prior_archives);
     void InvalidateRetainedComputeTextures(std::uint64_t address, std::uint64_t size,
                                            id<MTLTexture> keep = nil);
     struct RetainedComputeBufferMatch {
@@ -6636,6 +7315,7 @@ struct DirectMetalBackend::Impl {
         std::vector<MetalFastResource>* fast_vec = nullptr;
         std::vector<id>* pinned = nullptr;
         RasterStageSnapshot* previous = nullptr;
+        const metal::DirectTriangle* triangle = nullptr;
 
         void Resize(std::size_t n) const {
             if (fast_vec) {
@@ -6874,6 +7554,16 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
     if (impl_->initialized) {
         return true;
     }
+    const auto& routes = config.compile_graphics_programs;
+    if (routes.direct_only && (!config.async_shader_compilation ||
+        routes.direct_fragment != &CompileMetalDirectFragment || routes.raster || routes.geometry ||
+        routes.patch || routes.restore_raster || routes.fragment_transition ||
+        config.compile_compute_program || config.compile_empty_compute || !config.user_dir.empty() ||
+        !config.verified_raster_programs.empty() || !config.verified_tessellation_programs.empty() ||
+        !config.verified_geometry_programs.empty())) {
+        impl_->last_error = "Direct-only preview refuses ordinary compilers, caches and profiles";
+        return false;
+    }
     impl_->config = config;
     impl_->memory_map = memory_map;
     const char* trace_scanout = std::getenv("ARMGT_TRACE_SCANOUT_BACKING");
@@ -6940,7 +7630,7 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
     @autoreleasepool {
         impl_->activity_token = [[NSProcessInfo processInfo]
             beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
-                              reason:@"armGT Metal real-time rendering"];
+                              reason:@"armGT Direct Metal real-time rendering"];
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) {
             impl_->last_error = "MTLCreateSystemDefaultDevice returned nil";
@@ -6954,7 +7644,7 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
 
         // Retained compute resources use queue-local Metal hazard tracking.
         // Only dispatches backed by guest snapshots may use a different queue.
-        if (config.compile_compute_program) {
+        if (config.compile_compute_program || config.compile_graphics_programs.direct_only) {
             impl_->ace_queue = [impl_->device newCommandQueue];
             impl_->ace_queue.label = @"Guest ACE";
             impl_->ace_to_gfx_event = [impl_->device newSharedEvent];
@@ -6979,8 +7669,9 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
                 impl_->present_done_value = 0;
             }
         }
-        impl_->real_present_shutdown->store(false, std::memory_order_release);
-        impl_->real_present_pending->store(false, std::memory_order_release);
+        // Late completions from a previous initialization must stay stopped.
+        impl_->real_present_shutdown = std::make_shared<std::atomic<bool>>(false);
+        impl_->real_present_pending = std::make_shared<std::atomic<bool>>(false);
         impl_->real_present_queue =
             dispatch_queue_create("com.armgt.real-present", DISPATCH_QUEUE_SERIAL);
         impl_->gfx_eop_order_event = [impl_->device newEvent];
@@ -7011,6 +7702,9 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
             return false;
         }
 
+        impl_->direct_signal_seq = 0;
+        impl_->direct_composite_seq = {};
+        impl_->direct_signal.Prepare(impl_->device, config.compile_graphics_programs.direct_only);
         static const bool s_fence_kernel = [] {
             const char* env = std::getenv("ARMGT_FENCE_KERNEL");
             return !env || std::strcmp(env, "0") != 0;
@@ -7242,7 +7936,8 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
         impl_->upload_slab_pool = std::make_shared<UploadSlabPool>();
         impl_->pipeline_archives.Open(impl_->device, config.user_dir, &impl_->shader_compilations_active);
         const auto* raster_seed = std::getenv("ARMGT_RASTER_SEED_DIRECTORY");
-        OpenMetalSpirvMslCache(config.user_dir, false, raster_seed ? raster_seed : "");
+        if (!config.compile_graphics_programs.direct_only)
+            OpenMetalSpirvMslCache(config.user_dir, false, raster_seed ? raster_seed : "");
         if (!config.user_dir.empty()) {
             impl_->shader_functions.OpenWarmList(config.user_dir);
             if (config.async_shader_compilation) {
@@ -7460,6 +8155,14 @@ void DirectMetalBackend::Shutdown() {
     if (!impl_ || !impl_->initialized) {
         return;
     }
+    // Drain the secondary presentation queue while the layer, trace, and
+    // counters it borrows are all still alive.
+    impl_->real_present_shutdown->store(true, std::memory_order_release);
+    if (impl_->real_present_queue) {
+        dispatch_sync(impl_->real_present_queue, ^{});
+        impl_->real_present_queue = nil;
+    }
+    impl_->real_present_pending->store(false, std::memory_order_release);
     impl_->async_compiler.reset();
     impl_->async_pso_compiler.reset();
     impl_->async_tess_compiler.reset();
@@ -7499,14 +8202,16 @@ void DirectMetalBackend::Shutdown() {
         impl_->pending_raster = {};
         impl_->committed_feedback = {};
         impl_->eop_frames.clear();
-        impl_->pending_eop_presents.clear();
-        for (auto& p : impl_->pending_non_eop_presents) {
-            if (p.commands && p.commands.status >= MTLCommandBufferStatusCommitted &&
-                p.commands.status < MTLCommandBufferStatusCompleted) {
-                [p.commands waitUntilCompleted];
+        const auto drain = [](auto& presents) {
+            for (auto& p : presents) {
+                const auto status = p.commands.status;
+                if (status >= MTLCommandBufferStatusCommitted && status < MTLCommandBufferStatusCompleted)
+                    [p.commands waitUntilCompleted];
             }
-        }
-        impl_->pending_non_eop_presents.clear();
+            presents.clear();
+        };
+        drain(impl_->pending_eop_presents);
+        drain(impl_->pending_non_eop_presents);
         impl_->pending_gpu_fences.clear();
         impl_->pending_gpu_fences_mask.Clear();
         impl_->pending_graphics_ops.clear();
@@ -7529,6 +8234,7 @@ void DirectMetalBackend::Shutdown() {
         impl_->geometry_pipelines.clear();
         impl_->tessellation_pipelines.clear();
         impl_->guest_samplers.clear();
+        impl_->direct_pixel_samplers = {};
         impl_->inactive_sampled_textures.clear();
         impl_->cleared_depth_fallbacks.clear();
         impl_->cpu_sampled_textures.Clear();
@@ -7600,6 +8306,8 @@ void DirectMetalBackend::Shutdown() {
         impl_->window_open = false;
         if (impl_->window) {
             [impl_->delegate detachFromWindow:impl_->window];
+            impl_->view.heldKeys = nullptr;
+            impl_->view.modifierFlagsPtr = nullptr;
             [impl_->window close];
             impl_->window = nil;
         }
@@ -7626,6 +8334,7 @@ void DirectMetalBackend::Shutdown() {
         impl_->capture_requested.store(false, std::memory_order_relaxed);
         impl_->free_capture_textures.clear();
         impl_->present_pso = nil;
+        impl_->direct_signal = {};
         impl_->uma_xor_pso = nil;
         impl_->fence_write_pso = nil;
         impl_->builtin_lib = nil;
@@ -7641,12 +8350,6 @@ void DirectMetalBackend::Shutdown() {
         impl_->gfx_eop_order_value = 0;
         impl_->ace_eop_order_event = nil;
         impl_->ace_eop_order_value = 0;
-        impl_->real_present_shutdown->store(true, std::memory_order_release);
-        if (impl_->real_present_queue) {
-            dispatch_sync(impl_->real_present_queue, ^{});
-            impl_->real_present_queue = nil;
-        }
-        impl_->real_present_pending->store(false, std::memory_order_release);
         impl_->ace_queue = nil;
         impl_->present_done_event = nil;
         impl_->present_done_value = 0;
@@ -7991,6 +8694,11 @@ NativeRasterFrame& DirectMetalBackend::Impl::BeginRasterFrame() {
     if (!frame) {
         ++open_ended_epoch;
         frame = &pending_raster.emplace<NativeRasterFrame>();
+        frame->direct_budget = metal::DirectBufferBudget::ForFrame(config.compile_graphics_programs.direct_only);
+        // A rejected scanout can still produce offscreen targets every
+        // frame. Give the pool one idle-owner scan on a miss per new frame,
+        // even while the display continues to show the previous texture.
+        raster_reclaim_pending = true;
         frame->feedback = std::exchange(committed_feedback, {});
         if (pass_probe_dir) {
             const auto flip = frames_presented.load(std::memory_order_relaxed);
@@ -8954,7 +9662,13 @@ bool DirectMetalBackend::Impl::IsScanoutColor(const MetalColorSurface& surface) 
 id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
     NativeRasterFrame& frame, const MetalGuestTexture& target, std::size_t bytes) {
     const auto start = target.address;
+    const bool trace_direct = config.compile_graphics_programs.direct_only && metal::TraceDirect();
+    static const bool inline_color = [] {
+        const char* flag = std::getenv("ARMGT_DIRECT_INLINE_COLOR");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
     const auto fail_reint = [&](const char* why) -> id<MTLTexture> {
+        if (trace_direct) ++perf.direct_seed_results[why];
         if (trace_color_seeds && frames_presented.load(std::memory_order_relaxed) >= 2630) {
             static std::uint32_t reint_fail_traces = 0;
             if (reint_fail_traces < 16) {
@@ -8990,27 +9704,40 @@ id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
     id<MTLBuffer> snapshot = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     std::vector<GuestMemoryRange> gpu_ranges;
     if (!snapshot || !memory_map->ReadSubresource(start, {static_cast<std::byte*>(snapshot.contents), bytes},
-                                                  gpu_ranges) || gpu_ranges.empty()) return nil;
+                                                  gpu_ranges) || gpu_ranges.empty()) return fail_reint("mapping");
     std::vector<MetalColorReinterpretSource> sources;
     std::deque<std::vector<GuestMemoryRange>> ranges;
     std::vector<id<MTLCommandBuffer>> writers;
+    bool same_commands = false;
     std::uint64_t covered = 0;
     for (auto candidate : retained_compute_textures.Lookup(start, bytes)) {
         const auto& entry = *candidate.position;
         if (!entry.dirty_levels || !entry.Overlaps(start, bytes)) continue;
         if (!entry.Available() || !entry.producer || entry.image.layers != 1 ||
             entry.image.type != MetalGuestTextureType::Texture2D ||
-            entry.image.format != MetalGuestTextureFormat::R16Float) return nil;
+            entry.image.format != MetalGuestTextureFormat::R16Float) return fail_reint("source");
         const bool finished = entry.producer->finished.load(std::memory_order_acquire);
-        if (entry.producer->Failed()) return nil;
+        if (entry.producer->Failed()) return fail_reint("producer");
         if (!finished) {
             id<MTLCommandBuffer> writer = entry.producer->gpu_commands;
             // FlushPendingComputeBatch commits the ACE-to-graphics join before
             // returning. Only a direct writer has its entire failure state on this CB.
-            if (!writer || entry.producer->has_publication_dependencies ||
-                writer.status < MTLCommandBufferStatusCommitted ||
-                writer.status == MTLCommandBufferStatusError) return nil;
-            writers.push_back(writer);
+            if (!writer) return fail_reint("no-writer");
+            if (entry.producer->has_publication_dependencies) return fail_reint("dependencies");
+            if (config.compile_graphics_programs.direct_only && inline_color &&
+                metal::DirectInlineColorWriter(entry.producer == frame.current_producer,
+                    entry.producer->has_publication_dependencies, entry.producer->Failed(),
+                    frame.commands, writer, entry.texture)) {
+                // EndActiveRenderPass below orders the reinterpretation on this
+                // producer. Adding its own command to the dependency list would
+                // make completion wait for itself.
+                same_commands = true;
+            } else {
+                if (writer.status < MTLCommandBufferStatusCommitted ||
+                    writer.status == MTLCommandBufferStatusError)
+                    return fail_reint(writer == frame.commands ? "current" : "uncommitted");
+                writers.push_back(writer);
+            }
         }
         for (std::uint32_t level = 0; level < entry.image.mips.size(); ++level) {
             if (!(entry.dirty_levels & (1u << level)) || !entry.MipOverlaps(level, start, bytes)) continue;
@@ -9032,7 +9759,7 @@ id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
     // disjoint ranges, equal byte counts account for every dirty target byte.
     std::uint64_t owned = 0;
     for (auto range : gpu_ranges) owned += range.size;
-    if (covered != owned) return nil;
+    if (covered != owned) return fail_reint("coverage");
     auto remaining = kMaxTessellationBytes - frame.shader_bytes;
     frame.EndActiveRenderPass();
     std::string detail;
@@ -9040,7 +9767,7 @@ id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
         frame.commands, target, snapshot, sources, color_reinterpret_pipelines, remaining, detail);
     if (!texture) {
         if (trace_color_seeds) std::fprintf(stderr, "[armgt-color-reinterpret] %s\n", detail.c_str());
-        return nil;
+        return fail_reint("encode");
     }
     frame.shader_bytes = kMaxTessellationBytes - remaining;
     for (auto writer : writers) {
@@ -9048,6 +9775,7 @@ id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
             frame.color_seed_writers.push_back(writer);
     }
     if (TimelineEnabled()) TimelineEvent("color-gpu-reinterpret", start, covered);
+    if (trace_direct) ++perf.direct_seed_results[same_commands ? "inline" : "ordered"];
     return texture;
 }
 
@@ -9425,6 +10153,7 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
     }
     NativeRasterFrame::Color result{
         .surface = backing, .guest_bytes = guest_bytes, .lost_local_gpu_backing = lost_local_gpu_backing,
+        .prior_archives = rebound_archive_seq,
     };
     if (reuse) {
         result = *previous;
@@ -9468,6 +10197,8 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
             frame.commands_dirty = true;
             ++perf.gpu_img_hits;
         } else if (cpu_image && !gpu_owned) {
+            const auto seed = metal::DirectColorSeed::Capture(*memory_map, frame.command_id, graphics_srt_epoch,
+                config.compile_graphics_programs.direct_only && metal::DirectColorSeed::Enabled());
             const auto decode_uniform_clear = [](MetalColorEncoding enc, MetalColorOrder order,
                                                  std::size_t bpp, std::uint32_t word) -> std::optional<MTLClearColor> {
                 if (word == 0u) return MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
@@ -9631,6 +10362,9 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
                 }
                 result.contents.Initialize({0, backing.slices.End()});
             }
+            if (seed.command && !uma_in_flight && !depth_alias &&
+                !previous && !preserve_prefix && result.shared_padding_valid &&
+                metal::DirectSeedLayout(backing, *cpu_image, guest_bytes)) result.direct_seed = seed;
         } else {
             bool stale = false;
             result.texture = AcquirePooledRasterTexture(backing, ColorPixelFormat(backing), usage, &stale);
@@ -10206,7 +10940,12 @@ bool DirectMetalBackend::Impl::GrowDepthTexture(NativeRasterFrame& frame,
     id<MTLTexture> replacement;
     if (surface.IsSparseDepth16()) {
         frame.EndActiveRenderPass();
+        const auto generation = memory_map->MappingGeneration();
         depth.resident_depth_ranges = memory_map->MappedRanges(surface.address, depth.guest_slice_bytes);
+        if (config.compile_graphics_programs.direct_fragment) {
+            depth.direct_depth_mapping = MetalDirectDepthMapping::Capture(*memory_map,
+                {surface.address, depth.guest_slice_bytes}, depth.resident_depth_ranges, generation);
+        }
         replacement = NewSparseR16Texture(frame.commands, desc, surface.address, surface.width, depth.resident_depth_ranges, last_error);
         if (!replacement) return false;
     } else {
@@ -10663,7 +11402,7 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
     NativeRasterFrame& frame, const DrawColorSurfaces& colors,
     const MetalGraphicsState& graphics,
     const ColorOverwriteRows& overwrite_rows,
-    bool discard_stencil) {
+    bool discard_stencil, std::optional<MetalColorSlices> direct_slice) {
     const bool is_fast_clear = (graphics.color.info & kMetalColorFastClear) != 0;
     const auto same_depth_surface_regs = [](const MetalGuestDepthRegisters& a,
                                             const MetalGuestDepthRegisters& b) noexcept {
@@ -10684,7 +11423,7 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
                a.control_written == b.control_written &&
                (a.control & 3u) == (b.control & 3u);
     };
-    if (frame.active_pass.encoder && frame.cached_target.valid &&
+    if (!direct_slice && frame.active_pass.encoder && frame.cached_target.valid &&
         !(graphics.depth.render_control & 1u) &&
         frame.cached_target.fast_clear == is_fast_clear &&
         (!is_fast_clear || (frame.cached_target.cmask_base == graphics.color.cmask_base &&
@@ -10748,6 +11487,9 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
         layers = std::min(layers, surface->slices.count);
         if (!color) color = &*surface;
     }
+    // Preserve all six layers of backing for alias and texture matching.
+    // Only this view's first layer may be attached or marked dirty.
+    if (direct_slice) layers = direct_slice->count;
     if (depth->surface) depth_slices.count = layers;
     for (std::size_t slot = 0; slot < colors.size(); ++slot) {
         if (!colors[slot]) continue;
@@ -10807,6 +11549,9 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
             target.extra_colors[slot - 1] = binding;
         }
     }
+#if ARMGT_BUILD_COMPARE
+    auto compare_depth = compare.Time(&CompareRecorder::Pass::depth_ns);
+#endif
     if (!registers.control_written) {
         if (!color) {
             last_error = "Depth-only draw requires programmed guest depth registers";
@@ -11015,7 +11760,7 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
         (memory_map && memory_map->RendererWriteSequence() != wr_before)) {
         ++raster_uma_bind_gen;
     }
-    if (!(graphics.depth.render_control & 1u)) {
+    if (!direct_slice && !(graphics.depth.render_control & 1u)) {
         auto cached = target;
         if (cached.color) cached.color_load = MetalRasterLoad::Load;
         for (auto& ec : cached.extra_colors) {
@@ -11067,6 +11812,9 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
     }
     if (race_warmup) race_warmup->MergePrograms(config.verified_raster_programs);
     CompactRasterShaders();
+#if ARMGT_BUILD_COMPARE
+    compare.BeginGraphics(draws);
+#endif
     const auto track_compilation = [this]<typename Compiler>(const Compiler& compile) -> Compiler {
         if (!compile) return {};
         return [this, compiler = &compile](const MetalShaderInputMemory& memory, const MetalGuestDraw& draw,
@@ -11074,6 +11822,10 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             const auto t0 = std::chrono::steady_clock::now();
             const ScopedShaderCompilation compiling{shader_compilations_active};
             auto result = (*compiler)(memory, draw, error);
+#if ARMGT_BUILD_COMPARE
+            compare.Legacy(draw, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count(), result ? std::string_view{} : error);
+#endif
             perf.compile_ns += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - t0).count());
@@ -11085,6 +11837,8 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         track_compilation(config.compile_graphics_programs.patch),
         track_compilation(config.compile_graphics_programs.geometry),
     };
+    compilers.direct_only = config.compile_graphics_programs.direct_only;
+    if (compilers.direct_only) compilers.direct_fragment = config.compile_graphics_programs.direct_fragment;
     // Workers get a reader with no side effects: no GPU syncs or backend state changes off
     // this thread. This thread blocks until they join, so the guest memory map is stable.
     const MetalShaderInputMemory worker_memory{*memory_map};
@@ -11095,6 +11849,9 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         const unsigned hw = std::thread::hardware_concurrency();
         return std::clamp(hw, 2u, 10u);
     }();
+#if ARMGT_BUILD_COMPARE
+    if (!compare.active)
+#endif
     if (s_compile_threads > 1 || config.async_shader_compilation) {
         compilers.parallel.raster = config.compile_graphics_programs.raster;
         compilers.parallel.patch = config.compile_graphics_programs.patch;
@@ -11278,6 +12035,17 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                     auto background = compilers.parallel;
                     background.memory = async_compile_memory.get();
                     background.on_complete = {};
+                    if (const auto direct = config.compile_graphics_programs.direct_fragment;
+                        direct && (background.raster || compilers.direct_only)) {
+                        if (compilers.direct_only) {
+                            background.warm_raster = {};
+                            background.warm_patch = {};
+                            background.warm_geometry = {};
+                            background.raster_prepared = {};
+                        }
+                        background.capture_direct = MakeDirectRasterCapture(device, background.raster, direct,
+                                                                          compilers.direct_only);
+                    }
                     if (background.patch && async_pso_compiler && async_pso_compiler->partners) {
                         // Collect the verified fragment before Metal warmup,
                         // which may still be waiting for other patch jobs.
@@ -11384,6 +12152,42 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
     };
     if (compilers.async) {
         compilers.async_can_defer = [&](std::size_t draw_index) -> bool {
+            if (compilers.direct_only) {
+                const auto& draw = draws[draw_index];
+                const auto& state = draw.state;
+                ++perf.skipped_raster_draws;
+                if (std::ranges::any_of(vo_slots, [&](const auto& slot) {
+                        return slot && slot->address == (std::uint64_t{state.color.base} << 8);
+                    })) {
+                    ++perf.strict_scanout_missing;
+                    if (metal::TraceDirect()) {
+                        const auto& ps = state.Program(MetalGuestGraphicsStage::Ps);
+                        const std::array key{ps.Resources1(), ps.Resources2(), state.primitive,
+                            state.shaders.ps_input_addr, state.color.info, state.shaders.blend_control[0],
+                            state.stage_enable};
+                        auto& passes = perf.strict_screen_passes;
+                        if (passes.size() < 128 || passes.contains(key)) ++passes[key];
+                    }
+                } else if (metal::TraceDirect() && metal::DirectPassStats::Enabled()) {
+                    perf.direct_passes.Record(metal::DirectPassStats::Missing, state, 1);
+                    perf.direct_producers.Record(metal::DirectPassStats::Missing, draw);
+                }
+                if (IsMetalPatchDraw(draw)) {
+                    if (memory_map) metal::ProbeDirectPatch(draw, *memory_map);
+                    ++perf.strict_patch;
+                    return false;
+                }
+                if (state.stage_enable || IsMetalGeometryLineDraw(draw)) {
+                    if (memory_map && IsMetalGeometryLineDraw(draw))
+                        metal::ProbeDirectGeometry(draw, *memory_map);
+                    ++perf.strict_geometry;
+                    return metal::DirectLineCandidate(draw);
+                }
+                if (!state.Program(MetalGuestGraphicsStage::Ps).Address() ||
+                    (!state.color_target_mask && !state.color_export)) { ++perf.strict_depth; return false; }
+                ++perf.strict_missing;
+                return true;
+            }
             while (defer_scanned_until < draw_index) {
                 record_draw_targets(draws[defer_scanned_until++]);
             }
@@ -11436,11 +12240,37 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             depth_strides.Record(*pass->surface, pass->guest_slice_bytes);
         }
     }
-    auto batches = ResolveMetalGraphicsBatches(ShaderInputs(), draws, config.verified_raster_programs,
+    auto batches =
+#if ARMGT_BUILD_COMPARE
+        compare.active && compare.capture
+            ? compare.Select(ShaderInputs(), draws, config, compilers, last_error, graphics_program_index,
+                             shader_code_epoch, depth_strides)
+            :
+#endif
+        ResolveMetalGraphicsBatches(ShaderInputs(), draws, config.verified_raster_programs,
         config.verified_tessellation_programs, compilers, last_error, &config.verified_geometry_programs,
         &graphics_program_index, shader_code_epoch, depth_strides);
     const auto select_t1 = FastPerfNowNs();
     perf.select_ns += select_t1 - select_t0;
+#if ARMGT_BUILD_COMPARE
+    if (compare.active) {
+        compare.batch_selection_ns = select_t1 - select_t0;
+        compare.selection_ns += compare.batch_selection_ns;
+        std::size_t next = 0;
+        if (batches) {
+            for (const auto& batch : *batches) {
+                compare.Omitted(draws, next, batch.first_draw, compilers.direct_only, {});
+                next = batch.first_draw + batch.draw_count;
+            }
+        }
+        compare.Omitted(draws, next, draws.size(), compilers.direct_only, batches ? std::string{} : last_error);
+    }
+    struct CompareEnd {
+        CompareRecorder& sample;
+        std::size_t size;
+        ~CompareEnd() { if (sample.active) sample.draws += size; }
+    } compare_end{compare, draws.size()};
+#endif
     if (!batches) return false;
     InsertDeferredTargetLoads(*batches, deferred_target_loads);
     perf.draws += draws.size();
@@ -11467,11 +12297,15 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         return h;
     };
     std::size_t unwarmed_raster_batches = 0;
+#if ARMGT_BUILD_COMPARE
+    if (!compare.active)
+#endif
     if (s_compile_threads > 1 || async_pso_compiler) {
         const std::size_t threshold = async_pso_compiler ? 1u : 2u;
         for (const auto& batch : *batches) {
             if ((batch.kind != Kind::Raster && batch.kind != Kind::DepthOnly) ||
                 batch.shader_set >= config.verified_raster_programs.size()) continue;
+            if (config.verified_raster_programs[batch.shader_set].direct) continue;
             if (batch.shader_set >= raster_shader_has_pipeline.size() ||
                 !raster_shader_has_pipeline[batch.shader_set] ||
                 !seen_raster_pass_sigs.contains(batch_pso_sig(batch))) {
@@ -11526,6 +12360,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             const bool depth_only = batch.kind == Kind::DepthOnly;
             const auto& verified = config.verified_raster_programs[batch.shader_set];
             const auto& state = first_draw.state;
+            if (verified.direct) { mark_pre_targets(); continue; }
             const auto colors = depth_only
                 ? std::optional{DrawColorSurfaces{}}
                 : ResolveRasterColorSurfaces(state, tmp_err, verified.fragment ? &*verified.fragment : nullptr);
@@ -11660,42 +12495,23 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
     for (std::size_t bi = 0; bi < batches->size(); ++bi) {
         const auto& batch = (*batches)[bi];
         const auto range = draws.subspan(batch.first_draw, batch.draw_count);
+#if ARMGT_BUILD_COMPARE
+        CompareRecorder::Scope compare_scope{compare, perf, compare.Batch(draws, batch)};
+        if (auto* p = compare.current) {
+            if (batch.kind == Kind::Geometry) {
+                const auto& g = config.verified_geometry_programs[batch.shader_set];
+                p->vs = g.copy_shader.gcn;
+                p->ps = g.fragment.program.gcn;
+            } else if (batch.kind == Kind::Tessellation) {
+                const auto& t = config.verified_tessellation_programs[batch.shader_set];
+                p->vs = t.domain.program.gcn;
+                p->ps = t.fragment.program.gcn;
+            }
+        }
+#endif
         if (batch.kind == Kind::InitializeTargets) {
-            const auto& state = range.front().state;
-            auto& pending = BeginRasterFrame();
-            const auto colors = ResolveRasterColorSurfaces(state, last_error);
-            if (!colors) { record_encode(); return false; }
-            auto target = PrepareRasterTarget(pending, *colors, state);
-            if (!target) { record_encode(); return false; }
-            MetalRasterColorFormats formats{};
-            bool clear = false;
-            for (std::size_t i = 0; i < formats.size(); ++i) {
-                const auto attachment = target->ColorAttachmentView(i);
-                if (!attachment.texture) continue;
-                formats[i] = attachment.texture.pixelFormat;
-                clear |= attachment.load == MetalRasterLoad::Clear;
-            }
-            if (clear) {
-                pending.EndActiveRenderPass();
-                auto* pass = MakeMetalRasterPass(*target, device, formats, target->depth.pixelFormat, last_error);
-                if (!pass) { record_encode(); return false; }
-                auto encoder = [pending.commands renderCommandEncoderWithDescriptor:pass];
-                if (!encoder) {
-                    last_error = "Could not initialize deferred mesh attachments";
-                    record_encode();
-                    return false;
-                }
-                [encoder endEncoding];
-                // No mesh ran. Loaded depth and stencil have no new writes.
-                target->depth_write = target->stencil_write = false;
-                RecordDepthStencilWrite(pending, *target);
-                for (std::size_t i = 0; i < formats.size(); ++i) {
-                    const auto attachment = target->ColorAttachmentView(i);
-                    if (attachment.texture && attachment.load == MetalRasterLoad::Clear)
-                        RecordColorWrite(pending, attachment.texture, attachment.slices);
-                }
-                pending.commands_dirty = true;
-            }
+            if (!InitializeDeferredTargets(range.front().state)) { record_encode(); return false; }
+            auto& pending = std::get<NativeRasterFrame>(pending_raster);
             ++pending.feedback.group;
             pending.sealed_upload_slabs = pending.upload_slabs.size();
             continue;
@@ -11708,6 +12524,14 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             precomputed_geo_cursor = 0;
             precomputed_geo_cmd = nil;
             if (!EncodeEliminateFastClear(range.front())) { record_encode(); return false; }
+#if ARMGT_BUILD_COMPARE
+            if (compare.current && ((range.front().state.shaders.color_control >> 4) & 7u) == 2) {
+                ++compare.specials;
+                ++compare.current->encoded;
+                if (auto* frame = std::get_if<NativeRasterFrame>(&pending_raster); frame && frame->commands_dirty)
+                    compare.Command(frame->commands, metal::GpuWork::Graphics);
+            }
+#endif
             continue;
         }
         if (batch.kind == Kind::ColorResolve) {
@@ -11718,6 +12542,14 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             precomputed_geo_cursor = 0;
             precomputed_geo_cmd = nil;
             if (!EncodeColorResolve(range.front().state)) { record_encode(); return false; }
+#if ARMGT_BUILD_COMPARE
+            if (compare.current && compare.current->stage.empty()) {
+                ++compare.specials;
+                ++compare.current->encoded;
+                if (auto* frame = std::get_if<NativeRasterFrame>(&pending_raster))
+                    compare.Command(frame->commands, metal::GpuWork::Graphics);
+            }
+#endif
             continue;
         }
         if (batch.kind == Kind::Geometry) {
@@ -11816,6 +12648,19 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                         ++encoded_frame->feedback.group;
                         encoded_frame->sealed_upload_slabs = encoded_frame->upload_slabs.size();
                     }
+#if ARMGT_BUILD_COMPARE
+                    if (compare.current && consumed > 1) {
+                        auto& pass = *compare.current;
+                        for (std::size_t n = 1; n < consumed; ++n) {
+                            const auto& extra = (*batches)[bi + n];
+                            pass.submitted += extra.draw_count;
+                            for (auto j = extra.first_draw; j < extra.first_draw + extra.draw_count; ++j) {
+                                pass.translate += compare.builds[j].translate;
+                                pass.attempts += compare.builds[j].attempts;
+                            }
+                        }
+                    }
+#endif
                     bi += consumed - 1;
                     continue;
                 }
@@ -11853,6 +12698,12 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                 }
                 frame->ResetSubmissionBudget();
                 continue;
+            }
+            // Reads for the next Direct draw must see the previous draw's
+            // writes, even if the PM4 decoder grouped identical registers.
+            if (batch.kind == Kind::Raster || batch.kind == Kind::DepthOnly) {
+                const auto& direct = config.verified_raster_programs[batch.shader_set].direct;
+                if (direct && (direct->info || direct->vertex)) count = 1;
             }
             const auto group = pending.first(count);
             const bool encoded = batch.kind == Kind::Geometry ?
@@ -11902,6 +12753,40 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
 bool DirectMetalBackend::Impl::EncodeColorResolve(const MetalGraphicsState& state) {
     const auto resolve = ResolveMetalColorResolve(state, last_error);
     if (!resolve) return false;
+    if (config.compile_graphics_programs.direct_only && metal::DirectDeferEmptyResolveEnabled() &&
+        (state.color.info == 0xe028 || state.color.info == 0xf028) && state.color.attrib == 0xa1ce &&
+        !std::holds_alternative<RejectedRasterFrame>(pending_raster) && memory_map) {
+        const auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
+        const auto busy = [&](std::uint64_t a, std::size_t n) {
+            if ((frame && (frame->retired_raster_error || (frame->current_producer && frame->current_producer->Failed()) ||
+                           frame->OverlapsAttachment(a, n))) ||
+                HasPendingGuestWrites({a, n}) || pending_compute_batch.OverlapsDeferredFence(a, n) ||
+                (pending_ace_release && AceReleaseConflicts({a, n})) ||
+                OverlapsRetainedAttachment(a, n) || OverlapsRetainedComputeTexture(a, n) ||
+                OverlapsRetainedComputeBuffer(a, n)) return true;
+            // Keep even partial or failed producers on the normal validation path.
+            if (std::ranges::any_of(retained_float_colors, [&](const auto& color) {
+                    return color.attachment.Overlaps(a, n);
+                })) return true;
+            return std::ranges::any_of(native_scanouts, [&](const auto& slot) {
+                return slot && slot->color.Overlaps(a, n);
+            });
+        };
+        if (metal::DirectEqaaMissingSource(*memory_map, *resolve, busy)) {
+#if ARMGT_BUILD_COMPARE
+            if (compare.current) compare.current->Reject("resolve", "Missing multisample producer");
+#endif
+            if (metal::TraceDirect()) {
+                static std::atomic<unsigned> deferred{};
+                const auto count = deferred.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (count <= 8 || count % 256 == 0)
+                    std::fprintf(stderr, "[armgt-direct-resolve] no_producer=%u cb=%x size=%ux%u\n",
+                                 count, state.color.info, resolve->source.width, resolve->source.height);
+            }
+            return true;
+        }
+    }
+
     auto& frame = BeginRasterFrame();
     const auto* source = PrepareColorAttachment(frame, resolve->source);
     if (!source) return false;
@@ -12451,6 +13336,9 @@ bool DirectMetalBackend::Impl::PrecomputeGeometryPass(
             auto pipeline = geometry_pipelines.find(key);
             if (pipeline == geometry_pipelines.end()) {
                 const ScopedShaderCompilation compiling{shader_compilations_active};
+#if ARMGT_BUILD_COMPARE
+                auto compare_pipeline = compare.Time(&CompareRecorder::Build::pipeline);
+#endif
                 auto compiled = MetalGeometryPipeline::Create(device, verified, color_fmt, depth_fmt, blend,
                                                               viewport->flip_vertex_y, shader_functions,
                                                               pipeline_archives, last_error, target->stencil != nil);
@@ -12702,6 +13590,12 @@ bool DirectMetalBackend::Impl::EncodePrecomputedGeometry(
     frame.commands_dirty = true;
     frame.vertex_count += entry.vertex_count;
     geometry_draws_encoded.fetch_add(entry.draw_count, std::memory_order_relaxed);
+#if ARMGT_BUILD_COMPARE
+    if (compare.current) {
+        compare.current->encoded += entry.draw_count;
+        compare.Command(frame.commands, metal::GpuWork::Graphics);
+    }
+#endif
     return true;
 }
 
@@ -12776,6 +13670,12 @@ bool DirectMetalBackend::Impl::EncodeGeometrySubmission(
             frame.target.depth_load = MetalRasterLoad::Load;
         }
         geometry_draws_encoded.fetch_add(queued.size(), std::memory_order_relaxed);
+#if ARMGT_BUILD_COMPARE
+        if (compare.current) {
+            compare.current->encoded += queued.size();
+            compare.Command(frame.commands, metal::GpuWork::Graphics);
+        }
+#endif
         queued.clear();
         batch_key.reset();
         batch_pipeline = nullptr;
@@ -12834,6 +13734,9 @@ bool DirectMetalBackend::Impl::EncodeGeometrySubmission(
             const auto depth = std::get<2>(*key);
             const auto blend = std::get<4>(*key);
             const auto flip_y = std::get<5>(*key);
+#if ARMGT_BUILD_COMPARE
+            auto compare_pipeline = compare.Time(&CompareRecorder::Build::pipeline);
+#endif
             auto compiled = MetalGeometryPipeline::Create(device, verified, color, depth, blend,
                                                           flip_y, shader_functions, pipeline_archives, last_error, target->stencil != nil);
             if (!compiled) return false;
@@ -12896,12 +13799,1413 @@ const MetalRasterFullscreenProof& DirectMetalBackend::Impl::RasterFullscreenProo
     return *slot;
 }
 
+bool DirectMetalBackend::Impl::InitializeDeferredTargets(const MetalGraphicsState& state, bool include_depth) {
+    auto& pending = BeginRasterFrame();
+    const auto colors = ResolveRasterColorSurfaces(state, last_error);
+    if (!colors) return false;
+    auto target = PrepareRasterTarget(pending, *colors, state);
+    if (!target) return false;
+    MetalRasterColorFormats formats{};
+    bool clear = include_depth && target->depth && target->depth_load == MetalRasterLoad::Clear;
+    for (std::size_t i = 0; i < formats.size(); ++i) {
+        const auto attachment = target->ColorAttachmentView(i);
+        if (!attachment.texture) continue;
+        formats[i] = attachment.texture.pixelFormat;
+        clear |= attachment.load == MetalRasterLoad::Clear;
+    }
+    if (clear) {
+        pending.EndActiveRenderPass();
+        auto* pass = MakeMetalRasterPass(*target, device, formats, target->depth.pixelFormat, last_error);
+        if (!pass) return false;
+        auto encoder = [pending.commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
+            last_error = "Could not initialize deferred mesh attachments";
+            return false;
+        }
+        [encoder endEncoding];
+        // No mesh ran. Loaded depth and stencil have no new writes.
+        target->depth_write = target->stencil_write = false;
+        RecordDepthStencilWrite(pending, *target);
+        for (std::size_t i = 0; i < formats.size(); ++i) {
+            const auto attachment = target->ColorAttachmentView(i);
+            if (attachment.texture && attachment.load == MetalRasterLoad::Clear)
+                RecordColorWrite(pending, attachment.texture, attachment.slices);
+        }
+        pending.commands_dirty = true;
+    }
+    return true;
+}
+
+#include "metal_direct_float_array.h"
+#include "metal_direct_depth_preflight.h"
+#include "metal_direct_color_source.h"
+#include "metal_direct_array_source.h"
+#include "metal_direct_mip_chain.h"
+#include "metal_direct_compute_order.h"
+#include "metal_direct_compute_source.h"
+#include "metal_direct_cube_source.h"
+
+// An invalid Direct input must not poison the verified program or bypass
+// normal PM4 matching. Reuse only an ordinary profile for the live words.
+// A miss queues a fresh reader without joining a pending Direct attempt.
+bool DirectMetalBackend::Impl::EncodeOrdinaryRaster(std::span<const MetalGuestDraw> draws, unsigned site,
+    const MetalVerifiedRasterPrograms* verified, const metal::DirectProducerProbe::Failure* failed_input) {
+    perf.direct_fallback += draws.size();
+#if ARMGT_BUILD_COMPARE
+    compare.Block(site, failed_input);
+#endif
+    if (config.compile_graphics_programs.direct_only) {
+        perf.skipped_raster_draws += draws.size();
+        // A late binding failure is still a deferred draw. Keep the guest
+        // clear before any resolve of this target, as in initial selection.
+        if (memory_map && metal::DirectEqaaClear(*memory_map, draws.front()) &&
+            !EncodeEliminateFastClear(draws.front())) return false;
+        const auto address = std::uint64_t{draws.front().state.color.base} << 8;
+        const bool screen = std::ranges::any_of(vo_slots, [&](const auto& slot) { return slot && slot->address == address; });
+        if (screen)
+            perf.strict_scanout_blocked += draws.size();
+        if (metal::TraceDirect()) {
+            if (!screen && metal::DirectPassStats::Enabled()) {
+                perf.direct_passes.Record(metal::DirectPassStats::Blocked, draws.front().state, draws.size(), site);
+                perf.direct_producers.Record(metal::DirectPassStats::Blocked, draws.front(), site, verified, failed_input);
+            }
+            static std::atomic<unsigned> logged{};
+            const auto n = logged.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<unsigned> screen_logs{};
+            if (n < 32 || n % 16381 == 0 || (screen && screen_logs.fetch_add(1, std::memory_order_relaxed) < 64)) {
+                const auto& d = draws.front();
+                const auto& ps = d.state.Program(MetalGuestGraphicsStage::Ps);
+                std::fprintf(stderr, "[armgt-direct-block] site=%u screen=%u n=%zu count=%u prim=%x ps=%x/%x "
+                    "masks=%x/%x/%x cb=%x\n", site, unsigned(screen), draws.size(), d.count, d.state.primitive,
+                    ps.Resources1(), ps.Resources2(), d.state.color_target_mask, d.state.shaders.color_shader_mask,
+                    d.state.color_export, d.state.color.info);
+            }
+        }
+        return true;
+    }
+    for (const auto& draw : draws) {
+        if (const auto hit = FindOrdinaryMetalRaster(ShaderInputs(), draw,
+                config.verified_raster_programs, graphics_program_index, shader_code_epoch)) {
+            if (!EncodeRasterSubmission({&draw, 1}, *hit, false)) return false;
+            continue;
+        }
+#if ARMGT_BUILD_COMPARE
+        if (compare.active && config.compile_graphics_programs.raster) {
+            const auto start = FastPerfNowNs();
+            auto result = config.compile_graphics_programs.raster(ShaderInputs(), draw, last_error);
+            if (compare.current) {
+                ++compare.current->attempts;
+                compare.current->translate += FastPerfNowNs() - start;
+            }
+            if (!result || result->direct) return false;
+            config.verified_raster_programs.push_back(std::move(*result));
+            const auto hit = FindOrdinaryMetalRaster(ShaderInputs(), draw, config.verified_raster_programs,
+                                                     graphics_program_index, shader_code_epoch);
+            if (!hit || !EncodeRasterSubmission({&draw, 1}, *hit, false)) return false;
+            continue;
+        }
+#endif
+        if (!async_compiler || !async_compiler->DeferOrdinaryRaster(draw)) {
+            last_error = "No ordinary raster compiler for Direct fallback";
+            return false;
+        }
+        if (!InitializeDeferredTargets(draw.state, true)) return false;
+        ++perf.skipped_raster_draws;
+    }
+    return true;
+}
+
+template<class MipVertex>
+std::optional<DirectMetalBackend::Impl::DirectSamples> DirectMetalBackend::Impl::CaptureDirectSamples(
+    NativeRasterFrame& frame, const direct::FragmentInfo& info, const direct::BindingPlan& bindings,
+    const MipVertex& vertex_mip,
+    const MetalColorSurface* cpu_mip_target,
+    const MetalGuestDepthPass* read_only_depth, const std::function<bool(GuestMemoryRange)>& target_safe,
+    const std::function<bool(GuestMemoryRange)>& readable, std::size_t screen_words, std::size_t shader_words,
+    metal::DirectProducerProbe::Failure* failed_input) {
+    static const bool dense_ranges = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_DENSE_RANGES");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const bool trace = metal::TraceDirect();
+    if (trace) ++perf.direct_image_attempts;
+    const auto decline = [&](const char* label) {
+        if (trace) ++perf.direct_image_reasons[label ? label : "unknown"];
+        if (failed_input && failed_input->request.reason.empty())
+            failed_input->request.reason = label ? label : "unknown";
+        if (screen_words) {
+            auto& work = perf.strict_screen_work[screen_words];
+            ++work.image;
+            work.last_image = label ? label : "unknown";
+        }
+        return std::nullopt;
+    };
+    // Diagnose rejected producer shapes without reading the texture, waiting
+    // on the GPU, or writing guest addresses into the display log.
+    const bool stats = trace && config.compile_graphics_programs.direct_only && metal::DirectPassStats::Enabled();
+    std::string_view rejection;
+    GuestMemoryRange rejected_range{};
+    const auto color_miss = [&](const char* reason, const MetalDirectImageRequirement& req,
+                                const MetalVerifiedShaderImage& row) {
+        static const auto* probe = std::getenv("ARMGT_DIRECT_PASS_PROBE");
+        if (stats || (trace && probe && *probe && config.compile_graphics_programs.direct_only)) {
+            const auto [a, n] = rejected_range.size ? rejected_range : GuestMemoryRange{req.address, req.guest_bytes};
+            const auto local = std::ranges::find_if(frame.colors, [&](const auto& c) { return c.Overlaps(a, n); });
+            const auto* retained = FindRetainedFloatColor(a, n);
+            const auto* color = local != frame.colors.end() ? &*local : retained ? &retained->attachment : nullptr;
+            const unsigned owners =
+                unsigned(local != frame.colors.end()) | (unsigned(bool(retained)) << 1) |
+                (unsigned(OverlapsRetainedComputeTexture(a, n)) << 2) |
+                (unsigned(OverlapsRetainedDepth(a, n)) << 3) |
+                (unsigned(OverlapsRetainedComputeBuffer(a, n)) << 4) |
+                (unsigned(!target_safe({a, n})) << 5) | (unsigned(OverlapsReboundFloatColor(a, n)) << 6) |
+                (unsigned(OverlapsReboundComputeTexture(a, n)) << 7);
+            const auto& image = req.native;
+            if (stats) {
+                auto& passes = perf.direct_passes;
+                const metal::DirectPassStats::Source source{static_cast<std::uint32_t>(shader_words), unsigned(image.format),
+                    image.width, image.height, image.layers, image.levels, owners,
+                    unsigned(image.kind), (req.words[3] >> 12) & 15u, unsigned(req.array),
+                    rejection.empty() ? std::string_view(reason) : rejection};
+                passes.Add(passes.sources, source, 1);
+                if (failed_input)
+                    *failed_input = {source, a, req.address, row.shader_image_index.value_or(UINT32_MAX)};
+                if (screen_words) passes.RecordScreenSource({source, reason, row.shader_image_index.value_or(UINT32_MAX),
+                    color ? color->surface.width : 0, color ? color->surface.height : 0,
+                    color && color->surface.address == a,
+                    color && color->contents.Has({0, 1}) && !color->partial.Any() && !color->lost_local_gpu_backing,
+                    color && color->writes.Has({0, 1}), color && color->write_gen, color && color->direct_seed.command});
+            }
+            if (!probe || !*probe) return decline(reason);
+            if (stats && color && rejection == "region" && image.format == MetalGuestTextureFormat::Rg11b10Float)
+                metal::stale_probe::Region(shader_words, req, color->surface);
+            using Shape = std::array<unsigned, 13>;
+            static std::mutex mutex;
+            static std::set<Shape> shapes;
+            const Shape key{unsigned(*reason), unsigned(image.format), unsigned(image.kind), image.width, image.height,
+                image.layers, image.levels, owners, color ? color->surface.width : 0, color ? color->surface.height : 0,
+                unsigned(color && color->surface.address == a), unsigned(color && color->contents.Any()),
+                static_cast<unsigned>(screen_words)};
+            std::unique_lock lock(mutex, std::try_to_lock);
+            if (lock && shapes.size() < (screen_words ? 112 : 80) && shapes.insert(key).second)
+                std::fprintf(stderr, "[armgt-direct-color-reject] reason=%s format=%u kind=%u size=%ux%u "
+                    "layers=%u levels=%u owners=%x source=%ux%u same=%u content=%u screen_words=%u\n",
+                    reason, key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8], key[9], key[10], key[11], key[12]);
+        }
+        return decline(reason);
+    };
+    DirectSamples result;
+    result.mapping = memory_map->MappingGeneration();
+    result.writes = memory_map->RendererWriteSequence();
+    result.command = frame.command_id;
+    cpu_sampled_textures.SyncRendererWrites(*memory_map);
+    // Keep temporary depth slice views local to this draw. A speculative
+    // validation must not import, clear, end or otherwise change a pass.
+    using Descriptor = std::array<std::uint32_t, 8>;
+    std::vector<std::pair<Descriptor, id<MTLTexture>>> depth_views;
+    struct GpuColor {
+        const MetalDirectImageRequirement* req;
+        const NativeRasterFrame::Color* producer;
+        GuestMemoryRange range;
+        std::uint64_t generation;
+        bool snapshot;
+        id<MTLTexture> view;
+        MetalColorSlices slices{0,1};
+    };
+    std::vector<GpuColor> gpu_colors;
+    struct StagedCube {
+        const MetalDirectImageRequirement* req{};
+        std::size_t binding{};
+        std::shared_ptr<DirectCubeSnapshot> snapshot;
+    };
+    std::vector<StagedCube> staged_cubes;
+    struct FloatDepth {
+        const MetalDirectImageRequirement* req;
+        const NativeRasterFrame::Depth* producer;
+        GuestMemoryRange range;
+        std::uint64_t generation;
+        id<MTLTexture> view = nil;
+    };
+    std::vector<FloatDepth> float_depths;
+    const auto float_target = [&](const MetalDirectImageRequirement& req,
+                                  const NativeRasterFrame::Depth& source, GuestMemoryRange range) {
+        if (!req.array) return target_safe(range);
+        return read_only_depth && source.surface == *read_only_depth->surface &&
+               range.address == source.surface.address && range.size == read_only_depth->guest_slice_bytes &&
+               source.guest_slice_bytes == range.size && source.texture.arrayLength == 1;
+    };
+    static const bool allow_float_depth = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_FLOAT_DEPTH");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    static const bool allow_gpu = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_COLOR_SOURCE");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const auto current_color = [&](const GpuColor& gpu, const MetalGuestTexture& image)
+        -> std::optional<MetalGuestTexture> {
+        const bool array = image.type == MetalGuestTextureType::Texture2DArray;
+        auto mip = array ? std::optional{image} : metal::DirectSampleMip(image);
+        if (!mip) return std::nullopt;
+        const auto* producer = array ? DirectArrayColorSource(frame, gpu.range, *mip)
+                                     : DirectColorSource(frame, gpu.range, *mip);
+        if (!producer || producer != gpu.producer || producer->write_gen != gpu.generation) return std::nullopt;
+        return mip;
+    };
+    using MipChain = metal::DirectMipChain;
+    std::vector<MipChain> mip_chains;
+    DirectSamples mip_compute;
+    // The complete chain is staged before any copy. Re-resolve every owner
+    // after encoding as part of Ready, including levels not sampled this frame.
+    const auto resolve_chain = [&](MipChain& chain, const MetalGuestTexture& image, bool recheck) {
+        const auto& req = *chain.req;
+        if (!frame.commands || !frame.commands.retainedReferences ||
+            image.mips.size() != req.native.levels || image.address != req.address ||
+            image.GuestReadBytes() != req.guest_bytes || image.mips.front().guest_offset ||
+            !result.Stable(*memory_map, frame)) return false;
+        auto end = image.address;
+        for (unsigned i = 0; i < req.native.levels; ++i) {
+            const auto fail = [&](std::string_view why) {
+                if (stats) {
+                    rejection = why;
+                    ++perf.direct_passes.mip_failed[i];
+                }
+                return false;
+            };
+            const auto mip = metal::DirectSampleMip(image, i);
+            if (!mip || mip->address < end) return fail("mip-layout");
+            const auto& top = mip->mips.front();
+            const auto a = mip->address, n = mip->GuestReadBytes();
+            const GuestMemoryRange range{a, n};
+            end = a + n;
+            rejected_range = range;
+            auto& owner = chain.owners[i];
+            auto& slice = chain.slices[i];
+            if (recheck) {
+                if (owner.range.address != a || owner.range.size != n) return fail("mip-changed");
+            } else {
+                owner.range = range;
+            }
+            if (!n || !memory_map->IsValidMapping(a, n) || !memory_map->HasUniqueBacking(range) ||
+                memory_map->RangeMayFileAlias(a, n)) return fail("mip-mapping");
+            if (!memory_map->IsSubresourceGpuWritten(a, n) && DirectCpuSampleSource(&frame, range) &&
+                !OverlapsReboundFloatColor(a, n) && !OverlapsReboundDepth(a, n) && !OverlapsReboundComputeTexture(a, n)) {
+                if (slice.texture) return fail("mip-lost");
+                continue;
+            }
+            std::string_view reason;
+            if (const auto* c = DirectColorSource(frame, range, *mip, stats ? &reason : nullptr)) {
+                if (!c->write_gen || c->texture.mipmapLevelCount != 1 ||
+                    !metal::DirectMipStorage(c->texture, image.format)) return fail("mip-color-storage");
+                if (recheck) {
+                    if (owner.color != c || owner.generation != c->write_gen || slice.texture != c->texture)
+                        return fail("mip-color-changed");
+                } else {
+                    owner.color = c;
+                    owner.generation = c->write_gen;
+                    slice.texture = c->texture;
+                    ++chain.colors;
+                }
+                continue;
+            }
+            std::size_t level{};
+            auto* entry = DirectComputeSource(frame, range, &level, false, stats ? &reason : nullptr);
+            if (stats && !entry && reason == "archive-base") {
+                // Inspect the same newest archive, without reading its contents.
+                for (const auto& prior : std::views::reverse(rebound_float_colors)) {
+                    const auto& c = prior.attachment;
+                    if (!c.Overlaps(a, n) || !CoversGuestRange(prior.owned_at_rebind, a, n)) continue;
+                    const auto& s = c.surface;
+                    const auto dirty = !memory_map->IsSubresourceGpuWritten(a, n) ? 0u :
+                        memory_map->IsRangeFullyGpuWritten(a, n) ? 2u : 1u;
+                    auto& p = perf.direct_passes;
+                    p.Add(p.mip_archives, {i, top.width, top.height, top.pitch_blocks, unsigned(mip->layout),
+                        s.width, s.height, s.pitch, s.tile_mode_index, unsigned(s.encoding), dirty,
+                        unsigned(s.GuestSliceBytes() == std::uint64_t{s.width} * s.height * s.BytesPerPixel()),
+                        unsigned(c.contents.Has({0, 1}) && !c.partial.Any() && !c.lost_local_gpu_backing),
+                        unsigned(!target_safe(range))}, 1);
+                    break;
+                }
+            }
+            if (!entry) return fail(reason.empty() ? "mip-owner" : reason);
+            if (!target_safe(range) || !metal::DirectMipStorage(entry->texture, image.format))
+                return fail("mip-compute-storage");
+            auto single = req;
+            single.address = a;
+            single.guest_bytes = n;
+            single.native.width = top.width;
+            single.native.height = top.height;
+            single.native.levels = 1;
+            if (recheck) {
+                if (owner.compute_index >= mip_compute.compute.size()) return fail("mip-compute-changed");
+                const auto& read = mip_compute.compute[owner.compute_index];
+                if (read.writer != entry->producer || read.texture != entry->texture || read.level != level ||
+                    !DirectComputeView(*entry, level, *mip, single, read.view)) return fail("mip-compute-changed");
+            } else {
+                auto view = DirectComputeView(*entry, level, *mip, single);
+                if (!view) return fail("mip-compute-view");
+                owner.compute_index = mip_compute.compute.size();
+                mip_compute.compute.push_back({range, entry->producer, entry->texture, level, view});
+                slice = {entry->texture, 0, static_cast<std::uint32_t>(level)};
+                ++chain.computes;
+            }
+        }
+        if (!chain.colors && !chain.computes) {
+            if (req.array && metal::DirectCpuMipAlias(cpu_mip_target, image)) return true;
+            if (stats) rejection = "mip-no-gpu";
+            return false;
+        }
+        return true;
+    };
+    std::optional<std::size_t> depth_binding;
+    const auto stage_gpu = [&](const MetalDirectImageRequirement& req, std::size_t binding,
+                               std::size_t descriptor) {
+        rejected_range = {};
+        if (stats) rejection = "texture-kind";
+        if (allow_gpu && config.compile_graphics_programs.direct_only &&
+            (req.native.kind == direct::ImageKind::CubeArray || req.native.kind == direct::ImageKind::Cube)) {
+            auto found = std::ranges::find_if(staged_cubes, [&](const StagedCube& c) {
+                return c.snapshot && c.snapshot->req.words == req.words &&
+                       c.snapshot->req.array == req.array &&
+                       c.snapshot->req.first_cube_only == req.first_cube_only;
+            });
+            if (found != staged_cubes.end()) {
+                staged_cubes.push_back({&req, descriptor, found->snapshot});
+                return true;
+            }
+            if (result.cubes.size() >= DirectCubeSnapshot::kMaxPerDraw) {
+                rejection = "cube-multiple";
+                return false;
+            }
+            auto snap = DirectCubeSnapshot::Stage(*this, frame, req, target_safe, readable, rejection);
+            if (!snap) return false;
+            staged_cubes.push_back({&req, descriptor, snap});
+            result.cubes.push_back(std::move(snap));
+            return true;
+        }
+        if (allow_gpu && allow_float_depth && config.compile_graphics_programs.direct_only &&
+            req.native.kind == direct::ImageKind::D2Array && req.native.format == MetalGuestTextureFormat::R32Float &&
+            metal::DirectFloatArrayEnabled()) {
+            if (stats) rejection = "float-array-access";
+            if (!depth_binding || *depth_binding != binding || req.array || req.backing_layers != 1) return false;
+            bool oversized = false;
+            const auto* image = DecodeMetalGuestTextureCached(req.words, req.native.format, req.backing, &oversized);
+            if (!image || oversized || image->mips.size() != 1 || image->address != req.address ||
+                image->GuestReadBytes() != req.guest_bytes || image->guest_first_layer != req.first_layer ||
+                image->layers != 1 || image->layout != MetalGuestTextureLayout::Depth2DThin64) return false;
+            const auto& mip = image->mips.front();
+            const GuestMemoryRange range{image->address + mip.guest_offset, image->GuestLayerBytes(mip)};
+            rejected_range = range;
+            const auto* depth = DirectFloatDepthSource(frame, *image, stats ? &rejection : nullptr);
+            if (!depth) return false;
+            if (!float_target(req, *depth, range)) {
+                if (stats) rejection = "float-array-target";
+                return false;
+            }
+            float_depths.push_back({&req, depth, range, depth->depth_write_gen});
+            return true;
+        }
+        if (allow_gpu && config.compile_graphics_programs.direct_only &&
+            req.native.kind == direct::ImageKind::D2Array && metal::DirectArrayLoad(info,descriptor,req)) {
+            bool oversized = false;
+            const auto* decoded = DecodeMetalGuestTextureCached(req.words,req.native.format,req.backing,&oversized);
+            if (!decoded || oversized || decoded->mips.size() != 1 || decoded->address != req.address ||
+                decoded->GuestReadBytes() != req.guest_bytes || req.guest_bytes <= decoded->mips.front().guest_offset)
+                return false;
+            const auto offset = decoded->mips.front().guest_offset;
+            const GuestMemoryRange range{req.address+offset,req.guest_bytes-offset};
+            rejected_range = range;
+            const auto* color = DirectArrayColorSource(frame,range,*decoded,stats ? &rejection : nullptr);
+            if (!color) return false;
+            // Keep the entire visible array, including siblings. Never sample
+            // an active attachment through a view of its original backing.
+            gpu_colors.push_back({&req,color,range,color->write_gen,true,nil,{req.first_layer,req.backing_layers}});
+            return true;
+        }
+        if (allow_gpu && config.compile_graphics_programs.direct_only && req.native.levels > 1 &&
+            metal::DirectMipSample(info, descriptor, req)) {
+            bool oversized = false;
+            const auto* decoded = DecodeMetalGuestTextureCached(req.words, req.native.format, req.backing, &oversized);
+            if (!decoded || oversized) return false;
+            auto& chain = mip_chains.emplace_back();
+            chain.req = &req;
+            return resolve_chain(chain, MetalGuestTexture(*decoded), false);
+        }
+        const bool volume = req.native.kind == direct::ImageKind::D3;
+        if (volume) {
+            if (!metal::DirectComputeVolumeFormat(req.native.format) || req.array || (req.words[3] >> 28) != 10u ||
+                req.backing != MetalGuestTextureType::Texture3D ||
+                req.native.scalar != direct::ImageScalar::Float) return false;
+            if (stats) rejection = "volume-shape";
+        } else if (req.native.kind != direct::ImageKind::D2 ||
+                   req.backing != MetalGuestTextureType::Texture2D || (req.words[3] >> 28) != 9u) return false;
+        if (!allow_gpu || !config.compile_graphics_programs.direct_only || req.prt || req.comparison || req.status ||
+            req.native.levels != 1 || req.native.layers != 1 || req.native.samples != 1 ||
+            !req.guest_bytes || req.first_layer || req.backing_layers != 1) return false;
+        bool oversized = false;
+        const auto* decoded = DecodeMetalGuestTextureCached(req.words, req.native.format, req.backing, &oversized);
+        if (!decoded || oversized || decoded->mips.size() != 1 || decoded->address != req.address ||
+            decoded->GuestReadBytes() != req.guest_bytes) return false;
+        // Type 9 is a plain D2 resource even when the instruction supplies
+        // an array coordinate. The compiler ignores that extra coordinate.
+        // The entire descriptor remains subject to Ready and Matches.
+        if ((req.array || decoded->mips.front().guest_offset) && !metal::DirectMipViewEnabled()) return false;
+        const auto image = metal::DirectComputeSampleMip(*decoded);
+        if (!image) return false;
+        const GuestMemoryRange range{image->address, image->GuestReadBytes()};
+        rejected_range = range;
+        if (allow_float_depth && (!req.array || read_only_depth) && !req.lod_warning &&
+            req.native.format == MetalGuestTextureFormat::R32Float &&
+            decoded->layout == MetalGuestTextureLayout::Depth2DThin64 && !decoded->mips.front().guest_offset &&
+            (OverlapsRetainedDepth(range.address, range.size) || std::ranges::any_of(frame.depths,
+                [&](const auto& d) { return d.Overlaps(range.address, range.size); }))) {
+            const auto* depth = DirectFloatDepthSource(frame, *decoded, stats ? &rejection : nullptr);
+            if (!depth) return false;
+            if (!float_target(req, *depth, range)) {
+                if (stats) rejection = "float-depth-target";
+                return false;
+            }
+            float_depths.push_back({&req, depth, range, depth->depth_write_gen});
+            return true;
+        }
+        bool retained = false;
+        const auto* color = volume ? nullptr :
+            DirectColorSource(frame, range, *image, stats ? &rejection : nullptr, &retained);
+        if (!color) {
+            std::size_t level{};
+            const auto color_reason = rejection;
+            auto* entry = DirectComputeSource(frame, range, &level, volume, stats ? &rejection : nullptr);
+            if (!entry) {
+                // The compute fallback can hide a more specific color rejection.
+                // Report both for full and half resolution scene inputs.
+                const bool half_res = req.native.format == MetalGuestTextureFormat::Rg16Float &&
+                    req.native.width == 960 && req.native.height == 540;
+                const bool full_res = req.native.format == MetalGuestTextureFormat::Rg11b10Float &&
+                    req.native.width == 1920 && req.native.height == 1080;
+                if (stats && (half_res || full_res) && rejection == "compute-extent") {
+                    static std::atomic<unsigned> samples[2]{};
+                    auto& count = samples[half_res];
+                    if (count.load(std::memory_order_relaxed) < 12 && count.fetch_add(1, std::memory_order_relaxed) < 12) {
+                        for (auto hit : retained_compute_textures.Lookup(range.address, range.size)) {
+                            const auto& prior = *hit.position;
+                            if (!prior.Overlaps(range.address, range.size) || prior.image.mips.empty()) continue;
+                            const auto& m = prior.image.mips.front();
+                            std::fprintf(stderr, "[armgt-direct-scene-extent] width=%u color=%.*s requested=%llu "
+                                "offset=%lld span=%llu format=%u size=%ux%u pitch=%u levels=%zu valid=%x dirty=%x\n",
+                                req.native.width, int(color_reason.size()), color_reason.data(),
+                                static_cast<unsigned long long>(range.size),
+                                static_cast<long long>(prior.min_addr) - static_cast<long long>(range.address),
+                                static_cast<unsigned long long>(prior.max_addr - prior.min_addr), unsigned(prior.image.format),
+                                m.width, m.height, m.pitch_blocks, prior.image.mips.size(),
+                                unsigned(prior.valid_levels), unsigned(prior.dirty_levels));
+                            break;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (!target_safe(range)) {
+                if (stats) rejection = volume ? "volume-target" : "compute-target";
+                return false;
+            }
+            auto view = DirectComputeView(*entry, level, *image, req);
+            if (!view) {
+                if (stats) rejection = volume ? "volume-view" : "compute-view";
+                return false;
+            }
+            result.compute.push_back({range, entry->producer, entry->texture, level, view, binding});
+            return true;
+        }
+        if (!color->write_gen && !target_safe(range)) {
+            if (stats) rejection = "seed-feedback";
+            return false;
+        }
+        // The feedback pool pins sampled copies only for local attachments.
+        // A cached crop carried by a retained color may have been recycled.
+        const bool fresh_crop = retained &&
+            (req.native.width != color->surface.width || req.native.height != color->surface.height);
+        gpu_colors.push_back({&req, color, range, color->write_gen, fresh_crop || !target_safe(range), nil});
+        return true;
+    };
+    MetalDirectImagePreflight check;
+    check.memory = memory_map;
+    check.epoch = [&] {
+        return MetalDirectImagePreflight::Epoch{frame.command_id, cpu_sampled_textures.WriteLogCursor(),
+                                                 frame.shader_bytes, frame.index_bytes};
+    };
+    std::unique_ptr<DirectHtileRestore> htile;
+    check.depth = [&](const auto& req, const MetalGuestSampledDepth& sample) {
+        for (auto& [words, view] : depth_views) {
+            if (words == req.words) return DirectDepthSource(&frame, req, sample, view, htile);
+        }
+        auto& pinned = depth_views.emplace_back(req.words, nil).second;
+        return DirectDepthSource(&frame, req, sample, pinned, htile);
+    };
+    // Only the opt-in Direct path on the tested family. The descriptor,
+    // sampler, mapping identity, producer and status consumers have separate
+    // guards. The compiler proves the comparison data is ignored on a miss.
+    check.sparse_compare = [&](const MetalDirectImageRequirement& req) {
+        return req.sparse_depth_status && req.prt && req.comparison &&
+               [device supportsFamily:MTLGPUFamilyApple9];
+    };
+    bool depth_target = false;
+    check.hazard_free = [&](auto owner, const void* producer, GuestMemoryRange range) {
+        if (owner == MetalDirectOwner::Gpu) {
+            for (const auto& cube : result.cubes)
+                if (cube.get() == producer) return cube->Covers(range) && target_safe(range);
+            for (const auto& chain : mip_chains)
+                if (&chain == producer) return chain.Covers(range);
+            for (const auto& d : float_depths)
+                if (d.producer == producer && d.range.address == range.address && d.range.size == range.size)
+                    return d.view && d.producer->depth_write_gen == d.generation &&
+                           float_target(*d.req, *d.producer, range) &&
+                           RootMetalTexture(d.view) != RootMetalTexture(d.producer->texture) &&
+                           DirectDepthHazardFree(&frame, producer, range);
+            for (const auto& read : result.compute)
+                if (read.writer.get() == producer && read.range.address == range.address &&
+                    read.range.size == range.size) return target_safe(range);
+            return std::ranges::any_of(gpu_colors, [&](const GpuColor& c) {
+                return c.producer == producer && c.view && c.generation == c.producer->write_gen &&
+                    c.range.address == range.address && c.range.size == range.size &&
+                    (c.snapshot ? RootMetalTexture(c.view) != RootMetalTexture(c.producer->texture)
+                                : target_safe(range));
+            });
+        }
+        if (owner == MetalDirectOwner::Depth) {
+            if (!target_safe(range)) { depth_target = true; return false; }
+            if (!DirectDepthHazardFree(&frame, producer, range, htile.get())) return false;
+            return !htile || htile->source != producer || htile->Verify(*memory_map, target_safe);
+        }
+        return owner == MetalDirectOwner::Cpu && readable(range);
+    };
+    static const bool allow_bgra = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_BGRA_COLOR");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    static const bool allow_bgr10 = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_BGR10_COLOR");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const auto bgra_color = [](const GpuColor& c) {
+        const auto& color = *c.producer;
+        if (color.surface.order != MetalColorOrder::Bgra || !c.view) return false;
+        if (c.req->native.format == MetalGuestTextureFormat::Rgb10a2Unorm) {
+            if (color.surface.encoding != MetalColorEncoding::Unorm10) return false;
+        } else if (color.surface.encoding != MetalColorEncoding::Unorm &&
+                   color.surface.encoding != MetalColorEncoding::Srgb) return false;
+        const bool copy = c.snapshot || color.surface.width != c.req->native.width ||
+                          color.surface.height != c.req->native.height;
+        return copy == (RootMetalTexture(c.view) != RootMetalTexture(color.texture)) &&
+               MatchesMetalDirectBgraColorView(c.view,color.texture,*c.req);
+    };
+    check.matches = [&](const auto& req, const void* view) {
+        if (MatchesMetalDirectImageView((__bridge id<MTLTexture>)view, req)) return true;
+        if (!(req.native.format == MetalGuestTextureFormat::Rgb10a2Unorm ? allow_bgr10 : allow_bgra)) return false;
+        const auto it = std::ranges::find(gpu_colors, &req, &GpuColor::req);
+        return it != gpu_colors.end() && (__bridge const void*)it->view == view && bgra_color(*it);
+    };
+    std::uint32_t color_prt = 0;
+    const char* staging_issue = nullptr;
+    const auto staging = [&](const MetalDirectImageRequirement& req) {
+        if (!req.prt || req.comparison) {
+            const bool ready = check(req);
+            if (!ready) staging_issue = req.comparison ? "depth-proof" : "status-proof";
+            return ready;
+        }
+        if (!MetalDirectPrtColorEnabled()) {
+            staging_issue = "prt-disabled";
+            return false;
+        }
+        // Only authorize a normal upload of fully present CPU bytes here.
+        // Ready must independently reprove every actual mip and pinned view.
+        using Stage = MetalDirectImagePreflight::ColorStage;
+        auto& p = perf.direct_prt;
+        switch (check.StageColorPrt(req)) {
+        case Stage::Ready: ++p.stage; ++color_prt; return true;
+        case Stage::Shape: ++p.shape; staging_issue = "prt-shape"; break;
+        case Stage::Hole: ++p.hole; staging_issue = "prt-hole"; break;
+        case Stage::Backing: ++p.backing; staging_issue = "prt-backing"; break;
+        case Stage::Gpu: ++p.gpu; staging_issue = "prt-gpu"; break;
+        case Stage::Hazard: ++p.hazard; staging_issue = "prt-hazard"; break;
+        }
+        return false;
+    };
+    const char* issue = nullptr;
+    const auto plan = MakeMetalDirectImagePlan(info, bindings, staging, true, trace ? &issue : nullptr);
+    if (!plan) return decline(staging_issue ? staging_issue : issue);
+    const char* mip_issue = nullptr;
+    const auto selected = allow_gpu && dense_ranges && config.compile_graphics_programs.direct_only ?
+        metal::DirectVertexMip(info, *plan, vertex_mip, mip_issue) : std::nullopt;
+    if (stats && mip_issue) ++perf.direct_passes.vertex_mip_misses[mip_issue];
+    std::vector<MetalDirectImageRequirement> split;
+    if (!selected && allow_gpu && allow_float_depth && dense_ranges &&
+        config.compile_graphics_programs.direct_only && metal::DirectFloatArrayEnabled() &&
+        plan->omitted.empty() && plan->requirements.size() == plan->images.size()) {
+        for (std::size_t i = 0; i < plan->requirements.size(); ++i) {
+            const auto& req = plan->requirements[i];
+            if (req.native.kind != direct::ImageKind::D2Array) continue;
+            const auto layer = metal::DirectFloatArrayLayer(info, plan->images[i].descriptor_binding, req);
+            if (!layer) continue;
+            if (std::ranges::any_of(plan->requirements, [](const auto& r) {
+                    return r.status || r.prt || r.comparison || r.first_cube_only || r.lod_warning;
+                })) break;
+            constexpr std::uint64_t stride = 256 * 256 * sizeof(float);
+            const auto address = req.address + layer->first_layer * stride;
+            if (!frame.OverlapsDepth(address, stride) && !OverlapsRetainedDepth(address, stride)) continue;
+            split = plan->requirements;
+            split[i] = *layer;
+            depth_binding = i;
+            break;
+        }
+    }
+    const auto requirements = selected ? std::span(&*selected, 1) : split.empty() ?
+        std::span(plan->requirements) : std::span<const MetalDirectImageRequirement>(split);
+    result.textures.resize(info.bindings.size());
+    result.samplers.resize(info.bindings.size());
+    // Never read a GPU-produced resource through a stale CPU mapping. Reject
+    // the whole draw before the first upload if any image needs a producer.
+    for (std::size_t binding = 0; binding < requirements.size(); ++binding) {
+        const auto& req = requirements[binding];
+        if (req.comparison) {
+            if (!check(req)) return decline(depth_target ? "depth-target" : "depth");
+            continue;
+        }
+        if (req.prt) continue; // full CPU source checked in staging
+        if (dense_ranges) {
+            using Stage = MetalDirectImagePreflight::ColorStage;
+            if (depth_binding && *depth_binding == binding) {
+                if (stage_gpu(req, binding, plan->images[binding].descriptor_binding)) continue;
+                return color_miss("gpu", req, plan->images[binding]);
+            }
+            switch (check.StageColor(req)) {
+            case Stage::Ready: continue;
+            case Stage::Shape: return decline("shape");
+            case Stage::Hole: return decline("hole");
+            case Stage::Backing: return decline("backing");
+            case Stage::Gpu:
+                if (stage_gpu(req, binding, plan->images[binding].descriptor_binding)) continue;
+                return color_miss("gpu", req, plan->images[binding]);
+            case Stage::Hazard:
+                if (stage_gpu(req, binding, plan->images[binding].descriptor_binding)) continue;
+                return color_miss("hazard", req, plan->images[binding]);
+            }
+        }
+        const GuestMemoryRange range{req.address, req.guest_bytes};
+        if (req.status || !range.size) return decline("shape");
+        if (!memory_map->IsValidMapping(range.address, range.size)) return decline("hole");
+        if (!memory_map->HasUniqueBacking(range)) return decline("backing");
+        if (memory_map->IsSubresourceGpuWritten(range.address, range.size)) return decline("gpu");
+        if (!readable(range)) return decline("hazard");
+    }
+    if ((color_prt || dense_ranges) && !result.Stable(*memory_map, frame)) return decline("stale-stage");
+    std::string error;
+    bool mip_reads_tracked = false;
+    for (std::size_t i = 0; i < requirements.size(); ++i) {
+        const auto& req = requirements[i];
+        if (std::ranges::any_of(staged_cubes, [&](const StagedCube& c) { return c.req == &req; })) continue;
+        const auto index = plan->images[i].descriptor_binding;
+        if (req.comparison) {
+            for (const auto& [words, view] : depth_views) {
+                if (words == req.words) result.textures[index] = view;
+            }
+            if (!result.textures[index]) return decline("depth-view");
+            continue;
+        }
+        bool oversized = false;
+        const auto* cached = DecodeMetalGuestTextureCached(req.words, req.native.format, req.backing, &oversized);
+        if (!cached || oversized) return decline("texture-decode");
+        if (frame.shader_bytes > kMaxTessellationBytes) return decline("shader-budget");
+        auto image = *cached;
+        if (req.first_cube_only) {
+            if (image.layers != req.backing_layers || !req.UploadLayers()) return decline("prefix");
+            // Keep mip offsets and the original guest_first_layer unchanged.
+            image.layers = req.UploadLayers();
+        }
+        auto remaining = kMaxTessellationBytes - frame.shader_bytes;
+        if (auto chain = std::ranges::find(mip_chains, &req, &MipChain::req); chain != mip_chains.end()) {
+            if (req.guest_bytes > remaining || !result.Stable(*memory_map, frame)) return decline("mip-budget");
+            // CPU target aliases are safe only through this detached snapshot.
+            // Each level has its own hazard check. Track the compute read at
+            // the copy, even if a later resource prevents the consumer draw.
+            frame.EndActiveRenderPass();
+            if (!mip_reads_tracked && !mip_compute.compute.empty()) {
+                mip_compute.mapping = result.mapping;
+                mip_compute.writes = result.writes;
+                if (!TrackDirectComputeReads(frame, mip_compute)) return decline("mip-compute-read");
+                mip_reads_tracked = true;
+            }
+            frame.commands_dirty = true;
+            chain->view = UploadMixedGuestTexture(frame.commands, *memory_map, image,
+                std::span{chain->slices}.first(image.mips.size()), remaining, error, true);
+            frame.shader_bytes = kMaxTessellationBytes - remaining;
+            if (!chain->view || !MatchesMetalDirectImageView(chain->view, req)) return decline("mip-view");
+            result.textures[index] = chain->view;
+            continue;
+        }
+        if (auto d = std::ranges::find(float_depths, &req, &FloatDepth::req); d != float_depths.end()) {
+            const auto* source = DirectFloatDepthSource(frame, image);
+            if (!source || d->producer != source || d->generation != source->depth_write_gen ||
+                !float_target(req, *source, d->range)) return decline("float-depth-stale");
+            const auto& mip = image.mips.front();
+            auto& previous = frame.direct_read_only_depth;
+            id<MTLTexture> copy = nil;
+            if (req.array && previous.source == source->texture && previous.generation == d->generation &&
+                previous.mapping == result.mapping && previous.copy.width == mip.width &&
+                previous.copy.height == mip.height) {
+                copy = previous.copy;
+                if (stats) ++perf.direct_passes.readonly_depth_hits;
+            } else {
+                const auto bytes = image.TightSliceBytes(mip);
+                if (!bytes || bytes > remaining) return decline("float-depth-budget");
+                // Do not bind a depth texture to a float color parameter. Copy
+                // without a CPU wait, preserving all guest channel selectors.
+                frame.EndActiveRenderPass();
+                std::optional<ScopedShaderCompilation> compiling;
+                if (!depth_float_copy_pso) compiling.emplace(shader_compilations_active);
+                copy = EncodeMetalDepthFloatCopy(frame.commands, source->texture, image.guest_first_layer,
+                    MTLSizeMake(mip.width, mip.height, 1), depth_float_copy_pso, error);
+                if (!copy) return decline("float-depth-copy");
+                frame.commands_dirty = true;
+                frame.shader_bytes += bytes;
+                if (req.array) {
+                    previous = {source->texture, copy, d->generation, result.mapping};
+                    if (stats) ++perf.direct_passes.readonly_depth_copies;
+                }
+            }
+            d->view = MakeGuestColorSampleView(copy, image);
+            if (!MatchesMetalDirectImageView(d->view, req)) return decline("float-depth-view");
+            result.textures[index] = d->view;
+            continue;
+        }
+        if (auto gpu = std::ranges::find(gpu_colors, &req, &GpuColor::req); gpu != gpu_colors.end()) {
+            // A feedback draw must see the previous contents of its target.
+            // Split and copy on the same queue before opening the next pass.
+            const auto mip = current_color(*gpu,image);
+            if (!mip) return decline("gpu-stale");
+            const auto before = remaining;
+            gpu->view = SampleColorAttachment(frame.commands, *gpu->producer, gpu->slices, *mip, gpu->snapshot,
+                                               remaining, error, &frame);
+            frame.commands_dirty |= before != remaining;
+            frame.shader_bytes = kMaxTessellationBytes - remaining;
+            const bool alias = gpu->view && gpu->snapshot &&
+                RootMetalTexture(gpu->view) == RootMetalTexture(gpu->producer->texture);
+            if (!gpu->view || alias || !MatchesMetalDirectImageView(gpu->view, req)) {
+                const bool ten_bit = req.native.format == MetalGuestTextureFormat::Rgb10a2Unorm;
+                const bool enabled = ten_bit ? allow_bgr10 : allow_bgra;
+                const bool bgra = !alias && (enabled || stats) && bgra_color(*gpu);
+                if (stats) {
+                    auto& p = perf.direct_passes;
+                    if (!gpu->view) ++p.view_missing;
+                    else if (alias) ++p.view_alias;
+                    else if (!bgra) ++p.view_shape;
+                    else if (ten_bit) ++(enabled ? p.bgr10_accepted : p.bgr10_disabled);
+                    else if (!enabled) ++p.bgra_disabled;
+                    else ++p.bgra_accepted;
+                }
+                if (!bgra || !enabled) {
+                    if (!stats) return decline("gpu-view");
+                    rejected_range = gpu->range;
+                    rejection = !gpu->view ? "view-missing" : alias ? "view-alias" :
+                                !bgra ? "view-shape" : ten_bit ? "view-bgr10" : "view-bgra";
+                    return color_miss("gpu-view", req, plan->images[i]);
+                }
+            }
+            result.textures[index] = gpu->view;
+            continue;
+        }
+        if (const auto match = std::ranges::find(result.compute, i, &DirectSamples::ComputeRead::binding);
+            match != result.compute.end()) {
+            result.textures[index] = match->view;
+            continue;
+        }
+        auto backing = cpu_sampled_textures.Upload(device, *memory_map, image, remaining, error, {}, nullptr, false);
+        frame.shader_bytes = kMaxTessellationBytes - remaining;
+        auto view = MakeMetalDirectImageView(backing, req);
+        if (!view || (req.prt && view != backing)) {
+            if (req.prt) ++perf.direct_prt.upload;
+            if (!backing) return decline("upload");
+            return decline(req.native.kind == direct::ImageKind::Cube ||
+                           req.native.kind == direct::ImageKind::CubeArray ? "cube-view" : "view");
+        }
+        result.textures[index] = view;
+    }
+    for (std::size_t i = 0; i < plan->samplers.size(); ++i) {
+        const auto& row = plan->samplers[i];
+        const auto sampler = DecodeMetalGuestSampler(plan->sampler_words[i], row.depth_comparison, false);
+        if (!sampler) return decline("sampler");
+        if (plan->sampler_words[i][0] & (1u << 15)) {
+            const bool border = (plan->sampler_words[i][0] & 7u) == 6u;
+            auto& pixel = direct_pixel_samplers[unsigned(sampler->min_linear) + 2u * unsigned(border)];
+            if (!pixel) pixel = MakeDirectPixelSampler(device, sampler->min_linear, error, border);
+            if (!pixel) return decline("sampler-state");
+            result.samplers[row.descriptor_binding] = pixel;
+            continue;
+        }
+        if (const auto found = guest_samplers.find(*sampler); found != guest_samplers.end()) {
+            result.samplers[row.descriptor_binding] = found->second;
+        } else {
+            auto state = MakeGuestSampler(device, *sampler, error);
+            if (!state) return decline("sampler-state");
+            if (guest_samplers.size() == 256) RetireGuestSamplers();
+            guest_samplers.emplace(*sampler, state);
+            result.samplers[row.descriptor_binding] = state;
+        }
+    }
+    for (const auto& cube : result.cubes) {
+        if (const auto* failure = cube->PrepareFailure(*this, frame)) return decline(failure);
+    }
+    for (const auto& staged : staged_cubes) {
+        result.textures[staged.binding] = staged.snapshot->view;
+    }
+    check.texture = [&](const auto& req, const MetalGuestTexture& image) -> MetalDirectTextureSource {
+        if (auto chain = std::ranges::find(mip_chains, &req, &MipChain::req); chain != mip_chains.end()) {
+            if (!chain->view || !resolve_chain(*chain, image, true)) return {};
+            return {MetalDirectOwner::Gpu, &image, &*chain, (__bridge const void*)chain->view,
+                    (1u << req.native.levels) - 1u};
+        }
+        if (auto staged = std::ranges::find(staged_cubes, &req, &StagedCube::req); staged != staged_cubes.end()) {
+            const auto& cube = staged->snapshot;
+            if (!cube || !cube->Fresh(*this)) return {};
+            return {MetalDirectOwner::Gpu, &cube->image, cube.get(),
+                (__bridge const void*)cube->view, cube->LevelMask()};
+        }
+        if (auto d = std::ranges::find(float_depths, &req, &FloatDepth::req); d != float_depths.end()) {
+            const auto* source = DirectFloatDepthSource(frame, image);
+            if (!source || !d->view || d->producer != source || d->generation != source->depth_write_gen) return {};
+            return {MetalDirectOwner::Gpu, &image, source, (__bridge const void*)d->view, 1};
+        }
+        if (auto gpu = std::ranges::find(gpu_colors, &req, &GpuColor::req); gpu != gpu_colors.end()) {
+            if (!gpu->view || !current_color(*gpu,image)) return {};
+            return {MetalDirectOwner::Gpu, &image, gpu->producer, (__bridge const void*)gpu->view, 1};
+        }
+        for (const auto& read : result.compute) {
+            if (read.binding >= requirements.size() || &requirements[read.binding] != &req) continue;
+            const auto mip = metal::DirectComputeSampleMip(image);
+            std::size_t level{};
+            auto* entry = DirectComputeSource(frame, read.range, &level, image.type == MetalGuestTextureType::Texture3D);
+            if (!mip || !entry || entry->producer != read.writer || entry->texture != read.texture ||
+                level != read.level || !read.view || !DirectComputeView(*entry, level, *mip, req, read.view))
+                return {};
+            return {MetalDirectOwner::Gpu, &image, read.writer.get(), (__bridge const void*)read.view, 1};
+        }
+        __unsafe_unretained id<MTLTexture> backing = nil;
+        if (!cpu_sampled_textures.PeekCompleteGraphics(device, *memory_map, image, backing)) {
+            if (req.prt) ++perf.direct_prt.stale;
+            issue = "cache";
+            return {};
+        }
+        const auto it = std::ranges::find_if(requirements, [&](const auto& entry) { return &entry == &req; });
+        if (it == requirements.end()) return {};
+        auto view = result.textures[plan->images[it - requirements.begin()].descriptor_binding];
+        if (view != backing && (req.prt || view.parentTexture != backing)) return {};
+        return {MetalDirectOwner::Cpu, &image, (__bridge const void*)backing, (__bridge const void*)view,
+                (1u << req.native.levels) - 1u};
+    };
+    // The projected case has exactly one non-status texture. Verify the
+    // complete original descriptor and sampler before checking ownership,
+    // residency, hazards and view identity for its one reachable level.
+    const auto ready_array = [&] {
+        // Match every original binding and sampler, then recheck the complete
+        // live set including the selected array layer in one stable epoch.
+        const auto mapping = memory_map->MappingGeneration();
+        const auto writes = memory_map->RendererWriteSequence();
+        const auto before = check.epoch();
+        return plan->Matches(bindings) && std::ranges::all_of(requirements, std::cref(check)) &&
+               check.epoch() == before && memory_map->RendererWriteSequence() == writes &&
+               memory_map->MappingGeneration() == mapping;
+    };
+    const bool ready = selected ? (plan->Matches(bindings) && check(*selected)) :
+        depth_binding ? ready_array() : check.Ready(*plan, bindings);
+    if (!ready) return decline(issue ? issue : "recheck");
+    if (!result.Stable(*memory_map, frame)) return decline("stale-view");
+    // All bindings are proven. Only now may a real clear end the active pass.
+    if (htile) {
+        const auto* source = htile->source;
+        const GuestMemoryRange data{source->surface.address, source->guest_bytes};
+        if (!htile->verified || !target_safe(data) ||
+            !DirectDepthHazardFree(&frame, source, data, htile.get()) ||
+            !htile->Verify(*memory_map, target_safe, true) || !result.Stable(*memory_map, frame))
+            return decline("htile-stale");
+        const auto it = std::ranges::find_if(frame.depths, [&](const auto& d) { return &d == source; });
+        if (htile->local && it == frame.depths.end()) return decline("htile-owner");
+        auto* depth = htile->local ? &*it : ImportDepth(frame, source->surface, source->guest_slice_bytes);
+        if (!depth || depth->texture != source->texture ||
+            depth->depth_submission != source->depth_submission || !htile->Matches(*depth) ||
+            !ApplyHtileClears(frame, *depth, DirectHtileRestore::kLayers, htile->restore))
+            return decline("htile-restore");
+        if (trace) {
+            static std::atomic<unsigned> samples{};
+            if (samples.load(std::memory_order_relaxed) < 8 &&
+                samples.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[armgt-direct-htile] restored=%u local=%u\n",
+                             htile->count, unsigned(htile->local));
+        }
+    }
+    for (const auto& cube : result.cubes) {
+        if (!cube->Encode(*this, frame)) return decline("cube-encode");
+        DirectCubeSnapshot::Remember(frame, cube);
+    }
+    if (metal::DirectCompositeSeries::Tracks(screen_words))
+        metal::ProbeDirectCompositeImages(screen_words, *plan, gpu_colors, result.compute);
+    // Sample only after an accepted draw and at an existing pass boundary.
+    const auto sequence = stats ? direct_composite_seq.Next(screen_words) : 0;
+    if (sequence && direct_signal.Due(sequence)) {
+        result.signal = std::make_unique<metal::DirectCompositeSignal>();
+        result.signal->signal = direct_signal;
+        result.signal->sequence = sequence;
+        result.signal->words = screen_words;
+        for (std::size_t i = 0; i < plan->images.size(); ++i) {
+            const auto& row = plan->images[i];
+            if (!row.shader_image_index || row.descriptor_binding >= result.textures.size()) continue;
+            const auto previous = result.signal->count;
+            result.signal->Add(*row.shader_image_index, result.textures[row.descriptor_binding]);
+            if (result.signal->count != previous && i < plan->requirements.size()) {
+                perf.direct_passes.ReportCandidate(screen_words, sequence, *row.shader_image_index,
+                                                   plan->requirements[i].address);
+                perf.direct_producers.Report(*memory_map, screen_words, sequence, *row.shader_image_index,
+                                             plan->requirements[i]);
+            }
+        }
+    }
+    if (sequence) perf.direct_producers.written = 0;
+    if (stats) for (const auto& chain : mip_chains) {
+        auto& p = perf.direct_passes;
+        ++p.mip_chains;
+        p.mip_colors += chain.colors;
+        p.mip_compute += chain.computes;
+        p.mip_cpu += chain.req->native.levels - chain.colors - chain.computes;
+        if (!chain.colors && !chain.computes) ++p.mip_cpu_targets;
+    }
+    perf.direct_bound_colors += gpu_colors.size();
+    perf.direct_bound_compute += result.compute.size() + result.cubes.size();
+    perf.direct_depth_float += float_depths.size();
+    perf.direct_feedback_copies += std::ranges::count(gpu_colors, true, &GpuColor::snapshot);
+    if (trace) perf.direct_color_regions += std::ranges::count_if(gpu_colors, [](const auto& c) {
+        return c.req->native.width != c.producer->surface.width || c.req->native.height != c.producer->surface.height;
+    });
+    if (selected) {
+        result.mip_level = (selected->words[3] >> 12) & 15;
+        if (stats) ++perf.direct_passes.vertex_mips[result.mip_level];
+        if (!result.mip_level && gpu_colors.size() == 1 && !gpu_colors.front().snapshot) {
+            const auto& c = gpu_colors.front();
+            // PrepareColorAttachment can move or erase the frame's Color records.
+            // Preserve the actual texture and submission, not the record address.
+            if (c.generation && RootMetalTexture(c.view) == RootMetalTexture(c.producer->texture))
+                result.mip_color = DirectSamples::MipColor{selected->words, c.producer->submission,
+                    c.producer->texture, c.generation, plan->images.front().descriptor_binding};
+        }
+        if (const auto* image = DecodeMetalGuestTextureCached(selected->words, selected->native.format,
+                                                             selected->backing, nullptr)) {
+            if (const auto mip = metal::DirectSampleMip(*image))
+                result.selected_mip = {mip->address, mip->GuestReadBytes()};
+        }
+        result.mip_owner = !gpu_colors.empty() ? (gpu_colors.front().snapshot ? 2 : 1) :
+                           !result.compute.empty() ? 3 : 0;
+    }
+    if (trace) ++perf.direct_image_ready;
+    if (color_prt) {
+        perf.direct_prt.bound += color_prt;
+        ++perf.direct_prt.captures;
+    }
+    return result;
+}
+
 bool DirectMetalBackend::Impl::EncodeRasterSubmission(
-    std::span<const MetalGuestDraw> draws, std::size_t shader_set, bool depth_only) {
+    std::span<const MetalGuestDraw> draws, std::size_t shader_set, bool depth_only, bool recaptured) {
+    const auto& verified = config.verified_raster_programs[shader_set];
+#if ARMGT_BUILD_COMPARE
+    if (auto* p = compare.current) {
+        p->route = verified.direct ? (verified.direct->vertex ? "direct" : "mixed") : "legacy";
+        p->vs = verified.vertex.program.gcn;
+        if (verified.fragment) p->ps = verified.fragment->program.gcn;
+    }
+#endif
+    const auto& original = draws.front();
+    std::optional<MetalGuestDraw> triangles;
+    if (verified.direct_geometry) {
+        if (!config.compile_graphics_programs.direct_only || !verified.direct || !verified.direct->vertex ||
+            !verified.direct->vertex->uses_parameters || !verified.direct_geometry->plan || depth_only ||
+            draws.size() != 1 || !metal::DirectLineCandidate(original) ||
+            !verified.matches_context || !verified.matches_context(original.state) ||
+            (verified.direct->info && verified.direct->info->triplet))
+            return EncodeOrdinaryRaster(draws);
+        // Keep the four original programs available for live input checks.
+        // Only the raster state and generated vertices change for Metal.
+        triangles = metal::DirectGeometryRaster(original, 3);
+        draws = std::span<const MetalGuestDraw>{&*triangles, 1};
+    }
     const auto& state = draws.front().state;
     auto colors = depth_only ? std::optional{DrawColorSurfaces{}} : ResolveRasterColorSurfaces(state, last_error);
     if (!colors) return false;
-    const auto& verified = config.verified_raster_programs[shader_set];
+    if (config.compile_graphics_programs.direct_only && (!verified.direct || !verified.direct->vertex ||
+        !verified.fragment || !verified.vertex.program.spirv.empty() || !verified.fragment->program.spirv.empty())) {
+        last_error = "Rejected non-AIR draw in Direct-only preview";
+        return false;
+    }
+    // A successful pipeline build does not imply an encoded display draw.
+    // Group by fragment length to correlate with the bounded pass probe.
+    std::size_t screen_words = 0;
+    if (config.compile_graphics_programs.direct_only && metal::TraceDirect() &&
+        (*colors)[0] && IsScanoutColor(*(*colors)[0])) {
+        const auto words = verified.fragment->program.gcn.size();
+        if (words && (perf.strict_screen_work.size() < 32 || perf.strict_screen_work.contains(words))) {
+            screen_words = words;
+            perf.strict_screen_work[words].attempted += draws.size();
+        }
+    }
+    std::optional<MetalTessellationBuffer> direct_upload;
+    std::optional<metal::DirectBufferUpload> direct_buffers;
+    std::optional<metal::DirectVertexUpload> vertex_buffers;
+    std::optional<MetalTessellationBuffer> vertex_upload;
+    std::optional<DirectSamples> direct_samples;
+    std::optional<metal::DirectTriangle> direct_triangle;
+    std::optional<MetalTessellationBuffer> direct_indices;
+    if (verified.direct && verified.direct->link) {
+        const auto memory = ShaderInputs();
+        for (const auto& draw : draws) {
+            if (!metal::MatchesDirectLink(*verified.direct->link, memory, draw) ||
+                (verified.direct->vertex && metal::DirectVertexOutput(draw.state) !=
+                    verified.direct->vertex->output.state))
+                return EncodeOrdinaryRaster(draws);
+        }
+    }
+    if (verified.direct && (verified.direct->info ||
+        (verified.direct->vertex && verified.direct->vertex->uses_parameters))) {
+        using Upload = metal::DirectBufferUpload;
+        static_assert(Upload::kPerDraw <= NativeRasterFrame::kMaxArenaChunk);
+        const bool raster_depth = depth_only && config.compile_graphics_programs.direct_only &&
+            metal::DirectRasterDepthEnabled() && direct::IsRasterDepthOnly(
+                state.shaders.z_export_format, state.shaders.depth_shader_control, state.color_target_mask);
+        if (!(*colors)[0] && !(depth_only && verified.direct->link &&
+            !verified.direct->link->io.target_mask && (raster_depth || direct::IsGreaterDepthExport(
+                state.shaders.z_export_format, state.shaders.depth_shader_control)))) return EncodeOrdinaryRaster(draws);
+        const auto depth = ResolveMetalGuestDepth(state.depth, last_error);
+        const auto* current = std::get_if<NativeRasterFrame>(&pending_raster);
+        const auto initial = metal::DirectBufferBudget::ForFrame(config.compile_graphics_programs.direct_only);
+        auto budget = current ? current->direct_budget : initial;
+        if (config.compile_graphics_programs.direct_only && metal::TraceDirect()) {
+            perf.direct_peak_copies = std::max<std::uint64_t>(perf.direct_peak_copies, initial.copies - budget.copies);
+            perf.direct_peak_bytes = std::max<std::uint64_t>(perf.direct_peak_bytes, initial.bytes - budget.bytes);
+        }
+        metal::DirectReadCache reads;
+        auto* shared = config.compile_graphics_programs.direct_only ? &reads : nullptr;
+        const bool offscreen = config.compile_graphics_programs.direct_only &&
+            !((*colors)[0] && IsScanoutColor(*(*colors)[0])) &&
+            std::ranges::any_of(vo_slots, [](const auto& slot) { return slot.has_value(); });
+        const auto full_extent = [&](const auto& surface) {
+            return std::ranges::any_of(vo_slots, [&](const auto& slot) {
+                return slot && surface.width >= slot->width && surface.height >= slot->height;
+            });
+        };
+        const bool full_size = offscreen && budget.scene_limits &&
+            ((*colors)[0] ? full_extent(*(*colors)[0]) : depth && depth->surface && full_extent(*depth->surface));
+        budget.SelectTarget(offscreen, full_size);
+        const bool limited = (budget.offscreen && (!budget.offscreen_bytes || !budget.offscreen_copies)) ||
+            (budget.auxiliary && (!budget.auxiliary_bytes || !budget.auxiliary_copies));
+        if (draws.size() != 1 || !depth || !budget.bytes || !budget.copies || limited) {
+            if (limited) ++perf.strict_offscreen_limited;
+            if (!budget.copies) ++perf.strict_copy_exhausted;
+            if (!budget.bytes) ++perf.strict_byte_exhausted;
+            return EncodeOrdinaryRaster(draws);
+        }
+        const auto target_safe = [&](GuestMemoryRange range) {
+            const auto [address, size] = range;
+            const auto overlaps = [&](std::uint64_t base, std::uint64_t length) {
+                return ComputeRangesOverlap(address, size, base, length);
+            };
+            for (const auto& color : *colors) {
+                if (!color) continue;
+                const auto bytes = color->GuestBackingBytes();
+                if (!bytes || overlaps(color->address, *bytes)) return false;
+            }
+            if ((depth->surface && overlaps(depth->surface->address,
+                     depth->guest_slice_bytes * depth->slices.End())) ||
+                (depth->stencil && overlaps(depth->stencil->address,
+                     std::uint64_t{depth->stencil->width} * depth->stencil->height *
+                     depth->stencil->slices.End()))) return false;
+            return true;
+        };
+        const auto readable = [&](GuestMemoryRange range) {
+            return target_safe(range) &&
+                   DirectCpuSampleSource(std::get_if<NativeRasterFrame>(&pending_raster), range);
+        };
+        // Validate pixel descriptors before spending the copy budget on
+        // vertex streams. An unprovable pixel read precludes the whole draw.
+        if (verified.direct->info) {
+            static const bool raw_views = [] {
+                const char* flag = std::getenv("ARMGT_DIRECT_PS_UMA");
+                return flag && std::strcmp(flag, "1") == 0;
+            }();
+            static const metal::DirectPixelOptions options = [] {
+                const char* empty = std::getenv("ARMGT_DIRECT_PS_EMPTY");
+                const char* bounded = std::getenv("ARMGT_DIRECT_PS_BOUNDED_OPEN_ENDED");
+                return metal::DirectPixelOptions{.checked_empty = empty && std::strcmp(empty, "1") == 0,
+                                                 .root_alias = metal::DirectRootAliasEnabled(),
+                                                 .liverpool_raw_buffers = metal::DirectRawAddressEnabled(),
+                                                 .bounded_open_ended = bounded && std::strcmp(bounded, "1") == 0};
+            }();
+            const auto limit = raw_views && uma_graphics ? static_cast<std::uint32_t>(kMaxSingleWindow) : 0u;
+            auto live_options = options;
+            live_options.batch_adjacent_words = config.compile_graphics_programs.direct_only;
+            const auto materialize_sparse_depth = [&](const direct::BindingPlan& plan,
+                                                      std::uint32_t resource) -> bool {
+                static const bool enabled = [] {
+                    const auto* env = std::getenv("ARMGT_METAL_SAMPLED_PRT_DEPTH");
+                    return env && std::strcmp(env, "1") == 0;
+                }();
+                if (!enabled || !memory_map || !device || !queue ||
+                    resource >= verified.direct->info->bindings.size())
+                    return false;
+                const auto& w = plan.resources[resource].words;
+                const auto sample = DecodeMetalGuestSampledDepth(
+                    w, MetalGuestTextureFormat::Depth16, MetalGuestTextureType::Texture2D);
+                if (!sample || !sample->surface.IsSparseDepth16() || sample->crop ||
+                    sample->type != MetalGuestTextureType::Texture2D ||
+                    sample->slices != MetalDepthSlices{0, 1})
+                    return false;
+                const auto address = sample->surface.address;
+                const auto size = sample->FeedbackSliceBytes();
+                const auto* cur = std::get_if<NativeRasterFrame>(&pending_raster);
+                if (!size || size > (128u << 20) || address > kLiverpoolGpuAddressLimit - size ||
+                    !target_safe({address, size}) ||
+                    (cur && (cur->OverlapsDepth(address, size) || cur->OverlapsColor(address, size))) ||
+                    OverlapsRetainedAttachment(address, size) ||
+                    pending_compute_batch.OverlapsAnyWritten(address, size) ||
+                    OverlapsInFlightUmaWrite(address, size) || OverlapsInFlightWriteback(address, size) ||
+                    OverlapsRetainedComputeBuffer(address, size))
+                    return false;
+                const auto saved_error = last_error;
+                auto& f = BeginRasterFrame();
+                MetalGuestDepthPass pass{};
+                pass.surface = sample->surface;
+                pass.slices = {0, 1};
+                pass.guest_slice_bytes = size;
+                MetalGuestDepthRegisters regs{};
+                regs.z_info = 1u;
+                auto upload = PrepareDepthUpload(f, pass, {0, 1}, nullptr, regs, f.shader_bytes);
+                if (!upload) {
+                    last_error = saved_error;
+                    return false;
+                }
+                NativeRasterFrame::Depth backing{};
+                backing.surface = sample->surface;
+                backing.guest_slice_bytes = size;
+                backing.guest_bytes = size;
+                f.depths.push_back(std::move(backing));
+                auto& mat = f.depths.back();
+                if (!GrowDepthTexture(f, mat, 1) ||
+                    !EncodeDepthUpload(f, mat, *upload, f.shader_bytes)) {
+                    f.depth_bytes -= std::min<std::size_t>(f.depth_bytes, mat.DepthTextureBytes());
+                    f.depths.pop_back();
+                    last_error = saved_error;
+                    return false;
+                }
+                f.TrackTarget(mat.depth_submission);
+                mat.cpu_uncompressed = true;
+                mat.writes.Initialize({0, 1});
+                mat.raw_writes.Initialize({0, 1});
+                f.indexed_depths = SIZE_MAX;
+                gpu_written_blocks.Add(address, size);
+                InvalidateRetainedComputeTextures(address, size);
+                return true;
+            };
+            const auto check_depth = [&](const direct::BindingPlan& plan) {
+                if (!config.compile_graphics_programs.direct_only) return true;
+                const auto probe = [&](std::uint32_t& out_missing) {
+                    const auto* cur = std::get_if<NativeRasterFrame>(&pending_raster);
+                    return MayBindDirectDepth(*verified.direct->info, plan, [&](std::uint64_t address) {
+                        const auto matches = [address](const NativeRasterFrame::Depth& d) {
+                            return d.surface.address == address;
+                        };
+                        return (cur && std::ranges::any_of(cur->depths, matches)) ||
+                            std::ranges::any_of(retained_depths, matches, &RetainedDepth::attachment);
+                    }, &out_missing);
+                };
+                std::uint32_t missing = direct::kNoResource;
+                bool available = probe(missing);
+                if (!available && missing != direct::kNoResource && materialize_sparse_depth(plan, missing)) {
+                    missing = direct::kNoResource;
+                    available = probe(missing);
+                }
+                if (missing != direct::kNoResource && metal::DirectPassStats::Enabled())
+                    ProbeUnavailableDirectDepth(*verified.direct->info, plan, missing,
+                                                verified.fragment->program.gcn.size());
+                return available;
+            };
+            bool missing_depth = false;
+            direct_buffers = metal::CaptureDirectBuffers(ShaderInputs(), state.Program(MetalGuestGraphicsStage::Ps),
+                *verified.direct->info, verified.direct->pipeline.FragmentBindings(), budget, readable,
+                limit, metal::TraceDirect() ? &perf.direct_pixel : nullptr, live_options, shared,
+                [&](const direct::BindingPlan& plan) {
+                    missing_depth = !check_depth(plan);
+                    return !missing_depth;
+                });
+            if (missing_depth) {
+                ++perf.strict_depth_unavailable;
+#if ARMGT_BUILD_COMPARE
+                if (compare.current) compare.current->Reject("depth", "Producer unavailable");
+#endif
+                BeginRasterFrame().direct_budget = budget;
+                return EncodeOrdinaryRaster(draws);
+            }
+        }
+        if (verified.direct->info && !direct_buffers) {
+            if (config.compile_graphics_programs.direct_only && metal::TraceDirect()) {
+                const auto& ps = state.Program(MetalGuestGraphicsStage::Ps);
+                const auto& info = *verified.direct->info;
+                const std::array key{ps.Resources1(), ps.Resources2(), state.primitive,
+                    state.shaders.ps_input_addr, state.color.info,
+                    static_cast<std::uint32_t>(info.bindings.size()),
+                    static_cast<std::uint32_t>(info.images.size()),
+                    static_cast<std::uint32_t>((*colors)[0] && IsScanoutColor(*(*colors)[0]))};
+                auto& failed = perf.strict_buffer_passes;
+                if (failed.size() < 128 || failed.contains(key)) ++failed[key];
+            }
+            ++perf.direct_buffers;
+#if ARMGT_BUILD_COMPARE
+            if (compare.current) compare.current->Reject("fragment_buffers");
+#endif
+            BeginRasterFrame().direct_budget = budget;
+            return EncodeOrdinaryRaster(draws);
+        }
+        if (const auto& entry = verified.direct->vertex; entry && entry->uses_parameters) {
+            if (triangles) {
+                ++perf.strict_line_jobs;
+                std::string error;
+                const auto reject = [&](const char* phase) {
+                    ++perf.strict_line_failed;
+                    TraceDirectLineFailure(phase, original, error);
+                    BeginRasterFrame().direct_budget = budget;
+                    return EncodeOrdinaryRaster({&original, 1});
+                };
+                const auto& stages = *verified.direct_geometry;
+                // The selector matches all four original program snapshots
+                // before this call. Read transient fetches and uniforms only
+                // from CPU-owned ranges, without forcing GPU readback.
+                const auto mapping = memory_map->MappingGeneration();
+                const auto writes = memory_map->RendererWriteSequence();
+                const auto stable = [&] {
+                    return mapping == memory_map->MappingGeneration() &&
+                           writes == memory_map->RendererWriteSequence();
+                };
+                std::size_t input_bytes = 0;
+                const auto remaining = std::min(Upload::kPerBinding,
+                    budget.offscreen ? std::min(budget.offscreen_bytes, budget.bytes) : budget.bytes);
+                MetalShaderInputMemory inputs{*memory_map, [&](std::uint64_t address, std::span<std::byte> out) {
+                    const GuestMemoryRange range{address, out.size()};
+                    if (!stable() || out.empty() || out.size() > remaining - input_bytes ||
+                        !memory_map->HasUniqueBacking(range) ||
+                        memory_map->IsSubresourceGpuWritten(address, out.size()) || !readable(range)) return false;
+                    input_bytes += out.size();
+                    bool gpu = false;
+                    return memory_map->ReadSubresource(address, out.data(), out.size(), &gpu) && !gpu && stable();
+                }};
+                auto mesh = metal::EmitDirectGeometry(*stages.plan, original, inputs, error);
+                if (input_bytes && !budget.Take(input_bytes)) return reject("budget");
+                if (!mesh || !stable() || mesh->mapping != mapping || mesh->writes != writes) return reject("emit");
+                const auto count = mesh->Count();
+                if (!count) {
+                    ++perf.strict_line_empty;
+                    BeginRasterFrame().direct_budget = budget;
+                    return true;
+                }
+                if (count % 3 || count > Upload::kPerDraw / mesh->Stride())
+                    return reject("size");
+                *triangles = metal::DirectGeometryRaster(original, static_cast<std::uint32_t>(count));
+                vertex_buffers = metal::UploadDirectGeometry(*mesh, *triangles, *entry,
+                    verified.direct->pipeline.VertexBindings(), budget, *memory_map);
+                if (!vertex_buffers || !stable() || !vertex_buffers->Stable(*memory_map) ||
+                    std::ranges::any_of(vertex_buffers->slices, [](const auto& slot) { return !slot.length; }))
+                    return reject("upload");
+            } else {
+#if ARMGT_BUILD_COMPARE
+                auto compare_vertex = compare.Time(&CompareRecorder::Pass::vertex_ns);
+#endif
+                vertex_buffers = metal::CaptureDirectVertex(ShaderInputs(), state.Program(MetalGuestGraphicsStage::Vs),
+                    *entry, verified.direct->pipeline.VertexBindings(), budget, readable,
+                    metal::TraceDirect() ? &perf.direct_vertex_trace : nullptr, metal::DirectRawAddressEnabled(),
+                    metal::DirectVertexPixelEvidence{verified.direct->info.get(),
+                        direct_buffers ? &*direct_buffers : nullptr, verified.direct->pipeline.FragmentBindings()}, shared,
+                    draws.size() == 1 && !(verified.direct->info && verified.direct->info->triplet) ? &draws.front() : nullptr);
+            }
+            if (!vertex_buffers || (!triangles && !vertex_buffers->plan)) {
+                ++perf.direct_vertex_buffers;
+#if ARMGT_BUILD_COMPARE
+                if (compare.current) compare.current->Reject("vertex_buffers");
+#endif
+                if (screen_words) ++perf.strict_screen_work[screen_words].vertex;
+                BeginRasterFrame().direct_budget = budget;
+                return EncodeOrdinaryRaster(draws);
+            }
+            if (depth_only && (state.shaders.clipper_control == direct::air::vertex::kDepthClampControl ||
+                (raster_depth && entry->output.layer)) &&
+                !metal::DirectDepthLayer(*entry, verified.direct->pipeline.VertexBindings(), *vertex_buffers,
+                                         depth->slices)) {
+                ++perf.strict_layer_rejected;
+                BeginRasterFrame().direct_budget = budget;
+                return EncodeOrdinaryRaster(draws);
+            }
+        }
+        auto& frame = BeginRasterFrame();
+        frame.direct_budget = budget;
+        if (verified.direct->info && verified.direct->info->triplet) {
+            const auto& link = verified.direct->info->triplet;
+            if (verified.direct->vertex && !vertex_buffers) return EncodeOrdinaryRaster(draws);
+            const auto allocate = [&](std::size_t bytes) -> std::span<std::byte> {
+                if (bytes > kMaxRasterIndexBytes - frame.index_bytes) return {};
+                direct_indices = SuballocateUpload(frame, bytes, 4);
+                if (!direct_indices || !direct_indices->buffer.contents) return {};
+                return {static_cast<std::byte*>(direct_indices->buffer.contents), direct_indices->offset + bytes};
+            };
+            direct_triangle = metal::CaptureDirectTriangle(ShaderInputs(), draws.front(), *link,
+                verified.vertex, verified.direct->pipeline.VertexBindings(), direct_buffers->bytes.size(),
+                frame.direct_budget, readable, allocate, vertex_buffers ? &*vertex_buffers->plan : nullptr,
+                verified.direct->vertex ? verified.direct->vertex->fetch_begin : 0);
+            if (!direct_triangle) {
+                ++perf.direct_triangles;
+                return EncodeOrdinaryRaster(draws);
+            }
+        }
+        if (direct_buffers && direct_buffers->images) {
+            const auto vertex_mip = [&](const char*& why) -> std::optional<unsigned> {
+                if (triangles || !vertex_buffers || !verified.direct->vertex || !verified.fragment) return {};
+                return metal::CaptureDirectMipVertex(*memory_map, draws.front(), *verified.direct->vertex,
+                    verified.direct->pipeline.VertexBindings(), *vertex_buffers, verified.vertex.program.gcn.Get(),
+                    verified.fragment->program.gcn.Get(), verified.direct->info->images.size(),
+                    frame.direct_budget, readable, why);
+            };
+            metal::DirectProducerProbe::Failure failed_input{};
+#if ARMGT_BUILD_COMPARE
+            auto compare_images = compare.Time(&CompareRecorder::Pass::image_ns);
+#endif
+            direct_samples = CaptureDirectSamples(frame, *verified.direct->info, *direct_buffers->images,
+                                                  vertex_mip, metal::DirectCpuMipTarget(*depth, *colors),
+                                                  metal::DirectReadOnlyDepthTarget(*depth, *colors),
+                                                  target_safe, readable, screen_words,
+                                                  verified.fragment ? verified.fragment->program.gcn.size() : 0,
+#if ARMGT_BUILD_COMPARE
+                                                  compare.active ? &failed_input :
+#endif
+                                                  metal::DirectProducerProbe::Enabled() ? &failed_input : nullptr);
+#if ARMGT_BUILD_COMPARE
+            compare_images.Stop();
+#endif
+            if (!direct_samples) {
+                if (verified.direct->validate_images)
+                    verified.direct->validate_images->store(true, std::memory_order_relaxed);
+                ++perf.direct_images;
+                return EncodeOrdinaryRaster(draws, __LINE__, &verified, &failed_input);
+            }
+        }
+        if (vertex_buffers && !vertex_buffers->bytes.empty()) {
+            vertex_upload = UploadShaderConstants(frame, vertex_buffers->bytes, frame.shader_bytes);
+            if (!vertex_upload) return EncodeOrdinaryRaster(draws);
+        }
+        if (direct_buffers && !direct_buffers->bytes.empty()) {
+            direct_upload = UploadShaderConstants(frame, direct_buffers->bytes, frame.shader_bytes);
+            if (!direct_upload) return EncodeOrdinaryRaster(draws);
+        }
+    }
     if (depth_only && verified.vertex.has_only_raster_effects &&
         (!verified.fragment || verified.fragment->has_only_raster_effects) &&
         std::ranges::all_of(draws, [](const MetalGuestDraw& draw) {
@@ -13471,12 +15775,72 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
     auto& pending = BeginRasterFrame();
     const std::uint64_t rt_t0 = trace_live_perf ? FastPerfNowNs() : 0;
     std::optional<MetalRasterTarget> target_storage;
-    const MetalRasterTarget* target_const =
-        PrepareRasterTargetFast(pending, *colors, state, overwrite_rows, discard_stencil, target_storage);
+    const MetalRasterTarget* target_const = nullptr;
+    const bool single_color = config.compile_graphics_programs.direct_only && (*colors)[0] &&
+        (*colors)[0]->slices.count > 1 && !verified.direct->vertex->output.layer;
+    if (verified.direct && verified.direct->link && verified.direct->link->raster_samples != 1 &&
+        (!config.compile_graphics_programs.direct_only || !memory_map ||
+         !metal::DirectEqaaBacking(*memory_map, draws.front()))) return EncodeOrdinaryRaster(draws);
+    if (single_color) {
+        if (!metal::DirectSingleColorSliceEnabled() || !verified.direct->link ||
+            verified.direct->link->vertex_layer || overwrite_rows[0] || discard_stencil)
+            return EncodeOrdinaryRaster(draws);
+        const auto depth = ResolveMetalGuestDepth(state.depth, last_error);
+        const auto slice = depth ? metal::DirectSingleColorSlice(state, *colors, *depth) : std::nullopt;
+        if (!slice) return EncodeOrdinaryRaster(draws);
+        // A cached layered pass over the same surfaces is not this attachment.
+        target_storage = PrepareRasterTarget(pending, *colors, state, overwrite_rows, false, slice);
+        if (target_storage) {
+            const auto& target = *target_storage;
+            const auto prior = std::ranges::find(pending.colors, target.color, &NativeRasterFrame::Color::texture);
+            if (target.color_load != MetalRasterLoad::Load || target.color_slices != *slice ||
+                prior == pending.colors.end() || !metal::DirectColorSliceReady(*(*colors)[0], prior->surface,
+                    prior->contents, prior->partial, prior->lost_local_gpu_backing))
+                return EncodeOrdinaryRaster(draws);
+            target_const = &target;
+        }
+    } else {
+        target_const = PrepareRasterTargetFast(pending, *colors, state, overwrite_rows,
+                                               discard_stencil, target_storage);
+    }
     if (trace_live_perf) {
         perf.raster_target_ns += FastPerfNowNs() - rt_t0;
     }
     if (!target_const) return false;
+    // Publishing the CPU CMASK can end the command buffer after capture.
+    // No geometry has run yet. Re-match both live programs and recapture
+    // every input once, only if the next clear check will see expanded data.
+    if (!recaptured && config.compile_graphics_programs.direct_only && direct_samples &&
+        direct_samples->command != pending.command_id && !pending.retired_raster_error &&
+        direct_samples->mapping == memory_map->MappingGeneration() && !pending.active_pass.encoder &&
+        !depth_only && !single_color && !verified.direct_geometry && !direct_triangle && !direct_indices &&
+        draws.size() == 1 && state.primitive == 4 && original.indices && !original.indirect_args_address &&
+        !state.indirect_args_addr && !(state.depth.render_control & 1u) && state.color.info == 0x42718u &&
+        (*colors)[0] && !(*colors)[0]->IsMultisampled() && target_const->color_load == MetalRasterLoad::Load) {
+        std::string ignored;
+        const auto writes = memory_map->RendererWriteSequence();
+        const auto expanded = [&] {
+            const auto clear = ResolveMetalColorFastClear(state, ignored);
+            if (!clear || !clear->cmask_bytes || clear->cmask_bytes > (64u << 10)) return false;
+            const GuestMemoryRange mask{clear->cmask_address, clear->cmask_bytes};
+            if (!memory_map->WrittenSince(direct_samples->writes, mask) || !memory_map->HasUniqueBacking(mask) ||
+                memory_map->RangeMayFileAlias(mask.address, mask.size) || !DirectCpuSampleSource(&pending, mask))
+                return false;
+            bool full = false;
+            return memory_map->VisitCpuSubresource(mask.address, mask.size,
+                [](void* result, std::span<const std::byte> bytes) noexcept {
+                    *static_cast<bool*>(result) = std::ranges::all_of(bytes, [](auto b) { return b == std::byte{0xff}; });
+                }, &full) && full;
+        };
+        if (expanded()) {
+            const auto match = SelectMetalGraphicsBatches(MetalShaderInputMemory{*memory_map}, draws,
+                                                          {&verified, 1}, {}, ignored);
+            if (match && match->size() == 1 && match->front().kind == MetalGraphicsProgramKind::Raster &&
+                match->front().shader_set == 0 && writes == memory_map->RendererWriteSequence() &&
+                direct_samples->mapping == memory_map->MappingGeneration())
+                return EncodeRasterSubmission(draws, shader_set, false, true);
+        }
+    }
     MetalRasterTarget* target = const_cast<MetalRasterTarget*>(target_const);
     const auto ensure_mutable_target = [&] {
         if (!target_storage) {
@@ -13484,6 +15848,20 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             target = &*target_storage;
         }
     };
+    // A masked-color prepass has no active color attachment from which
+    // Metal could infer the logical view. Keep the full Z allocation and
+    // limit both the raster area and the unprogrammed viewport to that view.
+    const bool eqaa_z = depth_only && verified.direct && verified.direct->link &&
+        verified.direct->link->raster_samples == 2;
+    if (eqaa_z) {
+        const auto logical = ResolveMetalColorTarget(state.color);
+        if (!logical || !target->depth || target->depth.sampleCount != 2 ||
+            !metal::DirectEqaaExtent(*logical, state.color.info, target->depth.width, target->depth.height))
+            return EncodeOrdinaryRaster(draws);
+        ensure_mutable_target();
+        target->render_width = logical->width;
+        target->render_height = logical->height;
+    }
     if ((state.depth.z_info & 0xcu) == 4u && (state.shaders.aa_config & 7u) == 1u &&
         target->color && target->color.sampleCount == 1 && target->color.pixelFormat == MTLPixelFormatRG11B10Float &&
         target->color.textureType == MTLTextureType2D && target->color_slices.End() == 1 &&
@@ -13507,7 +15885,7 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
         }
         if (!extent_tex_fast) extent_tex_fast = target->depth ?: target->stencil;
     }
-    if (s_keep_pass_slots && pending.active_pass.encoder && !depth_only && target->color &&
+    if (s_keep_pass_slots && !verified.direct && pending.active_pass.encoder && !depth_only && target->color &&
         target->color_load != MetalRasterLoad::Clear) {
         const auto& ap = pending.active_pass;
         bool compatible = target->depth == ap.depth && target->stencil == ap.stencil &&
@@ -13538,10 +15916,26 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
         }
     }
     const std::uint64_t geom_t0 = trace_live_perf ? FastPerfNowNs() : 0;
-    const auto viewport = ResolveViewport(draws.front().state, extent_tex_fast);
+    auto viewport = ResolveViewport(draws.front().state, extent_tex_fast);
+    if (eqaa_z && !state.viewport.programmed && viewport) {
+        viewport->viewport.width = target->render_width;
+        viewport->viewport.height = target->render_height;
+    }
     if (!viewport) {
         last_error = "Invalid guest raster viewport";
         return false;
+    }
+    // Verify the resolved attachments before building geometry or touching
+    // the shared raster worker. A fallback may use the same worker.
+    if (const auto& ready = verified.direct) {
+        const auto depth = target->depth ? target->depth.pixelFormat : MTLPixelFormatInvalid;
+        if (!verified.fragment || !std::all_of(draws.begin(), draws.end(), metal::DirectRasterTopology) ||
+            ready->flip != viewport->flip_vertex_y ||
+            ready->colors != RasterColorLayout(*target, state, &*verified.fragment) ||
+            ready->pipeline.DepthFormat() != depth || ready->pipeline.HasStencil() != bool(target->stencil) ||
+            ready->pipeline.SampleCount() != extent_tex_fast.sampleCount) {
+            return EncodeOrdinaryRaster(draws);
+        }
     }
     target->viewport = viewport->viewport;
     raster_worker.batch.Reset(draws.size());
@@ -13689,6 +16083,15 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
         if (indices.byte_size > kMaxRasterIndexBytes - index_bytes) {
             last_error = "Native raster frame index data exceeds its size limit";
             return false;
+        }
+        if (direct_indices) {
+            index_bytes += indices.byte_size;
+            batch.push_back({
+                .geometry = MetalRasterIndexBuffer{indices.draw, direct_indices->buffer, direct_indices->offset},
+                .faces = faces, .blend_alpha = blend_alpha, .scissor = guest_scissor,
+                .depth_bias = depth_bias, .depth_clamp = depth_clamp,
+            });
+            continue;
         }
         if (!needs_expansion(indices.draw.topology) && uma_graphics && pending.commands &&
             indices.byte_size >= 256 && (indices.address % 4u) == 0) {
@@ -13839,11 +16242,17 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             : (batch_prim == 2 || batch_prim == 3 || batch_prim == 18)
                 ? MTLPrimitiveTopologyClassLine
                 : MTLPrimitiveTopologyClassTriangle;
-        const bool guest_bindings = verified.vertex.srt.has_value();
+        const bool guest_bindings = verified.vertex.srt.has_value() || bool(verified.direct);
         const auto sample_count = target->ExtentTexture().sampleCount;
-        const RasterKey key{raster_shader_sets.Resolve(shader_set, config.verified_raster_programs), color_layout, depth_format,
-                            bool(target->stencil), topology_class, viewport->flip_vertex_y, sample_count};
+        // A Direct fragment never aliases a depth-only or regular SPIR-V program.
+        const auto canonical = verified.direct ? shader_set
+            : raster_shader_sets.Resolve(shader_set, config.verified_raster_programs);
+        const RasterKey key{canonical, color_layout, depth_format, bool(target->stencil), topology_class,
+                            viewport->flip_vertex_y, sample_count};
         auto pipeline = raster_pipelines.find(key);
+        if (pipeline == raster_pipelines.end() && verified.direct) {
+            pipeline = raster_pipelines.emplace(key, CachedRasterPipeline{verified.direct->pipeline, {}}).first;
+        }
         if (pipeline == raster_pipelines.end() && async_pso_compiler && guest_bindings) {
             const auto programs = RasterPrograms(verified, viewport->flip_vertex_y);
             const AsyncRasterPsoCompiler::PrewarmKey pkey{
@@ -13931,6 +16340,9 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             if (trace_live_perf) ++perf.pso_sync_reasons[sync_reason];
             const std::uint64_t pso_t0 = trace_live_perf ? FastPerfNowNs() : 0;
             const ScopedShaderCompilation compiling{shader_compilations_active};
+#if ARMGT_BUILD_COMPARE
+            auto compare_pipeline = compare.Time(&CompareRecorder::Build::pipeline);
+#endif
             auto compiled = MetalRasterPipeline::Create(device, programs,
                 color_layout, last_error, depth_format, topology_class, target->stencil != nil, &shader_functions,
                 sample_count, &pipeline_archives, race_warmup.get());
@@ -13952,7 +16364,7 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             }
         }
         static const char* const msl_dir = std::getenv("ARMGT_DUMP_MSL_DIR");
-        if (msl_dir) {
+        if (msl_dir && !verified.direct) {
             static std::unordered_set<std::uint64_t> dumped_hashes;
             const auto vsh = verified.vertex.program.orb_hash.value_or(0);
             const auto psh = verified.fragment ? verified.fragment->program.orb_hash.value_or(0) : 0;
@@ -14028,8 +16440,16 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                 tex_cache.SetDeferEviction(false);
                 if (!pinned.empty()) pinned.clear();
             }
-        } batch_pin_guard{cpu_sampled_textures, batch_pinned, active_uma_pins};
+        };
+        std::optional<BatchPinGuard> batch_pin_guard{
+            std::in_place, cpu_sampled_textures, batch_pinned, active_uma_pins};
         auto shader_bytes = pending.shader_bytes;
+        const auto retry_ordinary = [&](unsigned site = __builtin_LINE()) {
+            // The ordinary attempt reuses this worker and thread-local pin list.
+            batch_pin_guard.reset();
+            pending.shader_bytes = shader_bytes;
+            return EncodeOrdinaryRaster(draws, site);
+        };
         RasterStageSnapshot* previous_vs = nullptr;
         RasterStageSnapshot* previous_ps = nullptr;
         if (guest_bindings) {
@@ -14070,8 +16490,9 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                 plan->Begin(same_pass);
                 return plan.get();
             };
-            previous_vs = begin_snapshot(0, verified.vertex, p.VertexBindings());
-            if (verified.fragment && !p.PixelSamplers()) {
+            if (!direct_triangle && !verified.direct)
+                previous_vs = begin_snapshot(0, verified.vertex, p.VertexBindings());
+            if (verified.fragment && !verified.direct && !p.PixelSamplers()) {
                 previous_ps = begin_snapshot(1, *verified.fragment, p.FragmentBindings());
             }
             std::uint64_t previous_command_id = 0;
@@ -14113,11 +16534,56 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                         }
                     }
                 }
-                if (!vs_reused) {
-                    if (!SnapshotShaderStageFast(state.Program(Stage::Vs), verified.vertex, state.viewport,
-                                                 pending, *target,
-                                                 cached.pipeline.VertexBindings(), vertex, batch_pinned,
-                                                 shader_bytes, previous_vs)) return false;
+                if (verified.direct && verified.direct->vertex) {
+                    // A different V# can be written behind an unchanged table
+                    // pointer. Only this draw's resolved plan may be bound.
+                    const auto rows = p.VertexBindings();
+                    const StageResourceTarget output{nullptr, &vertex, &batch_pinned};
+                    output.Resize(rows.size());
+                    if (!rows.empty() && (!vertex_buffers || !vertex_buffers->Stable(*memory_map) ||
+                                          vertex_buffers->slices.size() != rows.size()))
+                        return retry_ordinary();
+                    for (std::size_t n = 0; n < rows.size(); ++n) {
+                        const auto [offset, length] = vertex_buffers->slices[n];
+                        if (length) {
+                            if (!vertex_upload || offset > vertex_upload->length ||
+                                length > vertex_upload->length - offset) return retry_ordinary();
+                            output.SetBufferFast(n, vertex_upload->buffer, vertex_upload->offset + offset,
+                                                 length, true);
+                            continue;
+                        }
+                        if (!vertex_buffers->plan) return retry_ordinary();
+                        const auto& value = vertex_buffers->plan->resources[rows[n].descriptor_binding];
+                        const auto base = value.address;
+                        const auto size = value.byte_length;
+                        auto view = BindUmaGuestBuffer(base, size, pending.commands);
+                        if (!view && size && size <= metal::DirectBufferUpload::kPerBinding &&
+                            pending.direct_budget.Take(2 * size)) {
+                            // Private guest mappings (including headless models)
+                            // may not provide a no-copy buffer. Snapshot only a
+                            // small, completely validated, CPU-owned range.
+                            std::vector<std::byte> copy(size);
+                            bool gpu = false;
+                            if (memory_map->ReadSubresource(base, copy.data(), size, &gpu) && !gpu)
+                                view = UploadShaderConstants(pending, copy, shader_bytes);
+                        }
+                        if (!view || view->length < size || !vertex_buffers->Stable(*memory_map)) {
+                            ++perf.direct_vertex_views;
+                            return retry_ordinary();
+                        }
+                        view->guest_length = size;
+                        output.SetBufferPinned(n, *view);
+                    }
+                    bound[0] = vertex;
+                } else if (!vs_reused) {
+                    const StageResourceTarget output{nullptr, &vertex, &batch_pinned, previous_vs,
+                                                     direct_triangle ? &*direct_triangle : nullptr};
+                    if (!SnapshotShaderStageTo(state.Program(Stage::Vs), verified.vertex, state.viewport,
+                                               pending, *target, cached.pipeline.VertexBindings(), output,
+                                               shader_bytes)) {
+                        if (direct_triangle) return retry_ordinary();
+                        return false;
+                    }
                     bound[0] = vertex;
                     if (pending.command_id != previous_command_id) {
                         vs_mru_len = 0;
@@ -14131,7 +16597,97 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                 }
                 // No fragment bindings (e.g. a depth-only pipeline whose inert PS was dropped): the
                 // snapshot would bind nothing, so skip its SRT refresh and resolves.
-                if (verified.fragment && !cached.pipeline.FragmentBindings().empty()) {
+                if (direct_buffers) {
+                    // The ordinary descriptor/MRU fast paths cannot reuse a
+                    // live root merely because the SGPR pair stayed equal.
+                    const auto rows = cached.pipeline.FragmentBindings();
+                    if (direct_samples && !direct_samples->Stable(*memory_map, pending) &&
+                        !(direct_samples->mip_color && vertex_buffers && draws.size() == 1 &&
+                          !verified.direct_geometry && !triangles && !direct_triangle && !direct_indices &&
+                          metal::RevalidateDirectVertexMip(*this, pending, *direct_samples, *direct_buffers,
+                                                           *vertex_buffers, draws[i], verified, *target))) {
+                        if (config.compile_graphics_programs.direct_only && metal::TraceDirect() &&
+                            metal::DirectPassStats::Enabled() && metal::DirectProducerProbe::Enabled() && verified.fragment)
+                            metal::stale_probe::Material(*memory_map, pending, *direct_samples, *direct_buffers,
+                                                        verified.fragment->program.gcn.size(), draws[i]);
+                        if (direct_samples->selected_mip.size) {
+                            static std::atomic<unsigned> samples{};
+                            const auto& d = *direct_samples;
+                            if (samples.load(std::memory_order_relaxed) < 24 &&
+                                samples.fetch_add(1, std::memory_order_relaxed) < 24) {
+                                const auto now = memory_map->RendererWriteSequence();
+                                std::fprintf(stderr, "[armgt-direct-mip-stale] lod=%u owner=%u mapping_changed=%u "
+                                    "command_changed=%u write_delta=%llu mip_written=%u\n", d.mip_level, d.mip_owner,
+                                    unsigned(d.mapping != memory_map->MappingGeneration()), unsigned(d.command != pending.command_id),
+                                    static_cast<unsigned long long>(now - d.writes),
+                                    unsigned(memory_map->WrittenSince(d.writes, d.selected_mip)));
+                            }
+                        }
+                        const auto cube = direct_samples->cubes.size() == 1 ? direct_samples->cubes.front()
+                                                                            : std::shared_ptr<DirectCubeSnapshot>{};
+                        if (!cube || !verified.direct || !verified.direct->vertex || !verified.direct->info ||
+                            verified.direct->info->uses_parameters ||
+                            verified.direct->vertex->uses_parameters || !p.VertexBindings().empty() ||
+                            verified.direct_geometry || triangles || vertex_buffers || direct_triangle ||
+                            direct_indices || draws.size() != 1 ||
+                            !cube->Revalidate(*this, pending, *direct_samples, *direct_buffers, rows, draws[i], verified))
+                            return retry_ordinary();
+                    }
+                    fragment.resize(rows.size());
+                    const StageResourceTarget output{nullptr, &fragment, &batch_pinned};
+                    for (std::size_t n = 0; n < fragment.size(); ++n) {
+                        using Kind = MetalTessellationResourceKind;
+                        const auto index = rows[n].descriptor_binding;
+                        if (rows[n].kind == Kind::Texture) {
+                            if (!direct_samples || !direct_samples->textures[index]) return retry_ordinary();
+                            output.SetTexturePinned(n, direct_samples->textures[index]);
+                            continue;
+                        }
+                        if (rows[n].kind == Kind::Sampler) {
+                            if (!direct_samples || !direct_samples->samplers[index]) return retry_ordinary();
+                            output.SetSamplerPinned(n, direct_samples->samplers[index]);
+                            continue;
+                        }
+                        if (direct_triangle && (index == MetalDirectFragment::kIndicesBinding ||
+                                                index == MetalDirectFragment::kVerticesBinding)) continue;
+                        const auto [offset, length] = direct_buffers->slices[n];
+                        if (!length) {
+                            // A draw may have acquired an intervening producer while
+                            // resolving attachments or samples. Never force a readback.
+                            const auto unavailable = [&] {
+                                ++perf.direct_pixel.unavailable;
+                                return retry_ordinary();
+                            };
+                            if (n >= direct_buffers->views.size() || !direct_buffers->Stable(*memory_map))
+                                return unavailable();
+                            const auto range = direct_buffers->views[n];
+                            const auto [base, size] = range;
+                            if (!size || HasPendingGuestWrites(range) || pending.OverlapsAttachment(base, size) ||
+                                pending_compute_batch.OverlapsDeferredFence(base, size) ||
+                                (pending_ace_release && AceReleaseConflicts(range)) ||
+                                OverlapsRetainedAttachment(base, size) || OverlapsRetainedComputeBuffer(base, size) ||
+                                OverlapsRetainedComputeTexture(base, size)) return unavailable();
+                            const auto command = pending.command_id;
+                            auto view = BindUmaGuestBuffer(base, size, pending.commands);
+                            if (!view || !view->buffer || view->length != size || (view->offset & 3u) ||
+                                view->offset > view->buffer.length || size > view->buffer.length - view->offset ||
+                                pending.command_id != command || !direct_buffers->Stable(*memory_map))
+                                return unavailable();
+                            view->guest_length = size;
+                            output.SetBufferPinned(n, *view);
+                            ++perf.direct_pixel.views;
+                            continue;
+                        }
+                        if (!direct_upload || offset > direct_upload->length ||
+                            length > direct_upload->length - offset) return retry_ordinary();
+                        fragment[n] = MetalFastResource::MakeBuffer(direct_upload->buffer,
+                            direct_upload->offset + offset, length, true);
+                    }
+                    if (direct_triangle && (!direct_triangle->Stable(*memory_map) ||
+                        !BindDirectTriangle(*direct_triangle, batch[i], *direct_upload, *direct_buffers,
+                                            cached.pipeline.FragmentBindings(), fragment))) return retry_ordinary();
+                    bound[1] = fragment;
+                } else if (verified.fragment && !cached.pipeline.FragmentBindings().empty()) {
                     const auto& cur_ps_words = state.Program(Stage::Ps).words;
                     bool ps_reused = false;
                     if (ps_can_reuse && same_vp && pending.command_id == previous_command_id) {
@@ -14194,8 +16750,18 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                 perf.raster_snap_ns += FastPerfNowNs() - snap_t0;
             }
         }
+        const auto track_compute_reads = [&] {
+            if (direct_samples && std::ranges::any_of(direct_samples->cubes, [&](const auto& cube) {
+                    return cube && !cube->Current(*this, pending);
+                })) return false;
+            return !direct_samples || direct_samples->compute.empty() ||
+                TrackDirectComputeReads(pending, *direct_samples);
+        };
         // The raster worker takes ownership by swapping the draw vector.
         // Keep the accepted batch size for race learning before that handoff.
+#if ARMGT_BUILD_COMPARE
+        compare.BindRaster(pipeline->second.pipeline, batch);
+#endif
         const auto encoded_draw_count = batch.size();
         const std::uint64_t enc_t0 = trace_live_perf ? FastPerfNowNs() : 0;
         // Consecutive batches on the same attachments, single or layered, share one encoder.
@@ -14226,6 +16792,12 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                     ++perf.pass_splits;
                     reuse_pass = false;
                 }
+            }
+            // The first read of a pending ACE writer may insert a GPU
+            // wait, which must close any encoder that preceded that wait.
+            if (reuse_pass) {
+                if (!track_compute_reads()) return retry_ordinary();
+                reuse_pass = pending.active_pass.encoder != nil;
             }
             if (!reuse_pass) {
                 pending.EndActiveRenderPass();
@@ -14267,6 +16839,7 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
                 if (!MaybeFlushRasterAtPassBoundary(true)) {
                     return false;
                 }
+                if (!track_compute_reads()) return retry_ordinary();
                 MTLRenderPassDescriptor* pass = MakeMetalRasterPass(
                     *target, device, p.ColorFormats(), p.DepthFormat(), last_error);
                 if (!pass) return false;
@@ -14371,9 +16944,94 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             pending.EndActiveRenderPass();
             ++perf.render_passes;
             CountRenderPassEnd(__LINE__);  // One-shot pass
+            if (!track_compute_reads()) return retry_ordinary();
             if (!pipeline->second.pipeline.EncodePass(pending.commands, *target, batch, last_error)) return false;
         }
-        if (race_warmup) {
+#if ARMGT_BUILD_COMPARE
+        if (compare.current) {
+            compare.Command(pending.commands, metal::GpuWork::Graphics);
+            compare.raster_encoded += encoded_draw_count;
+            compare.current->encoded += encoded_draw_count;
+            compare.current->encode_ns += FastPerfNowNs() - enc_t0;
+        }
+#endif
+        if (verified.direct) {
+            perf.direct_draws += encoded_draw_count;
+            if (direct_samples && direct_samples->signal && encoded_draw_count) {
+                auto& signal = *direct_samples->signal;
+                signal.output = target->color;
+                if (direct_buffers) {
+                    const auto rows = verified.direct->pipeline.FragmentBindings();
+                    for (std::size_t n = 0; n < rows.size() && n < direct_buffers->slices.size(); ++n) {
+                        if (rows[n].kind != MetalTessellationResourceKind::StorageBuffer ||
+                            rows[n].metal_index != 2) continue;
+                        const auto [offset, length] = direct_buffers->slices[n];
+                        const std::span<const std::byte> bytes = direct_buffers->bytes;
+                        if (length && offset <= bytes.size() && length <= bytes.size() - offset)
+                            signal.Classify(bytes.subspan(offset, length));
+                        break;
+                    }
+                }
+                if (!pending.active_pass.encoder)
+                    pending.commands_dirty |= direct_samples->signal->Encode(pending.commands);
+                else if (const auto i = metal::DirectCompositeSeries::Index(screen_words);
+                         i < pending.composite_signals.size() && !pending.composite_signals[i])
+                    pending.composite_signals[i] = std::move(direct_samples->signal);
+            }
+            if (triangles) perf.strict_line_draws += encoded_draw_count;
+            if (screen_words) perf.strict_screen_work[screen_words].encoded += encoded_draw_count;
+            if (metal::DirectCompositeSeries::Tracks(screen_words) && encoded_draw_count &&
+                verified.direct->vertex && vertex_buffers && vertex_buffers->plan)
+                metal::ProbeDirectCompositeDraw(screen_words, draws.front(), *verified.direct->vertex,
+                                                *vertex_buffers->plan);
+            if (state.shaders.z_export_format)
+                (depth_only ? perf.strict_z_only : perf.strict_z_dual) += encoded_draw_count;
+            else if (depth_only) perf.strict_raster_depth += encoded_draw_count;
+            if (single_color) perf.strict_color_slices += encoded_draw_count;
+            if (config.compile_graphics_programs.direct_only && (*colors)[0] && IsScanoutColor(*(*colors)[0]))
+                perf.strict_scanout_draws += encoded_draw_count;
+            else if (config.compile_graphics_programs.direct_only && metal::TraceDirect() &&
+                     metal::DirectPassStats::Enabled()) {
+                if (recaptured && encoded_draw_count && verified.fragment && metal::DirectProducerProbe::Enabled()) {
+                    const auto words = verified.fragment->program.gcn.size();
+                    if (metal::stale_probe::First<64>(words))
+                        std::fprintf(stderr, "[armgt-direct-cmask] ps_words=%zu recaptured=encoded\n", words);
+                }
+                perf.direct_passes.Record(metal::DirectPassStats::Encoded, original.state, encoded_draw_count);
+                perf.direct_producers.Record(metal::DirectPassStats::Encoded, original, 0, &verified);
+            }
+            if (verified.direct->vertex) perf.direct_vertex_draws += encoded_draw_count;
+            if (direct_samples) perf.direct_image_encoded += encoded_draw_count;
+            if (direct_triangle) perf.direct_gathers += encoded_draw_count;
+            if (encoded_draw_count && metal::TraceDirect()) {
+                if (verified.direct->link && verified.direct->link->raster_samples == 2) {
+                    // Report each topology, channel order and Z-write/stencil combination once.
+                    // Lists, fans and strips occupy slots 0..2. Slot 3 is the depth-only strip.
+                    const unsigned slot = state.color_target_mask ? (state.primitive & 3u) : 3u;
+                    const unsigned profile = slot | ((state.depth.control & 1u) << 2) |
+                        ((state.depth.control & 4u) << 1) | (state.color.info == 0xf028 ? 16u : 0u);
+                    const auto bit = 1u << profile;
+                    static std::atomic<unsigned> reported_eqaa{};
+                    if (!(reported_eqaa.load(std::memory_order_relaxed) & bit) &&
+                        !(reported_eqaa.fetch_or(bit, std::memory_order_relaxed) & bit))
+                        std::fprintf(stderr, "[armgt-direct-eqaa] prim=%x encoded=%zu aa=%x depth=%x zinfo=%x "
+                                             "cb=%x mask=%x\n",
+                            state.primitive, static_cast<std::size_t>(encoded_draw_count), state.shaders.aa_config,
+                            state.depth.control, state.depth.z_info, state.color.info, state.color_target_mask);
+                }
+                static std::atomic<unsigned> reported{};
+                const unsigned lanes = direct_triangle ? direct_triangle->link.Width() : 0;
+                const unsigned kind = (verified.direct->vertex ? 1u : 0u) +
+                                      (direct_triangle ? 2u : 0u) + (direct_samples ? 4u : 0u) +
+                                      (lanes == 1 ? 8u : 0u);
+                const auto bit = 1u << kind;
+                if (!(reported.load(std::memory_order_relaxed) & bit) &&
+                    !(reported.fetch_or(bit, std::memory_order_relaxed) & bit))
+                    std::fprintf(stderr, "[armgt-direct-encoded] vertex=%u fragment=1 gather=%u images=%u count=%zu lanes=%u\n",
+                        unsigned(bool(verified.direct->vertex)), unsigned(bool(direct_triangle)),
+                        unsigned(bool(direct_samples)), static_cast<std::size_t>(encoded_draw_count), lanes);
+            }
+        } else if (race_warmup) {
             race_warmup->Encoded(pipeline->second.pipeline, encoded_draw_count, &verified, &draws.front().state);
         }
         if (trace_live_perf) {
@@ -14437,6 +17095,9 @@ MetalTessellationPipeline* DirectMetalBackend::Impl::TessellationPipeline(const 
     layout.depthAttachmentPixelFormat = depth_format;
     layout.stencilAttachmentPixelFormat = stencil ? MTLPixelFormatStencil8 : MTLPixelFormatInvalid;
     const ScopedShaderCompilation compiling{shader_compilations_active};
+#if ARMGT_BUILD_COMPARE
+    auto compare_pipeline = compare.Time(&CompareRecorder::Build::pipeline);
+#endif
     auto pipeline = MetalTessellationPipeline::Create(device, {
         verified.local.program.spirv, verified.hull.program.spirv,
         verified.domain.program.spirv, verified.fragment.program.spirv, input_points, index_format, flip_vertex_y,
@@ -15059,6 +17720,9 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
             const auto& fc = *static_cast<const FastResolveCtx*>(ctx);
             if (!fc.allow_tex) return false;
             auto* self = fc.self;
+#if ARMGT_BUILD_COMPARE
+            auto compare_texture = self->compare.Time(&CompareRecorder::Pass::texture_ns);
+#endif
             const std::size_t rslot = RawTexSlot(words, fmt, type, prefix);
             auto& slot = self->raster_raw_tex_cache[rslot];
             if (slot.map_gen == fc.map_gen &&
@@ -15402,6 +18066,7 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
         return report_stage_failure();
     }
     const auto* inputs = &stage_inputs_scratch;
+    if (out.triangle && !out.triangle->Matches(*inputs)) return false;
     const std::uint64_t snap_t1 = trace_live_perf ? FastPerfNowNs() : 0;
     struct SnapSectionTimer {
         DirectMetalBackend::Impl* self;
@@ -15546,6 +18211,9 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
             bytes = kMaxTessellationBytes - remaining;
             out.SetTexturePinned(binding_i, texture);
         } else if (const auto* raw_image = inputs->GetTexture(binding)) {
+#if ARMGT_BUILD_COMPARE
+            auto compare_texture = compare.Time(&CompareRecorder::Pass::texture_ns);
+#endif
             if (trace_live_perf) ++perf.snap_slow_images;
             const auto* usages = get_image_usages();
             const MetalGraphicsImageSampleUsage* image_usage = nullptr;
@@ -16949,6 +19617,12 @@ bool DirectMetalBackend::Impl::EncodeTessellationSubmission(
     frame.commands_dirty = true;
     frame.vertex_count = vertices;
     tessellation_draws_encoded.fetch_add(draws.size(), std::memory_order_relaxed);
+#if ARMGT_BUILD_COMPARE
+    if (compare.current) {
+        compare.current->encoded += draws.size();
+        compare.Command(frame.commands, metal::GpuWork::Graphics);
+    }
+#endif
     return true;
 }
 
@@ -17292,6 +19966,12 @@ bool DirectMetalBackend::Impl::EncodeTessellationRun(
     frame.commands_dirty = true;
     frame.vertex_count = vertices;
     tessellation_draws_encoded.fetch_add(total_draws, std::memory_order_relaxed);
+#if ARMGT_BUILD_COMPARE
+    if (compare.current) {
+        compare.current->encoded += total_draws;
+        compare.Command(frame.commands, metal::GpuWork::Graphics);
+    }
+#endif
     out_consumed = entries.size();
     return true;
 }
@@ -18238,6 +20918,10 @@ std::optional<PendingGraphicsWait> DirectMetalBackend::Impl::ProcessGraphics(
         graphics_draws_decoded.fetch_add(std::get<std::size_t>(result), std::memory_order_relaxed);
         return std::nullopt;
     }
+#ifdef ARMGT_COMPARE_CAPTURE
+    if (compare_capture)
+        compare_capture->Remember(frames_presented.load(std::memory_order_relaxed), ops, dcb, ccb);
+#endif
     for (auto& op : ops) {
         pending_graphics_ops.push_back(std::move(op));
     }
@@ -19035,6 +21719,12 @@ bool DirectMetalBackend::Impl::DrainGraphicsOps(QueueDeadline deadline) {
                 const std::span<const MetalGuestDraw> to_encode =
                     use_compacted ? std::span<const MetalGuestDraw>{compacted}
                                   : draws.first(non_zero_count);
+#ifdef ARMGT_COMPARE_CAPTURE
+                if (compare_capture && memory_map && !std::holds_alternative<RejectedRasterFrame>(pending_raster) &&
+                    compare_capture->Observe(frames_presented.load(std::memory_order_relaxed), ShaderInputs(),
+                                             config.compile_graphics_programs, to_encode))
+                    compare_capture.reset();
+#endif
                 if (!std::holds_alternative<RejectedRasterFrame>(pending_raster) &&
                     !EncodeGraphicsSubmission(to_encode)) RejectRasterSubmission();
             }
@@ -19099,6 +21789,9 @@ void DirectMetalBackend::SubmitDone() {
 }
 void DirectMetalBackend::SynchronizeGuestMemory() {
     std::scoped_lock lock{impl_->mutex};
+#if ARMGT_BUILD_COMPARE
+    CompareRecorder::Timer timing{impl_->compare.active ? &impl_->compare.sync_ns : nullptr};
+#endif
     impl_->SynchronizeAcceptedQueues(*this, true);
 }
 
@@ -19525,6 +22218,113 @@ void DirectMetalBackend::Impl::MaybeLogPerf() {
     const double secs = static_cast<double>(elapsed_ns) / 1e9;
     const double fps = static_cast<double>(perf.frames) / secs;
     const double inv_frames = perf.frames ? 1.0 / static_cast<double>(perf.frames) : 0.0;
+    if (config.compile_graphics_programs.direct_only) {
+        std::fprintf(stderr, "[armgt-direct-only] encoded=%llu blocked=%llu missing=%llu depth=%llu "
+                     "geometry=%llu patch=%llu compute_missing=%llu compute_empty=%llu spirv_compiles=%llu "
+                     "cs_built=%llu cs_encoded=%llu scanout_missing=%llu scanout_blocked=%llu "
+                     "screen_draws=%llu copies_exhausted=%llu bytes_exhausted=%llu offscreen_limited=%llu "
+                     "z_only=%llu z_dual=%llu depth_unavailable=%llu layer_rejected=%llu cs_layers=%llu "
+                     "z_raster=%llu color_slices=%llu\n",
+                     perf.direct_draws, perf.direct_fallback, perf.strict_missing, perf.strict_depth,
+                     perf.strict_geometry, perf.strict_patch, perf.strict_compute, perf.strict_empty,
+                     static_cast<unsigned long long>(spirv_compiles.load(std::memory_order_relaxed)),
+                     perf.strict_kernels, perf.strict_dispatches, perf.strict_scanout_missing, perf.strict_scanout_blocked,
+                     perf.strict_scanout_draws, perf.strict_copy_exhausted, perf.strict_byte_exhausted,
+                     perf.strict_offscreen_limited, perf.strict_z_only, perf.strict_z_dual,
+                     perf.strict_depth_unavailable, perf.strict_layer_rejected, perf.strict_storage_layers,
+                     perf.strict_raster_depth, perf.strict_color_slices);
+        if (metal::TraceDirect()) {
+            if (perf.strict_line_jobs)
+                std::fprintf(stderr, "[armgt-direct-lines] attempts=%llu failed=%llu empty=%llu encoded=%llu\n",
+                    perf.strict_line_jobs, perf.strict_line_failed, perf.strict_line_empty, perf.strict_line_draws);
+            const auto top = [](const auto& table, auto log) {
+                using Table = std::remove_cvref_t<decltype(table)>;
+                std::vector<std::pair<typename Table::key_type, std::uint64_t>> rows(table.begin(), table.end());
+                const auto limit = rows.begin() + std::min<std::size_t>(rows.size(), 8);
+                std::partial_sort(rows.begin(), limit, rows.end(),
+                    [](const auto& a, const auto& b) { return a.second > b.second; });
+                for (auto it = rows.begin(); it != limit; ++it)
+                    log(it->first, it->second, static_cast<unsigned>(it - rows.begin() + 1));
+            };
+            if (metal::DirectPassStats::Enabled()) perf.direct_passes.Report(top);
+            for (const auto& [words, work] : perf.strict_screen_work)
+                std::fprintf(stderr, "[armgt-direct-screen-work] ps_words=%zu attempts=%llu vertex_miss=%llu "
+                             "image_miss=%llu encoded=%llu last_image=%.*s\n", words, work.attempted, work.vertex,
+                             work.image, work.encoded, static_cast<int>(work.last_image.size()),
+                             work.last_image.empty() ? "" : work.last_image.data());
+            for (const auto& [label, count] : perf.direct_seed_results)
+                std::fprintf(stderr, "[armgt-direct-seed] result=%.*s count=%llu\n",
+                    static_cast<int>(label.size()), label.data(), count);
+            top(perf.strict_screen_passes, [&](const auto& key, auto count, unsigned rank) {
+                std::fprintf(stderr, "[armgt-direct-screen-miss] types=%zu top=%llu ps=%x/%x prim=%x "
+                    "input=%x cb=%x blend=%x stage=%x rank=%u\n", perf.strict_screen_passes.size(), count,
+                    key[0], key[1], key[2], key[3], key[4], key[5], key[6], rank);
+            });
+            top(perf.strict_buffer_passes, [](const auto& key, auto count, unsigned rank) {
+                std::fprintf(stderr, "[armgt-direct-buffer-miss] rank=%u count=%llu ps=%x/%x prim=%x "
+                    "input=%x cb=%x bindings=%u images=%u screen=%u\n", rank, count, key[0], key[1],
+                    key[2], key[3], key[4], key[5], key[6], key[7]);
+            });
+            top(perf.strict_compute_misses, [](auto hash, auto count, unsigned rank) {
+                std::fprintf(stderr, "[armgt-direct-cs-top] rank=%u hash=%llx count=%llu\n", rank, hash, count);
+            });
+        }
+    }
+    if (metal::TraceDirect()) {
+        std::fprintf(stderr, "[armgt-direct] draws=%llu vertex=%llu gathers=%llu fallback=%llu buffers=%llu "
+            "images=%llu triangles=%llu vertex_buffers=%llu vertex_views=%llu\n",
+            perf.direct_draws, perf.direct_vertex_draws, perf.direct_gathers, perf.direct_fallback,
+            perf.direct_buffers, perf.direct_images, perf.direct_triangles, perf.direct_vertex_buffers,
+            perf.direct_vertex_views);
+        if (perf.direct_image_attempts) {
+            std::fprintf(stderr, "[armgt-direct-image] attempts=%llu ready=%llu encoded=%llu "
+                         "gpu_colors=%llu feedback_copies=%llu regions=%llu peak_copies=%llu peak_bytes=%llu gpu_compute=%llu float_depth=%llu\n",
+                         perf.direct_image_attempts,
+                         perf.direct_image_ready, perf.direct_image_encoded, perf.direct_bound_colors,
+                         perf.direct_feedback_copies, perf.direct_color_regions, perf.direct_peak_copies,
+                         perf.direct_peak_bytes, perf.direct_bound_compute, perf.direct_depth_float);
+            for (const auto& [label, count] : perf.direct_image_reasons) {
+                std::fprintf(stderr, "[armgt-direct-image-miss] reason=%.*s count=%llu\n",
+                             static_cast<int>(label.size()), label.data(), count);
+            }
+        }
+        if (perf.direct_vertex_buffers || perf.direct_vertex_trace.normalized_raw) {
+            const auto& v = perf.direct_vertex_trace;
+            std::fprintf(stderr, "[armgt-direct-vs-buffer] shape=%llu root=%llu budget=%llu mapping=%llu "
+                         "backing=%llu gpu=%llu pending=%llu read=%llu stale=%llu descriptor=%llu "
+                         "short=%llu address=%llu bind=%llu typed=%llu fetch=%llu dummy=%llu clipped=%llu "
+                         "exception=%llu role_fetch=%llu role_body=%llu role_root=%llu "
+                         "zero=%llu unaligned=%llu root_overflow=%llu buffer_overflow=%llu normalized_raw=%llu\n",
+                         v.shape, v.root, v.budget, v.mapping, v.backing, v.gpu, v.pending, v.read, v.stale,
+                         v.descriptor, v.short_range, v.address, v.binding, v.typed, v.fetch, v.dummy,
+                         v.clipped, v.exception, v.role_fetch, v.role_body, v.role_root,
+                         v.zero, v.unaligned, v.root_overflow, v.buffer_overflow, v.normalized_raw);
+        }
+        const auto& b = perf.direct_pixel;
+        if (perf.direct_buffers || b.views || b.unavailable)
+            std::fprintf(stderr, "[armgt-direct-ps-buffer] shape=%llu binding=%llu mapping=%llu clipped=%llu "
+                "backing=%llu gpu=%llu pending=%llu read=%llu stale=%llu budget=%llu size=%llu root=%llu "
+                "views=%llu unavailable=%llu\n",
+                b.shape, b.binding, b.mapping, b.clipped, b.backing, b.gpu, b.pending, b.read,
+                b.stale, b.budget, b.size, b.root, b.views, b.unavailable);
+        if (b.bad_buffer || b.null_address || b.overflow || b.address || b.plan || b.open_ended || b.empty ||
+            b.aliased || b.normalized_raw || b.bounded_open_ended)
+            std::fprintf(stderr, "[armgt-direct-ps-resolve] malformed=%llu null_with_records=%llu overflow=%llu "
+                "address=%llu plan=%llu open_ended=%llu empty_rows=%llu aliased=%llu normalized_raw=%llu "
+                "bounded=%llu rejected_dynamic=%llu\n",
+                b.bad_buffer, b.null_address, b.overflow, b.address, b.plan, b.open_ended, b.empty, b.aliased,
+                b.normalized_raw, b.bounded_open_ended, b.rejected_dynamic);
+        if (b.root)
+            std::fprintf(stderr, "[armgt-direct-ps-root] alias_mismatch=%llu count_overflow=%llu empty_pair=%llu other=%llu\n",
+                b.root_alias_mismatch, b.root_count_overflow, b.root_empty_pair,
+                b.root - b.root_alias_mismatch - b.root_count_overflow - b.root_empty_pair);
+        const auto& p = perf.direct_prt;
+        if (p.stage || p.shape || p.hole || p.backing || p.gpu || p.hazard)
+            std::fprintf(stderr, "[armgt-direct-prt] stage=%llu shape=%llu hole=%llu backing=%llu gpu=%llu "
+                         "hazard=%llu upload=%llu stale=%llu bound=%llu captures=%llu\n",
+                         p.stage, p.shape, p.hole, p.backing, p.gpu, p.hazard,
+                         p.upload, p.stale, p.bound, p.captures);
+    }
     std::fprintf(stderr,
                  "[armgt-metal-perf] fps=%.1f frames=%llu draws/f=%.0f rp=%.0f(split=%.1f) "
                  "select=%.2fms compile=%.2fms raster=%.2fms(reb=%.1f,zrt=%.1f) "
@@ -20029,6 +22829,11 @@ void DirectMetalBackend::Impl::MaybeLogPerf() {
                          static_cast<unsigned long long>(perf.pso_sync_reasons[5]),
                          static_cast<unsigned long long>(perf.pso_sync_reasons[6]));
         }
+    }
+    if (const auto p = cpu_sampled_textures.TakePrtColorStats();
+        metal::TraceDirect() && (p.full || p.holes || p.trimmed || p.other)) {
+        std::fprintf(stderr, "[armgt-prt-snapshots] bc7_full=%llu bc7_holes=%llu bc7_trimmed=%llu other=%llu\n",
+                     p.full, p.holes, p.trimmed, p.other);
     }
     if (const auto cs = cpu_sampled_textures.TakeCompareStats(); cs.watch_ack + cs.blocked + cs.unarmed + cs.pending) {
         std::fprintf(stderr, "[armgt-tex-compare] per frame: ack=%.1f blocked=%.1f unarmed=%.1f pending=%.1f bytes=%.2fMB\n",
@@ -21318,6 +24123,12 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
     const GuestComputePipeline* rejected, GuestMemoryRange* compile_read_fault) {
     if (specialization_verified) *specialization_verified = false;
     const auto& shader = *snapshot;
+    const bool direct = config.compile_graphics_programs.direct_only;
+    if (direct && (dispatch.group_start != std::array<std::uint32_t, 3>{} ||
+                   dispatch.partial_workgroup_size != std::array<std::uint32_t, 3>{})) {
+        last_error = "Direct compute requires full workgroups starting at zero";
+        return nullptr;
+    }
     const auto workgroup_ids = dispatch.KnownWorkgroupIds();
     if (const auto bucket = compute_pipeline_index.find(shader.hash);
         bucket != compute_pipeline_index.end()) {
@@ -21325,7 +24136,8 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
             if (entry == rejected) continue;
             const auto& v = entry->verified;
             if (v.workgroup_size != dispatch.workgroup_size || v.pgm_rsrc1 != dispatch.pgm_rsrc1 ||
-                v.pgm_rsrc2 != dispatch.pgm_rsrc2 || entry->workgroup_ids != workgroup_ids) {
+                v.pgm_rsrc2 != dispatch.pgm_rsrc2 ||
+                (entry->matches_grid ? !entry->matches_grid(dispatch) : entry->workgroup_ids != workgroup_ids)) {
                 continue;
             }
             const auto& prog = v.stage.program;
@@ -21358,22 +24170,30 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
             return entry;
         }
     }
-    if (!config.compile_compute_program) {
+    if (!direct && !config.compile_compute_program) {
         last_error = "No GCN compute compiler configured";
         return nullptr;
     }
+#if ARMGT_BUILD_COMPARE
+    auto compare_compile = compare.Time(&CompareRecorder::Build::compute);
+    if (compare.current) ++compare.current->attempts;
+#endif
     const auto compile_t0 = std::chrono::steady_clock::now();
     const ScopedShaderCompilation compiling{shader_compilations_active};
     GuestMemoryRange failed_read{};
     std::string compile_error;
     last_error.clear();
-    auto compiled = config.compile_compute_program(
-        *memory_map, dispatch, compile_error,
-        [this, &failed_read](std::uint64_t address, std::span<std::byte> bytes) {
-            if (ReadGuestGpuInput(address, bytes)) return true;
-            if (!failed_read.size) failed_read = {address, bytes.size()};
-            return false;
-        });
+    const MetalShaderInputReader reader = [this, &failed_read](std::uint64_t address, std::span<std::byte> bytes) {
+        if (ReadGuestGpuInput(address, bytes)) return true;
+        if (!failed_read.size) failed_read = {address, bytes.size()};
+        return false;
+    };
+    std::optional<MetalTessellationMslStage> msl;
+    std::optional<MetalDirectComputeOverwrite> direct_overwrite;
+    auto compiled = direct ? CompileMetalDirectCompute(dispatch, shader, msl.emplace(), compile_error, reader,
+                                                       metal::DirectRawAddressEnabled(),
+                                                       MetalDirectComputeEnvironment(), &direct_overwrite)
+                           : config.compile_compute_program(*memory_map, dispatch, compile_error, reader);
     if (!compiled) {
         if (failed_read.size) {
             // The GCN compiler reports a generic read error. Keep any more
@@ -21388,7 +24208,7 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
         last_error = std::move(compile_error);
         return nullptr;
     }
-    auto msl = PrepareMetalGuestComputeStage(compiled->stage.program.spirv, last_error);
+    if (!direct) msl = PrepareMetalGuestComputeStage(compiled->stage.program.spirv, last_error);
     if (!msl) {
         return nullptr;
     }
@@ -21433,7 +24253,7 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
         last_error = "Guest compute reflection requires macOS 13+";
         return nullptr;
     }
-    if (metal::reduction::Enabled() && ComputeCaptureHash() != shader.hash) {
+    if (!direct && metal::reduction::Enabled() && ComputeCaptureHash() != shader.hash) {
         pipeline->reduction = metal::reduction::Prepare(device, *msl, pipeline->layout, *compiled, dispatch);
     }
     if (ComputeCaptureHash() == shader.hash) pipeline->capture_msl = std::move(msl->shader.source);
@@ -21445,7 +24265,20 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
             return binding.kind == MetalTessellationResourceKind::StorageTexture ||
                    binding.kind == MetalTessellationResourceKind::Texture;
         })) {
-        pipeline->image_lods = ResolveComputeImageLods(pipeline->verified.stage, &pipeline->image_coverages);
+        if (direct_overwrite) {
+            // The Direct translator proved stores to individual single-level views.
+            // Coverage, live SRT bounds and dispatch extents are rechecked
+            // before preserving padding. Other bindings keep the normal masks.
+            pipeline->matches_grid = direct_overwrite->matches_grid;
+            pipeline->image_lods = std::vector{direct_overwrite->lod};
+            pipeline->image_coverages.push_back(direct_overwrite->coverage);
+            for (const auto& [lod, coverage] : direct_overwrite->additional) {
+                pipeline->image_lods->push_back(lod);
+                pipeline->image_coverages.push_back(coverage);
+            }
+        } else {
+            pipeline->image_lods = ResolveComputeImageLods(pipeline->verified.stage, &pipeline->image_coverages);
+        }
         if (pipeline->image_lods) {
             for (std::size_t i = 0; i < pipeline->bindings.size(); ++i) {
                 const auto& binding = pipeline->bindings[i];
@@ -21459,7 +24292,8 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
             }
         }
     }
-    spirv_compiles.fetch_add(1, std::memory_order_relaxed);
+    if (direct) ++perf.strict_kernels;
+    else spirv_compiles.fetch_add(1, std::memory_order_relaxed);
     perf.compile_ns += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - compile_t0).count());
@@ -25880,13 +28714,10 @@ id<MTLTexture> DirectMetalBackend::Impl::AcquirePooledRasterTexture(
         DrainRasterTexturePool();
         if (id<MTLTexture> hit = try_pop()) return hit;
     }
-    if (raster_tex_idle_retain_count && !issued_raster_textures.empty()) {
-        const auto cur_frame = frames_presented.load(std::memory_order_relaxed);
-        if (cur_frame != raster_reclaim_frame) {
-            raster_reclaim_frame = cur_frame;
-            ReclaimIdleRasterTextures();
-            if (id<MTLTexture> hit = try_pop()) return hit;
-        }
+    if (raster_tex_idle_retain_count && !issued_raster_textures.empty() &&
+        std::exchange(raster_reclaim_pending, false)) {
+        ReclaimIdleRasterTextures();
+        if (id<MTLTexture> hit = try_pop()) return hit;
     }
     ++perf.churn_rt_new;
     perf.churn_rt_new_bytes += std::uint64_t{surface.width} * surface.height * layers * samples *
@@ -26027,7 +28858,7 @@ id<MTLTexture> DirectMetalBackend::Impl::AcquirePooledComputeTexture(
 void DirectMetalBackend::Impl::RetainComputeTexture(
     const MetalGuestTexture& image, id<MTLTexture> texture,
     const std::shared_ptr<AttachmentProducer>& producer,
-    std::uint32_t valid_levels, std::uint32_t dirty_levels) {
+    std::uint32_t valid_levels, std::uint32_t dirty_levels, std::uint64_t volume_prior_archives) {
     if (!texture || !image.address || image.mips.empty()) return;
     std::uint64_t min_addr = UINT64_MAX;
     std::uint64_t max_addr = 0;
@@ -26099,6 +28930,7 @@ void DirectMetalBackend::Impl::RetainComputeTexture(
         image, texture, producer, valid_levels, dirty_levels, min_addr, max_addr,
         cpu_sampled_textures.Epoch(), tex_alloc};
     pushed.cpu_readback = cpu_rb;
+    pushed.volume_prior_archives = volume_prior_archives;
     retained_compute_textures.Insert(std::move(pushed));
     ++raster_uma_bind_gen;
 }
@@ -27130,7 +29962,7 @@ bool DirectMetalBackend::Impl::FlushGuestReadAttachments(GuestMemoryRange read) 
     return MaterializeReadAliases(read);
 }
 
-bool DirectMetalBackend::Impl::SynchronizeGuestGpuRead(GuestMemoryRange read) {
+bool DirectMetalBackend::Impl::HasPendingGuestWrites(GuestMemoryRange read) {
     const auto* cur_frame = std::get_if<NativeRasterFrame>(&pending_raster);
     const bool inline_uma = cur_frame && !cur_frame->uma_writes.empty() &&
         cur_frame->uma_writes_min < cur_frame->uma_writes_max &&
@@ -27159,7 +29991,11 @@ bool DirectMetalBackend::Impl::SynchronizeGuestGpuRead(GuestMemoryRange read) {
          OverlapsPendingGpuFence(read.address, read.size)) ||
         OverlapsDeferredGpuFence(read.address, read.size) ||
         in_flight_uma;
-    if (pending && !EnsureCpuVisible(read.address, read.size)) return false;
+    return pending;
+}
+
+bool DirectMetalBackend::Impl::SynchronizeGuestGpuRead(GuestMemoryRange read) {
+    if (HasPendingGuestWrites(read) && !EnsureCpuVisible(read.address, read.size)) return false;
     return FlushGuestReadAttachments(read);
 }
 
@@ -27256,6 +30092,9 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
     } else if (dims[0] == 0 || dims[1] == 0 || dims[2] == 0) {
         return true;
     }
+#if ARMGT_BUILD_COMPARE
+    CompareRecorder::Scope compare_scope{compare, perf, compare.Compute(config.compile_graphics_programs.direct_only)};
+#endif
     const std::uint64_t compute_t0 = FastPerfNowNs();
     // Publishing an input can invalidate the shader cache while this dispatch uses its snapshot.
     std::shared_ptr<const MetalGuestShader> shader;
@@ -27278,6 +30117,75 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
         shader = std::make_shared<const MetalGuestShader>(std::move(*read));
         compute_shader_cache.emplace(dispatch.shader_address, shader);
     }
+#if ARMGT_BUILD_COMPARE
+    if (compare.current) compare.current->cs = shader;
+#endif
+    if (config.compile_graphics_programs.direct_only) {
+        const auto& program = shader;
+        if (program && program->code.size() == 1 && program->code.front() == 0xbf810000u) {
+            ++perf.strict_empty;
+            return true;
+        }
+        const char* folder = std::getenv("ARMGT_DIRECT_COMPUTE_PROBE");
+        if (program && folder && *folder && strict_compute_seen.size() < 192 &&
+            strict_compute_bytes + program->code.size() * 4 <= (2u << 20) &&
+            strict_compute_seen.insert(program->hash).second) {
+            if (memory_map && metal::DirectPassStats::Enabled())
+                direct_volume_probe.Observe(dispatch, *program, *memory_map,
+                    [this](GuestMemoryRange range) { return !HasPendingGuestWrites(range); });
+            const auto index = strict_compute_seen.size();
+            const std::filesystem::path dir(folder);
+            const auto name = "cs-" + std::to_string(index) + ".bin";
+            if (auto* out = std::fopen((dir / name).c_str(), "wbx")) {
+                const auto written = std::fwrite(program->code.data(), 4, program->code.size(), out);
+                std::fclose(out);
+                strict_compute_bytes += written * 4;
+                if (written == program->code.size()) {
+                    if (auto* meta = std::fopen((dir / "manifest.tsv").c_str(), "a")) {
+                        const auto& w = dispatch.workgroup_size;
+                        const auto& g = dispatch.group_count;
+                        std::fprintf(meta, "%zu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%s\n",
+                                     index, w[0], w[1], w[2], dispatch.pgm_rsrc1, dispatch.pgm_rsrc2,
+                                     g[0], g[1], g[2], unsigned(dispatch.indirect_args_address != 0), source_label);
+                        std::fclose(meta);
+                    }
+                }
+            }
+        }
+    }
+    // Declining a Direct kernel must never invoke a second translator. Only
+    // omit a dispatch before encoding, preserving the queue's synchronization.
+    const auto omit_direct = [&]() {
+        ++perf.strict_compute;
+#if ARMGT_BUILD_COMPARE
+        if (compare.active) {
+            ++compare.compute_skipped;
+            if (auto* p = compare.current) {
+                p->skipped = true;
+                p->Reject("compute", last_error);
+            }
+        }
+#endif
+        if (metal::TraceDirect()) {
+            auto& misses = perf.strict_compute_misses;
+            if (misses.size() < 192 || misses.contains(shader->hash)) ++misses[shader->hash];
+        }
+        if (metal::TraceDirect() && strict_compute_declined.size() < 192 &&
+            strict_compute_declined.insert(shader->hash).second) {
+            if (memory_map && metal::DirectPassStats::Enabled())
+                ProbeMetalDirectReduction(dispatch, *shader, *memory_map,
+                    [this](GuestMemoryRange range) { return !HasPendingGuestWrites(range); });
+            const auto& data = dispatch.user_data;
+            std::fprintf(stderr, "[armgt-direct-cs-miss] hash=%llx words=%zu wg=%ux%ux%u "
+                "d0=%x/%x/%x d1=%x/%x/%x pad=%x/%x align=%u/%u reason=%.132s\n",
+                static_cast<unsigned long long>(shader->hash),
+                shader->code.size(), dispatch.workgroup_size[0], dispatch.workgroup_size[1], dispatch.workgroup_size[2],
+                data[1] >> 16, data[2], data[3], data[5] >> 16, data[6], data[7],
+                (data[1] >> 8) & 255u, (data[5] >> 8) & 255u, data[0] & 3, data[4] & 3, last_error.c_str());
+        }
+        last_error.clear();
+        return true;
+    };
     MetalGuestGraphicsProgram shim{};
     const auto shifted = dispatch.shader_address >> 8;
     shim.words[0] = static_cast<std::uint32_t>(shifted & 0xffffffffu);
@@ -27286,6 +30194,13 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
     shim.words[3] = dispatch.pgm_rsrc2;
     std::copy_n(dispatch.user_data.begin(), 16, shim.words.begin() + 4);
 
+#ifdef ARMGT_COMPARE_CAPTURE
+    // Capture before the Direct compiler can decline a selected dispatch.
+    if (compare_capture &&
+        compare_capture->ObserveCompute(frames_presented.load(std::memory_order_relaxed), ShaderInputs(true),
+                                        config, dispatch, shim, *shader, staging ? staging->vqueue_id : 0))
+        compare_capture.reset();
+#endif
     @autoreleasepool {
         bool specialization_verified = false;
         // Only this first lookup is eligible for queue replay. A later
@@ -27294,6 +30209,7 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
                                                    nullptr, compile_read_fault);
         if (!pipeline) {
             if (compile_read_fault && compile_read_fault->size) return false;
+            if (config.compile_graphics_programs.direct_only) return omit_direct();
             std::fprintf(stderr,
                          "[armgt-metal] %s compute compile failed (addr=%#llx hash=%#llx "
                          "wg=%ux%ux%u grid=%ux%ux%u rsrc1=%#x rsrc2=%#x): %s\n",
@@ -27352,6 +30268,7 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
             inputs->flat_words_view = {};
         }
         if (!prepared) {
+            if (config.compile_graphics_programs.direct_only) return omit_direct();
             DumpFailedShaderStage(*memory_map, shim, pipeline->verified.stage);
             std::fprintf(stderr,
                          "[armgt-metal] %s compute inputs failed (addr=%#llx hash=%#llx wg=%ux%ux%u "
@@ -27367,6 +30284,45 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
 
         BoundComputeReads(*pipeline, dispatch, *inputs);
         ResolveInactiveComputeImages(*pipeline, *inputs);
+        // A filtered cube may mix CPU faces and individual GPU mip writers.
+        // If a writer was lost, decline before preparing any writable image:
+        // an image binding failure after that point would stop the ACE queue.
+        if (config.compile_graphics_programs.direct_only && pipeline->matches_grid &&
+            inputs->bindings.size() == pipeline->layout.arguments.size()) {
+            for (std::size_t i = 0; i < inputs->bindings.size(); ++i) {
+                const auto& arg = pipeline->layout.arguments[i];
+                const auto* image = inputs->GetTexture(inputs->bindings[i]);
+                if (!image || arg.writable || arg.kind != MetalTessellationResourceKind::Texture ||
+                    image->layers != 6 || image->mips.size() < 2 || !MetalDirectCubeBacking(*image)) continue;
+                const auto mask = GetComputeImageMasks(*pipeline, i, *image, *inputs).initialize;
+                auto face = *image;
+                face.layers = 1;
+                face.mips.resize(1);
+                for (std::size_t l = 0; l < image->mips.size(); ++l) {
+                    if (!(mask & (1u << l))) continue;
+                    const auto& mip = image->mips[l];
+                    const auto stride = image->GuestLayerBytes(mip);
+                    for (unsigned f = 0; f < 6; ++f) {
+                        const auto address = image->address + mip.guest_offset + f * stride;
+                        if (!memory_map->IsSubresourceGpuWritten(address, stride)) continue;
+                        face.layout = image->MipLayout(mip);
+                        face.guest_first_layer = image->guest_first_layer + f;
+                        face.mips.front() = mip;
+                        face.mips.front().guest_offset += f * stride;
+                        if (FindRetainedComputeTexture(face, false, false, 1, true, false)) continue;
+                        // Other live producer classes have their own synchronization
+                        // and layout checks in the normal mixed-image resolver.
+                        if (OverlapsRetainedAttachment(address, stride) || OverlapsReboundFloatColor(address, stride) ||
+                            OverlapsReboundComputeTexture(address, stride) ||
+                            (std::holds_alternative<NativeRasterFrame>(pending_raster) &&
+                             std::get<NativeRasterFrame>(pending_raster).OverlapsColor(address, stride))) continue;
+                        last_error = "Direct cube source missing producer at mip " + std::to_string(l) +
+                                     " face " + std::to_string(f);
+                        return omit_direct();
+                    }
+                }
+            }
+        }
         if (gpu_indirect && (!pipeline->capture_msl.empty() ||
                              std::ranges::any_of(inputs->bindings, [](const auto& b) {
                                  return std::holds_alternative<MetalShaderStageInputs::SharedMemory>(b);
@@ -27397,6 +30353,7 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
         plan.dims = dims;
         plan.gpu_indirect = gpu_indirect;
         const bool ok = ExecutePreparedGuestCompute(plan, shader->hash, source_label, staging, nullptr, release_follows);
+        if (ok && config.compile_graphics_programs.direct_only) ++perf.strict_dispatches;
         compute_input_scratch = std::move(plan.inputs);
         perf.compute_ns += FastPerfNowNs() - compute_t0;
         ++perf.compute_dispatches;
@@ -28462,7 +31419,15 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
     const bool changed_private_storage = independent_ace && pending_compute_batch.cmd.commandQueue == ace_queue &&
         pending_compute_batch.retained_images != (ace_image || (ace_parallel_gpu && needs_retained_output)) &&
         (pending_compute_batch.has_cpu_writebacks || !config.async_compute_execution);
-    if (pending_compute_batch.cmd && (pending_compute_batch.cmd.commandQueue != dispatch_queue || changed_private_storage)) {
+    // A CPU writeback delays publication of every texture in the same
+    // batch. Submit the preceding Direct cube before an independent
+    // CPU-published buffer. Keep the existing asynchronous ACE ordering.
+    const bool publish_cube = pending_compute_batch.direct_cube_output &&
+        independent_ace && has_writable_non_uma_buf && !needs_retained_output &&
+        !pending_compute_batch.has_cpu_writebacks &&
+        !pending_compute_batch.gds_used && config.compile_graphics_programs.direct_only;
+    if (pending_compute_batch.cmd && (pending_compute_batch.cmd.commandQueue != dispatch_queue ||
+        changed_private_storage || publish_cube)) {
         const bool flushed_gfx_cs_had_writes =
             pending_compute_batch.cmd.commandQueue == queue &&
             (!pending_compute_batch.uma_written_ranges.empty() || pending_compute_batch.retained_images ||
@@ -28741,6 +31706,7 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
             std::uint32_t valid_levels = 0;
             std::uint32_t writeback_levels = 0;
             bool preserve_rebound_padding = false;
+            std::uint64_t volume_prior_archives = 0;
         };
         struct PendingRetainedBufWrite {
             std::uint64_t address = 0;
@@ -29348,6 +32314,9 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                 bytes = kMaxComputeBytes - remaining;
                 resources.emplace_back(texture);
             } else if (const auto* image = inputs->GetTexture(binding)) {
+#if ARMGT_BUILD_COMPARE
+                auto compare_texture = compare.Time(&CompareRecorder::Pass::texture_ns);
+#endif
                 const auto& mip = image->mips.front();
                 const auto data_address = image->address + mip.guest_offset;
                 const auto data_bytes = image->GuestReadBytes() - mip.guest_offset;
@@ -29573,6 +32542,7 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                 id<MTLTexture> matched_retained_backing = nil;
                 std::size_t matched_first_mip = 0;
                 bool preserve_rebound_padding = false;
+                std::uint64_t volume_prior_archives = 0;
                 if (!tex && !is_storage && view.layers) {
                     // Keep the shader's original mip and slice indices. Only the proven
                     // fetches need a producer, even if graphics owns another face.
@@ -30017,12 +32987,18 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                             RequireGfxEventForAce(retained->producer->gfx_event_value);
                         }
                         if (is_storage) {
-                            if (!AliasesMetalColorBacking(color.surface, *image) ||
-                                color.partial.Intersects({slices->first, slices->count})) {
+                            if (!color.partial.Intersects({slices->first, slices->count})) {
+                                if (AliasesMetalColorBacking(color.surface, *image)) {
+                                    tex = color.texture;
+                                } else if (config.compile_graphics_programs.direct_only && !root.writable) {
+                                    tex = MakeDirectStorageLayer(color.texture, color.surface, *image);
+                                    if (tex) ++perf.strict_storage_layers;
+                                }
+                            }
+                            if (!tex) {
                                 last_error = "Read-only storage image requires matching retained color backing";
                                 return image_error();
                             }
-                            tex = color.texture;
                         } else {
                             id<MTLCommandBuffer> cur_cmd = ensure_cmd();
                             if (!cur_cmd) return image_error();
@@ -30185,6 +33161,13 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                                     image->mips.size(), inputs->flat_words)) {
                             if (auto preserved = PreserveCoveredImagePadding(*image, level, &preserve_rebound_padding)) {
                                 if (!*preserved) return image_error();
+                                // This branch has proved a write-only dispatch over every
+                                // visible texel. Limit the certificate to the single D3
+                                // level and the archives created before this dispatch.
+                                if (preserve_rebound_padding && config.compile_graphics_programs.direct_only &&
+                                    image->type == MetalGuestTextureType::Texture3D && image->mips.size() == 1 &&
+                                    !level && metal::DirectVolumeArchiveEnabled() && metal::DirectComputeSampleMip(*image))
+                                    volume_prior_archives = rebound_archive_seq;
                                 upload_levels = 0;
                                 if (trace_queue_timing && TimelineEnabled()) TimelineEvent("cs-overwrite-mip", shader_hash, level);
                             }
@@ -30395,7 +33378,7 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                         }
                         retained_image_writes.push_back({image, tex, matched_retained_backing, matched_first_mip,
                                                          initialize | view.masks.writeback, view.masks.writeback,
-                                                         preserve_rebound_padding});
+                                                         preserve_rebound_padding, volume_prior_archives});
                     } else {
                         const std::uint32_t all_levels =
                             image->mips.size() >= 32 ? ~0u : ((1u << image->mips.size()) - 1u);
@@ -30418,6 +33401,14 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                             }
                         }
                         image_writebacks.push_back({*image, tex, view.masks.writeback, full_init, write_layers});
+                    }
+                }
+                if (config.compile_graphics_programs.direct_only && !writable && !is_storage &&
+                    argument.texture_type == MTLTextureTypeCube) {
+                    tex = MakeMetalDirectComputeCubeView(tex, *image);
+                    if (!tex) {
+                        last_error = "Direct compute source needs a complete filtered cube";
+                        return image_error();
                     }
                 }
                 resources.emplace_back(tex);
@@ -30627,6 +33618,13 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
             }
             if (!reuse_encoder) [encoder endEncoding];
         }
+#if ARMGT_BUILD_COMPARE
+        if (auto* p = compare.current) {
+            p->encoded = 1;
+            compare.Bind("cs", pipeline->bindings, resources);
+            compare.Command(cmd, cmd.commandQueue == ace_queue ? metal::GpuWork::Ace : metal::GpuWork::Graphics);
+        }
+#endif
         if (pass_probe) {
             pass_probe->RecordCompute(cmd, dispatch.shader_address, shader_hash, dims, wg,
                                       *inputs, pipeline->layout, resources, &pipeline->verified.stage);
@@ -30776,7 +33774,17 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                 TraceScanoutWrite(ScanoutWriter::Compute, r.address, r.size, shader_hash);
             }
             for (const auto& rw : retained_image_writes) {
-                if (!inline_frame) pending_compute_batch.retained_images = true;
+                if (!inline_frame) {
+                    pending_compute_batch.retained_images = true;
+                    // The Direct copy and filter write one six-face mip.
+                    if (pipeline->matches_grid && DirectCubeSnapshot::SeparatePublication() &&
+                        dispatch.group_count[2] == 6 &&
+                        rw.image->type == MetalGuestTextureType::Texture2DArray &&
+                        rw.image->format == MetalGuestTextureFormat::Rg11b10Float &&
+                        rw.image->layout == MetalGuestTextureLayout::Thin1D &&
+                        rw.image->layers == 6 && rw.image->mips.size() == 1)
+                        pending_compute_batch.direct_cube_output = true;
+                }
                 AnyComputeImageMip(*rw.image, [&](auto addr, auto sz) {
                     // Both the pending frame and the retained list may refer
                     // to the old depth texture. Neither may outlive a complete
@@ -30854,11 +33862,12 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                             }
                         }
                         found->producer = batch_producer;
+                        found->volume_prior_archives = rw.volume_prior_archives;
                         continue;
                     }
                 }
                 RetainComputeTexture(*rw.image, rw.texture, batch_producer,
-                                     rw.valid_levels, rw.writeback_levels);
+                                     rw.valid_levels, rw.writeback_levels, rw.volume_prior_archives);
             }
             return true;
         }
@@ -31395,7 +34404,8 @@ ComputeSubmission DirectMetalBackend::Impl::DecodeComputeSubmission(
     const bool has_sync_ops = std::ranges::any_of(ops, [](const auto& op) {
         return !std::holds_alternative<MetalComputeDispatch>(op);
     });
-    if (!config.compile_compute_program && !has_sync_ops && queue.pending_ops.empty()) {
+    if (!config.compile_graphics_programs.direct_only && !config.compile_compute_program &&
+        !has_sync_ops && queue.pending_ops.empty()) {
         const auto& dispatches = std::get<std::vector<MetalComputeDispatch>>(result);
         for (const auto& dispatch : dispatches) {
             const auto shader = ReadMetalGuestShader(memory, dispatch.shader_address);
@@ -31910,7 +34920,7 @@ bool DirectMetalBackend::Impl::DrainComputeQueues(DirectMetalBackend& backend, Q
                 continue;
             }
             const auto dispatch = std::get<MetalComputeDispatch>(front);
-            if (config.compile_compute_program) {
+            if (config.compile_compute_program || config.compile_graphics_programs.direct_only) {
                 MetalGuestComputeDispatch compute_dispatch{
                     .shader_address = dispatch.shader_address,
                     .user_data = dispatch.user_data,
@@ -32777,6 +35787,10 @@ bool DirectMetalBackend::Impl::EncodeAndCommitPresent(id<MTLCommandBuffer> comma
         return false;
     }
 
+    // Count lit sample points on the actual source before releasing it to
+    // the next producer. No frame data is saved and the CPU never waits.
+    if (present_source == PresentSource::NativeRaster && config.compile_graphics_programs.direct_only)
+        direct_signal.Encode(commands, primary_tex, ++direct_signal_seq);
     const auto signal_present_done = [&]() {
         if (!out_present_read_event || !present_done_event || commands.commandQueue != present_queue) return;
         const std::uint64_t sig = ++present_done_value;
@@ -32992,6 +36006,54 @@ bool DirectMetalBackend::CaptureFramePng(const std::string& out_png_path) {
     return SaveBgraCaptureToPng(std::move(pixels), width, height, out_png_path);
 }
 
+#if ARMGT_BUILD_COMPARE
+void DirectMetalBackend::BeginCompareSample() {
+    std::scoped_lock lock{impl_->mutex};
+    if (!impl_->initialized || !impl_->memory_map || impl_->config.create_window) return;
+    auto& sample = impl_->compare;
+    auto capture = std::move(sample.capture);
+    sample = {};
+    auto& config = impl_->config;
+    config.async_shader_compilation = false;
+    const auto& routes = config.compile_graphics_programs;
+    if (routes.direct_fragment && !capture)
+        capture = MakeDirectRasterCapture(impl_->device, routes.raster, routes.direct_fragment, routes.direct_only);
+    sample.capture = std::move(capture);
+    impl_->trace_live_perf = true;
+    impl_->graphics_decoder = {};
+    impl_->pending_raster = {};
+    impl_->gds_memory = {};
+    impl_->gds_gpu_buffer = nil;
+    impl_->gds_gpu_dirty = false;
+    impl_->last_error.clear();
+    sample.before = GetTelemetry();
+    sample.active = true;
+}
+
+void DirectMetalBackend::SetCompareSubmission(std::size_t submission) {
+    std::scoped_lock lock{impl_->mutex};
+    impl_->compare.submission = submission;
+}
+
+bool DirectMetalBackend::ResolveCompareOutput(std::uint64_t address, std::size_t size) {
+    std::scoped_lock lock{impl_->mutex};
+    auto& sample = impl_->compare;
+    if (!sample.active || !size || !impl_->memory_map->IsValidMapping(address, size)) return false;
+    {
+        CompareRecorder::Timer timing{&sample.sync_ns};
+        if (!impl_->FlushPendingComputeBatch(true) || !impl_->FlushPendingRasterCommands()) return false;
+        impl_->SynchronizeAcceptedQueues(*this, true);
+    }
+    CompareRecorder::Timer timing{&sample.readback_ns};
+    return impl_->DownloadComputeBacking(address, size, true, Impl::DepthReadback::Preserve) &&
+           !impl_->memory_map->IsSubresourceGpuWritten(address, size);
+}
+
+MetalCompareTelemetry DirectMetalBackend::GetCompareTelemetry() const {
+    std::scoped_lock lock{impl_->mutex};
+    return impl_->compare.Finish(GetTelemetry());
+}
+#endif
 MetalTelemetry DirectMetalBackend::GetTelemetry() const {
     MetalTelemetry t{};
     if (impl_ && impl_->device) {

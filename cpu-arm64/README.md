@@ -66,7 +66,7 @@ With `ARMGT_STUB_UNKNOWN=1`, an unimplemented import returns 0 and is logged onc
 
 ## Verified scope
 
-The staged v1.71 executable initialized `libSceFios2.prx` and `libc.prx`, entered `eboot.bin`, and called GT7's allocator through its relocated callback table. Native runs with Metal reached the World Map and completed races at Blue Moon Bay and Special Stage Route X. The native stage uses Rellume and LLVM at build time and calls compiled arm64 functions at runtime. The Unicorn files in this checkout belong to the earlier CPU prototype.
+The staged v1.71 executable initialized `libSceFios2.prx` and `libc.prx`, entered `eboot.bin`, and called GT7's allocator through its relocated callback table. Native runs with Direct Metal reached the World Map and completed races at Blue Moon Bay and Special Stage Route X. The native stage uses Rellume and LLVM at build time and calls compiled arm64 functions at runtime. The Unicorn files in this checkout belong to the earlier CPU prototype.
 
 The runtime reports seven logical guest CPUs. Default thread attributes use the same affinity mask (`0x7f`) as the current-thread query. This matters for software that derives its worker pool size by counting bits in the mask. Relink an existing stage after changing the runtime.
 

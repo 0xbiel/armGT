@@ -1,6 +1,7 @@
 #pragma once
 
 #include "armgt/metal_color_surface.hpp"
+#include "armgt/metal_direct.hpp"
 #include "armgt/metal_draw_geometry.hpp"
 #include "armgt/metal_graphics_pm4.hpp"
 #include "armgt/metal_guest_depth.hpp"
@@ -22,6 +23,7 @@ namespace armgt {
 class MetalFunctionCache;
 class MetalPipelineArchives;
 class MetalRaceWarmup;
+namespace metal { class DirectVertexLoad; }
 struct MetalRaceObservation;
 struct RasterSelectorProofs;
 
@@ -58,6 +60,11 @@ struct MetalRasterColorLayoutSlot {
 
 using MetalRasterColorLayout = std::array<MetalRasterColorLayoutSlot, kMetalColorAttachments>;
 using MetalRasterColorFormats = std::array<MTLPixelFormat, kMetalColorAttachments>;
+
+[[nodiscard]] bool DirectPrimaryWriteMask(const MetalDirectFragment& fragment,
+                                          const MetalRasterColorLayout& colors, bool native_vertex);
+[[nodiscard]] bool DirectEqaaPipeline(const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors,
+                        MTLPixelFormat depth, bool stencil);
 
 struct MetalRasterColorAttachmentView {
     __unsafe_unretained id<MTLTexture> texture = nil;
@@ -242,6 +249,14 @@ public:
         bool stencil = false, MetalFunctionCache* functions = nullptr, NSUInteger sample_count = 1,
         MetalPipelineArchives* archives = nullptr, MetalRaceWarmup* race = nullptr);
 
+    // Supply either legacy vertex SPIR-V or a preverified native AIR vertex.
+    // Both paths reflect the actual pair before exposing a pipeline.
+    [[nodiscard]] static std::optional<MetalRasterPipeline> CreateDirect(
+        id<MTLDevice> device, std::span<const std::uint32_t> vertex_spirv, bool flip,
+        MetalDirectFragment fragment, const MetalRasterColorLayout& layout, MTLPixelFormat depth,
+        bool stencil, MetalFunctionCache& isolated_functions, std::string& error,
+        const MetalDirectAir* native_vertex = nullptr, const metal::DirectVertexLoad* vertex_load = nullptr);
+
     // Only the stage-cache hit path is allowed here. Never wait for live compilation.
     [[nodiscard]] static std::optional<MetalRasterPipeline> Replay(
         id<MTLDevice> device, const MetalRasterStagePair& stages, const MetalRasterColorLayout& layout,
@@ -280,7 +295,8 @@ private:
         std::string& error, MTLPixelFormat depth_format, MTLPrimitiveTopologyClass topology_class, bool stencil,
         MetalFunctionCache* functions, NSUInteger sample_count, MetalPipelineArchives* archives,
         std::optional<MetalGuestRasterMslPrograms> guest, MTLRenderPipelineDescriptor* __strong* captured = nullptr,
-        bool shared_fragment = false);
+        bool isolated_fragment = false, id<MTLFunction> native_fragment = nil,
+        id<MTLFunction> native_vertex = nil);
 
     struct FragmentUniform {
         std::uint32_t descriptor_set;

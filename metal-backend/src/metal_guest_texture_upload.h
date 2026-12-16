@@ -19,6 +19,7 @@ namespace armgt {
 
 class GuestMemoryMap;
 struct GuestMemoryRange;
+struct MetalColorSurface;
 
 MTLPixelFormat MetalGuestTexturePixelFormat(MetalGuestTextureFormat format) noexcept;
 MTLTextureType MetalGuestTextureMetalType(MetalGuestTextureType type) noexcept;
@@ -51,6 +52,12 @@ public:
         std::size_t slot_ = 0;
         std::uint64_t generation_ = 0;
     };
+    // Read-only lookup for an already populated complete CPU view. The caller
+    // must separately validate all live GPU producers, guest ownership and
+    // target hazards. Borrow only until the next cache mutation.
+    bool PeekCompleteGraphics(id<MTLDevice> device, const GuestMemoryMap& memory,
+                              const MetalGuestTexture& image,
+                              __unsafe_unretained id<MTLTexture>& out) const;
     id<MTLTexture> ResolveGraphics(const GraphicsTicket& ticket, const GuestMemoryMap& memory);
     // Fast unretained variant when the caller already ran SyncRendererWrites(memory) in this stage.
     bool ResolveGraphicsSynced(const GraphicsTicket& ticket, __unsafe_unretained id<MTLTexture>& out) const noexcept;
@@ -104,6 +111,11 @@ public:
         std::uint64_t bytes = 0;
     };
     CompareStats TakeCompareStats() noexcept { return std::exchange(compare_stats_, CompareStats{}); }
+    // Cache insertions, not draws. A snapshot may contain zeros for holes.
+    struct PrtColorStats {
+        std::uint64_t full{}, holes{}, trimmed{}, other{};
+    };
+    PrtColorStats TakePrtColorStats() noexcept { return std::exchange(prt_color_stats_, PrtColorStats{}); }
     std::size_t EntryCount() const noexcept { return entries_.size(); }
     std::size_t UsedBytes() const noexcept { return used_bytes_; }
 
@@ -222,6 +234,7 @@ private:
     std::uint64_t misses_ = 0;
     std::uint64_t compares_ = 0;
     CompareStats compare_stats_;
+    PrtColorStats prt_color_stats_;
     static constexpr std::size_t kFastCacheSlots = 8192;
     struct FastSlot {
         std::uint64_t generation = 1;
@@ -289,7 +302,15 @@ id<MTLTexture> MakeGuestColorSampleView(id<MTLTexture> texture, const MetalGuest
                                       NSUInteger first_slice = 0);
 id<MTLTexture> MakeGuestComputeImageView(id<MTLTexture> texture, const MetalGuestTexture& image,
                                        NSUInteger first_mip, NSUInteger first_slice, bool storage);
+// Exact read-only packed-color layer. The caller owns producer ordering
+// and must verify complete, unmodified content for the selected slice.
+id<MTLTexture> MakeDirectStorageLayer(id<MTLTexture> texture, const MetalColorSurface& surface,
+                                     const MetalGuestTexture& image);
 id<MTLSamplerState> MakeGuestSampler(id<MTLDevice> device, const MetalGuestSampler& sampler,
                                     std::string& error);
+// Only for validated Direct pixel-coordinate samplers. Keep these out of
+// the normalized sampler cache, which intentionally ignores S# bit 15.
+id<MTLSamplerState> MakeDirectPixelSampler(id<MTLDevice> device, bool linear, std::string& error,
+                                          bool transparent_border = false);
 
 } // namespace armgt

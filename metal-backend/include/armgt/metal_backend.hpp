@@ -3,6 +3,7 @@
 #include "armgt/metal_graphics_pm4.hpp"
 #include "armgt/metal_guest_shader.hpp"
 #include "armgt/metal_guest_texture.hpp"
+#include "armgt/metal_direct.hpp"
 #include "armgt/metal_shader_buffer_bounds.hpp"
 #include "armgt/protocol.hpp"
 
@@ -267,6 +268,16 @@ struct MetalVerifiedShaderStage {
 };
 
 struct MetalPreparedRasterStages;
+struct MetalDirectRasterPipeline;
+namespace metal { struct DirectGeometryPlan; }
+
+// Original guest stages for a Direct line draw. The normal vertex program
+// stores the guest copy shader. Never use the synthesized pass-through
+// vertex function as the guest code identity.
+struct MetalDirectGeometryStages {
+    MetalVerifiedShaderProgram es, gs;
+    std::shared_ptr<const metal::DirectGeometryPlan> plan;
+};
 
 struct MetalVerifiedRasterPrograms {
     MetalVerifiedShaderStage vertex;
@@ -275,6 +286,9 @@ struct MetalVerifiedRasterPrograms {
     std::uint32_t deferred_draws = 0;
     bool restored_from_load = false;
     std::shared_ptr<const MetalPreparedRasterStages> prepared_stages{};
+    // Published only after a complete Direct pipeline passes reflection.
+    std::shared_ptr<const MetalDirectRasterPipeline> direct{};
+    std::shared_ptr<const MetalDirectGeometryStages> direct_geometry{};
 
     std::size_t FragmentHash() const { return fragment ? fragment->program.spirv.Hash() : 0; }
 };
@@ -403,6 +417,16 @@ using MetalRasterProgramCompiler = std::function<std::optional<MetalVerifiedRast
 using MetalGeometryProgramCompiler = std::function<std::optional<MetalVerifiedGeometryPrograms>(
     const MetalShaderInputMemory&, const MetalGuestDraw&, std::string&)>;
 
+// Each successful Direct pixel compiler returns a complete, immutable
+// program. Unproven inputs, effects or output conversions must decline.
+using MetalDirectFragmentCompiler = std::optional<MetalDirectFragment> (*)(
+    std::span<const std::uint32_t>, const MetalGraphicsState&, std::string&, const MetalDirectInputs&);
+using MetalDirectRasterBuild = std::function<std::optional<MetalVerifiedRasterPrograms>()>;
+// Capture returns immutable work. Report its owned byte count so it can
+// share the bounded overflow budget without displacing new descriptor reads.
+using MetalDirectRasterCapture = std::function<MetalDirectRasterBuild(
+    const MetalShaderInputMemory&, const MetalGuestDraw&, std::size_t& owned_bytes)>;
+
 struct MetalGraphicsProgramCompilers {
     MetalRasterProgramCompiler raster;
     MetalPatchProgramCompiler patch;
@@ -438,6 +462,9 @@ struct MetalGraphicsProgramCompilers {
         // Allow idle warm workers to build a single already-captured raster job.
         // No guest reads or waiting for a job, and no recursive callbacks.
         std::function<bool()> assist_raster;
+        // Async only. The reader owns guest access. Its returned job owns
+        // all inputs and builds the pipeline on a separate warm worker.
+        MetalDirectRasterCapture capture_direct{};
         explicit operator bool() const { return memory && max_threads > 1 && (raster || patch || geometry); }
     } parallel;
 
@@ -452,8 +479,12 @@ struct MetalGraphicsProgramCompilers {
     // An optional disk-only lookup. Does not read guest memory or compile.
     MetalRasterProgramRestore restore_raster = nullptr;
     MetalFragmentTransition fragment_transition = nullptr;
+    // Set by the caller only for explicit Direct opt-in.
+    MetalDirectFragmentCompiler direct_fragment = nullptr;
+    // A diagnostic backend with no guest SPIR-V compilers or seed caches.
+    bool direct_only = false;
 
-    explicit operator bool() const { return raster || patch || geometry; }
+    explicit operator bool() const { return raster || patch || geometry || (direct_only && direct_fragment); }
 };
 
 struct MetalBackendConfig {
@@ -466,7 +497,7 @@ struct MetalBackendConfig {
     bool metalfx_frame_interpolation = false;
     bool fullscreen = false;
     std::string app_icon_path;
-    std::string window_title = "armGT - Gran Turismo 7 (Metal arm64)";
+    std::string window_title = "armGT - Gran Turismo 7 (Direct Metal arm64)";
     std::string game_dir;
     std::string user_dir;
     bool create_window = true;
@@ -532,6 +563,17 @@ struct MetalTelemetry {
     std::uint64_t compute_mips_merged = 0;
     std::uint64_t uma_covered_views_retired = 0;
 };
+
+#if ARMGT_BUILD_COMPARE
+struct MetalCompareTelemetry {
+    std::uint64_t draws_submitted{}, draws_encoded{}, draws_skipped{};
+    std::uint64_t compute_encoded{}, compute_skipped{};
+    double compile_ms = -1, gpu_ms = -1;
+    bool complete = false;
+    std::string passes_json = "[]";
+    std::string details_json = "{}";
+};
+#endif
 
 struct MetalComputePipelineHandle {
     void* opaque = nullptr;
@@ -628,6 +670,14 @@ public:
     bool CaptureFramePng(const std::string& out_png_path);
 
     MetalTelemetry GetTelemetry() const;
+#if ARMGT_BUILD_COMPARE
+    // Headless development replay only. Begin after resetting guest memory
+    // and draining the previous iteration. Keep compiled pipelines warm.
+    void BeginCompareSample();
+    void SetCompareSubmission(std::size_t submission);
+    bool ResolveCompareOutput(std::uint64_t address, std::size_t size);
+    MetalCompareTelemetry GetCompareTelemetry() const;
+#endif
     std::string LastError() const;
 
 private:

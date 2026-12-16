@@ -1,5 +1,6 @@
 #include "armgt/metal_color_attachment.hpp"
 #include "metal_color_reinterpret.h"
+#include "metal_direct_inline_color.h"
 #include "test_check.hpp"
 
 #include <algorithm>
@@ -36,6 +37,139 @@ std::vector<GuestMemoryRange> OwnedRanges(std::uint64_t begin, std::uint64_t end
     const auto second = begin + 30;
     const auto third = middle + 27;
     return {{begin, 17}, {second, middle + 1 - second}, {third, end - 3 - third}};
+}
+
+void CheckResult(id<MTLCommandBuffer> commands, id<MTLTexture> result, const MetalGuestTexture& target,
+                 std::span<const std::byte> expected) {
+    auto device = commands.device;
+    const auto& target_mip = target.mips.front();
+    const auto row_bytes = target.TightRowBytes(target_mip);
+    const auto read_stride = (row_bytes + 255) & ~255ull;
+    const auto read_bytes = read_stride * target_mip.height;
+    auto readback = [device newBufferWithLength:read_bytes options:MTLResourceStorageModeShared];
+    auto read_blit = [commands blitCommandEncoder];
+    ARMGT_CHECK(readback && read_blit);
+    [read_blit copyFromTexture:result sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(target_mip.width, target_mip.height, 1) toBuffer:readback
+             destinationOffset:0 destinationBytesPerRow:read_stride destinationBytesPerImage:read_bytes];
+    [read_blit endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.error) std::fprintf(stderr, "%s\n", commands.error.localizedDescription.UTF8String);
+    ARMGT_CHECK(commands.status == MTLCommandBufferStatusCompleted);
+
+    const auto* actual = static_cast<const std::byte*>(readback.contents);
+    for (std::uint32_t y = 0; y < target_mip.height; ++y) {
+        const auto row = expected.subspan(y * row_bytes, row_bytes);
+        const auto* actual_row = actual + y * read_stride;
+        const auto mismatch = std::mismatch(row.begin(), row.end(), actual_row);
+        if (mismatch.first != row.end()) {
+            const auto byte = mismatch.first - row.begin();
+            std::fprintf(stderr, "Packed seed mismatch at (%td, %u) byte %td, expected %02x and got %02x\n",
+                         byte / 4, y, byte % 4, std::to_integer<unsigned>(*mismatch.first),
+                         std::to_integer<unsigned>(*mismatch.second));
+        }
+        ARMGT_CHECK(mismatch.first == row.end());
+    }
+}
+
+void CheckInlinePolicy(id<MTLCommandBuffer> commands, id<MTLTexture> texture) {
+    using metal::DirectInlineColorWriter;
+    auto queue = commands.commandQueue;
+    auto other = [queue commandBuffer];
+    auto unretained = [queue commandBufferWithUnretainedReferences];
+    auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                        width:8 height:8 mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderWrite;
+    auto write_only = [commands.device newTextureWithDescriptor:descriptor];
+    descriptor.usage |= MTLTextureUsageShaderRead;
+    descriptor.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    auto untracked = [commands.device newTextureWithDescriptor:descriptor];
+    ARMGT_CHECK(other && unretained && write_only && untracked);
+
+    ARMGT_CHECK(DirectInlineColorWriter(true, false, false, commands, commands, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(false, false, false, commands, commands, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, true, false, commands, commands, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, true, commands, commands, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, commands, other, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, unretained, unretained, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, nil, nil, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, commands, nil, texture));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, commands, commands, nil));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, commands, commands, write_only));
+    ARMGT_CHECK(!DirectInlineColorWriter(true, false, false, commands, commands, untracked));
+}
+
+// A single command buffer writes an R16F depth mip and seeds a small color
+// target at the same guest base. The only CPU wait is for the final comparison.
+void CheckInlineCompute(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                        MetalColorReinterpretPipelines& pipelines) {
+    constexpr std::array source_words{0x800a0b00u, 0x1c200040u, (539u << 14) | 959u,
+                                      0x92e00facu, 1023u << 13, 0u, 0u, 0u};
+    const auto source = DecodeMetalGuestTexture(source_words, kSourceFormat, MetalGuestTextureType::Texture2D);
+    ARMGT_CHECK(source && source->mips.size() == 1 && source->layout == Layout::Thin2D);
+    const auto& mip = source->mips.front();
+    const auto target = DescribeMetalColorBacking({
+        .address = source->address, .width = 30, .height = 16, .pitch = 1024,
+        .order = MetalColorOrder::Rgba, .encoding = MetalColorEncoding::Rg11b10Float,
+        .tiling = MetalColorTiling::RenderTiled, .tile_mode_index = 14,
+        .guest_storage_pixels = 1024 * 64, .repack_11_11_10 = true,
+    });
+    ARMGT_CHECK(target && target->GuestReadBytes() == 262144);
+    const auto& color_mip = target->mips.front();
+
+    auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                        width:mip.width height:mip.height
+                                                                    mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    auto texture = [device newTextureWithDescriptor:descriptor];
+    auto commands = [queue commandBuffer];
+    ARMGT_CHECK(texture && commands);
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void write_mip(texture2d<half, access::write> dst [[texture(0)]],
+                              uint2 p [[thread_position_in_grid]]) {
+            ushort bits = ushort(0x3c00u | ((p.x * 13u + p.y * 71u) & 1023u));
+            dst.write(half4(as_type<half>(bits)), p);
+        }
+    )" options:nil error:&error];
+    if (!library) std::fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+    ARMGT_CHECK(library);
+    auto pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"write_mip"]
+                                                         error:&error];
+    auto encoder = [commands computeCommandEncoder];
+    ARMGT_CHECK(pipeline && encoder);
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:texture atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(mip.width, mip.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+    CheckInlinePolicy(commands, texture);
+
+    std::vector<std::uint16_t> pixels(std::size_t{mip.width} * mip.height);
+    for (unsigned y = 0; y < mip.height; ++y) {
+        for (unsigned x = 0; x < mip.width; ++x) {
+            pixels[y * mip.width + x] = 0x3c00u | ((x * 13u + y * 71u) & 1023u);
+        }
+    }
+    std::vector<std::byte> bytes(source->GuestReadBytes(), std::byte{0x5a});
+    auto guest = [device newBufferWithBytes:bytes.data() length:target->GuestReadBytes()
+                                     options:MTLResourceStorageModeShared];
+    ARMGT_CHECK(guest && source->Retile(mip, std::as_bytes(std::span{pixels}), bytes));
+    std::vector<std::byte> expected(target->TightSliceBytes(color_mip));
+    ARMGT_CHECK(target->Detile(color_mip, std::span{bytes}.first(target->GuestReadBytes()), expected));
+    const std::array ranges{GuestMemoryRange{target->address, target->GuestReadBytes()}};
+    const std::array sources{MetalColorReinterpretSource{&*source, texture, 0, 0, ranges}};
+    std::string message;
+    auto remaining = std::size_t{64} * 1024 * 1024;
+    auto result = EncodeMetalColorReinterpret(commands, *target, guest, sources, pipelines, remaining, message);
+    if (!result) std::fprintf(stderr, "%s\n", message.c_str());
+    ARMGT_CHECK(result && result.pixelFormat == MTLPixelFormatRG11B10Float);
+    CheckResult(commands, result, *target, expected);
+    ARMGT_CHECK(!metal::DirectInlineColorWriter(true, false, false, commands, commands, texture));
 }
 
 void CheckReinterpret(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -153,34 +287,7 @@ void CheckReinterpret(id<MTLDevice> device, id<MTLCommandQueue> queue,
     if (!result) std::fprintf(stderr, "%s\n", error.c_str());
     ARMGT_CHECK(result && result.pixelFormat == MTLPixelFormatRG11B10Float);
 
-    const auto row_bytes = target->TightRowBytes(target_mip);
-    const auto read_stride = (row_bytes + 255) & ~255ull;
-    const auto read_bytes = read_stride * target_mip.height;
-    auto readback = [device newBufferWithLength:read_bytes options:MTLResourceStorageModeShared];
-    auto read_blit = [commands blitCommandEncoder];
-    ARMGT_CHECK(readback && read_blit);
-    [read_blit copyFromTexture:result sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(target_mip.width, target_mip.height, 1) toBuffer:readback
-             destinationOffset:0 destinationBytesPerRow:read_stride destinationBytesPerImage:read_bytes];
-    [read_blit endEncoding];
-    [commands commit];
-    [commands waitUntilCompleted];
-    if (commands.error) std::fprintf(stderr, "%s\n", commands.error.localizedDescription.UTF8String);
-    ARMGT_CHECK(commands.status == MTLCommandBufferStatusCompleted);
-
-    const auto* actual = static_cast<const std::byte*>(readback.contents);
-    for (std::uint32_t y = 0; y < target_mip.height; ++y) {
-        const auto row = std::span{expected}.subspan(y * row_bytes, row_bytes);
-        const auto* actual_row = actual + y * read_stride;
-        const auto mismatch = std::mismatch(row.begin(), row.end(), actual_row);
-        if (mismatch.first != row.end()) {
-            const auto byte = mismatch.first - row.begin();
-            std::fprintf(stderr, "Packed seed mismatch at (%td, %u) byte %td, expected %02x and got %02x\n",
-                         byte / 4, y, byte % 4, std::to_integer<unsigned>(*mismatch.first),
-                         std::to_integer<unsigned>(*mismatch.second));
-        }
-        ARMGT_CHECK(mismatch.first == row.end());
-    }
+    CheckResult(commands, result, *target, expected);
 }
 
 } // namespace
@@ -191,6 +298,7 @@ int main() {
         auto queue = [device newCommandQueue];
         ARMGT_CHECK(device && queue);
         MetalColorReinterpretPipelines pipelines{};
+        CheckInlineCompute(device, queue, pipelines);
         const MetalColorSurface macro_tiled{
             .address = kTargetAddress,
             .width = 480,

@@ -246,7 +246,7 @@ def launch_translated(argv) -> int:
     parser.add_argument("--daemon-log", type=Path, default=Path("/tmp/armgt_daemon.log"))
     parser.add_argument("--game-log", type=Path, default=Path("/tmp/armgt_game.log"))
     parser.add_argument("--preflight", action="store_true",
-                        help="Validate a bounded Metal session without launching it")
+                        help="Validate a bounded Direct Metal session without launching it")
     args = parser.parse_args(argv)
 
     if args.metal_native_graphics is None:
@@ -594,7 +594,7 @@ def main() -> int:
                         help="Writable directory for /download0, /savedata0, /temp0, and /data")
     renderer = parser.add_mutually_exclusive_group()
     renderer.add_argument("--daemon-bin", type=Path,
-                          help="Start native arm64 Metal daemon alongside armgt-game")
+                          help="Start native arm64 Direct Metal armgt-daemon alongside armgt-game")
     renderer.add_argument("--daemon-app", type=Path,
                           help="Launch the armgt-daemon-app bundle via macOS Launch Services for Game Mode")
     cache = parser.add_mutually_exclusive_group()

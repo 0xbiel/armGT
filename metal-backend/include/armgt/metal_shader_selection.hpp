@@ -101,6 +101,9 @@ public:
                std::vector<MetalVerifiedGeometryPrograms>* geometry);
     // True: the draw is skipped this submission (its program is building). False: compile now.
     bool Defer(const MetalGuestDraw& draw, bool has_geometry_cache);
+    // A late Direct guard failed after selection. Never schedule another
+    // Direct candidate or wait for its replacement on the render thread.
+    bool DeferOrdinaryRaster(const MetalGuestDraw& draw);
     bool Busy() const;
     // Render-thread query. Reading this must not reset the five-second log.
     std::uint64_t SkippedDraws() const;
@@ -109,6 +112,7 @@ public:
     struct Impl;
 
 private:
+    bool Queue(const MetalGuestDraw& draw, bool has_geometry_cache, bool ordinary_only);
     std::unique_ptr<Impl> impl_;
 };
 
@@ -142,6 +146,12 @@ private:
     std::span<const MetalVerifiedTessellationPrograms> tessellation, std::string& error,
     std::span<const MetalVerifiedGeometryPrograms> geometry = {},
     const MetalDepthStrideTable& depth_strides = {});
+
+// Exact lookup without compiling, merging work or disturbing other shader indexes.
+[[nodiscard]] std::optional<std::size_t> FindOrdinaryMetalRaster(
+    const MetalShaderInputMemory& memory, const MetalGuestDraw& draw,
+    std::span<const MetalVerifiedRasterPrograms> raster, MetalGraphicsProgramIndex& index,
+    std::uint64_t validation_epoch);
 
 // Append matching programs on cache misses. Batch indices remain stable when the caches grow.
 [[nodiscard]] std::optional<std::vector<MetalGraphicsBatch>> ResolveMetalGraphicsBatches(

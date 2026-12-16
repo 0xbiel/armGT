@@ -1,6 +1,6 @@
 # armGT architecture
 
-## Native game and Metal
+## Native game and Direct Metal
 
 The standard Apple Silicon build enables the arm64 shadGT compiler bridge and disables the optional shadGT Vulkan renderer. The native launcher starts two arm64 processes. `armgt-game` executes the ahead-of-time compiled game with `libarmgt_runtime.dylib`. `armgt-daemon` decodes PM4, translates GCN to SPIR-V and then to Metal Shading Language, and presents frames through Metal. The game's CPU services expose seven logical processors by default. The Mac scheduler chooses which physical cores run the threads.
 

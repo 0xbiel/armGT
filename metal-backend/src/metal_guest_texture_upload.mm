@@ -1,8 +1,10 @@
 #include "metal_guest_texture_upload.h"
+#include "metal_direct_cube.h"
 #include "metal_msl_library.h"
 #import <objc/runtime.h>
 
 #include "armgt/guest_memory_map.hpp"
+#include "armgt/metal_color_attachment.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -339,6 +341,27 @@ id<MTLTexture> MakeGuestComputeImageView(id<MTLTexture> texture, const MetalGues
                                          swizzle:MetalTextureSwizzle(image.swizzle)];
 }
 
+id<MTLTexture> MakeDirectStorageLayer(id<MTLTexture> texture, const MetalColorSurface& surface,
+                                     const MetalGuestTexture& image) {
+    if (!texture || texture.textureType != MTLTextureType2DArray || texture.isSparse ||
+        texture.pixelFormat != MTLPixelFormatRG11B10Float || texture.sampleCount != 1 ||
+        !(texture.usage & MTLTextureUsageShaderRead) || texture.width != surface.width ||
+        texture.height != surface.height || surface.IsMultisampled() ||
+        surface.encoding != MetalColorEncoding::Rg11b10Float ||
+        image.format != MetalGuestTextureFormat::Rg11b10Float ||
+        image.type != MetalGuestTextureType::Texture2D || image.layers != 1 ||
+        image.sample_count != 1 || image.mips.size() != 1 || image.min_lod_fixed ||
+        image.layout != MetalGuestTextureLayout::Thin1D) return nil;
+    const auto& mip = image.mips.front();
+    const auto slices = ResolveMetalColorSampleSlices(surface, image);
+    if (!slices || slices->count != 1 || slices->first >= texture.arrayLength ||
+        mip.width != surface.width || mip.height != surface.height ||
+        surface.GuestSliceBytes() != mip.guest_slice_bytes) return nil;
+    // The guest layout has already been normalized to RG11B10 in the
+    // retained attachment. A storage read uses the raw channels exactly once.
+    return MakeGuestComputeImageView(texture, image, 0, slices->first, true);
+}
+
 namespace {
 
 std::size_t ResolveSampledFirstMipLevel(const GuestMemoryMap& memory,
@@ -485,6 +508,11 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
         descriptor.sampleCount = std::max<NSUInteger>(image.sample_count, 2);
     }
     MTLTextureUsage effective_usage = usage;
+    if (usage == MTLTextureUsageShaderRead && !first_level && !layers && !snapshot.empty() &&
+        sources.empty() && level_mask == ~0u && MetalDirectCubeArraysEnabled() &&
+        MetalDirectCubeUpload(image)) {
+        effective_usage |= MTLTextureUsagePixelFormatView;
+    }
     bool need_post_swizzle_view = false;
     if (!sources.empty() && !compressed && !depth && !msaa &&
         image.type == MetalGuestTextureType::Texture2DArray && image.layers >= 4 &&
@@ -898,6 +926,40 @@ std::size_t MetalSampledTextureCache::FastSlotFor(const MetalGuestTexture& image
     return hash & (kFastCacheSlots - 1);
 }
 
+bool MetalSampledTextureCache::PeekCompleteGraphics(
+    id<MTLDevice> device, const GuestMemoryMap& memory, const MetalGuestTexture& image,
+    __unsafe_unretained id<MTLTexture>& out) const {
+    out = nil;
+    if (!device || write_log_owner_ != &memory || !image.address || image.mips.empty() ||
+        !image.layers || image.sample_count != 1 || image.min_lod_fixed) return false;
+    const auto found = index_.find(image);
+    if (found == index_.end()) return false;
+    const auto& entry = *found->second;
+    if (!entry.texture || entry.cached_device != device ||
+        !(entry.write_watched || entry.validated_gfx_epoch == gfx_epoch_) ||
+        !entry.index_ranges.empty() || entry.allow_sparse != IsSparsePrtLayout(image.layout)) return false;
+    // A sparse CPU upload can have zero-filled holes. WatchedRanges records
+    // the original mapped bytes, even if guest memory now maps every page.
+    const auto& ranges = entry.WatchedRanges();
+    const auto writes = memory.RendererWriteSequence();
+    std::size_t n = 0;
+    for (const auto& mip : image.mips) {
+        const auto layer = image.GuestLayerBytes(mip);
+        if (!layer || mip.guest_offset > UINT64_MAX - image.address) return false;
+        const auto address = image.address + mip.guest_offset;
+        if (layer > (UINT64_MAX - address) / image.layers) return false;
+        const auto bytes = layer * image.layers;
+        while (n != ranges.size() && address >= ranges[n].address &&
+               address - ranges[n].address >= ranges[n].size) ++n;
+        if (n == ranges.size() || address < ranges[n].address ||
+            bytes > ranges[n].size - (address - ranges[n].address) ||
+            (writes != write_log_cursor_ && memory.WrittenSince(write_log_cursor_, {address, bytes}))) return false;
+    }
+    if (memory.RendererWriteSequence() != writes) return false;
+    out = entry.texture;
+    return true;
+}
+
 bool MetalSampledTextureCache::ResolveGraphicsSynced(
     const GraphicsTicket& ticket, __unsafe_unretained id<MTLTexture>& out) const noexcept {
     if (ticket.owner_ != this || ticket.generation_ != fast_cache_[ticket.slot_].generation) return false;
@@ -1194,6 +1256,24 @@ id<MTLTexture> MetalSampledTextureCache::Upload(id<MTLDevice> device, const Gues
     if (!texture || bytes.size() > max_bytes || texture_bytes > max_bytes - bytes.size()) {
         KeepForBatch(texture);
         return texture;
+    }
+    if (sparse_prt && !depth_snapshot) {
+        // A cached snapshot bypasses the sparse mip probe in UploadTexture.
+        // Count real resident byte ranges before moving them into the entry.
+        if (image.layout != MetalGuestTextureLayout::ThinPrt ||
+            image.type != MetalGuestTextureType::Texture2D || image.layers != 1 ||
+            (image.format != MetalGuestTextureFormat::Bc7Unorm &&
+             image.format != MetalGuestTextureFormat::Bc7Srgb)) {
+            ++prt_color_stats_.other;
+        } else if (first_level || image.min_lod_fixed || image.mips.front().guest_offset) {
+            ++prt_color_stats_.trimmed;
+        } else if (ranges.size() == 1 && watch_ranges.size() == 1 &&
+                   watch_ranges.front().address == image.address &&
+                   watch_ranges.front().size == image.GuestReadBytes()) {
+            ++prt_color_stats_.full;
+        } else {
+            ++prt_color_stats_.holes;
+        }
     }
     const auto charge = bytes.size() + texture_bytes;
     Entry entry{image, std::move(ranges), std::move(bytes), texture, charge,
@@ -2302,6 +2382,24 @@ bool CanBindMetalGuestSamplerReduction(const MetalGuestSampler& sampler) {
     if (sampler.reduction == MetalGuestReduction::WeightedAverage) return true;
     static const bool native = SupportsNativeReduction(MTLCreateSystemDefaultDevice());
     return !UnsupportedReduction(sampler, native);
+}
+
+id<MTLSamplerState> MakeDirectPixelSampler(id<MTLDevice> device, bool linear, std::string& error,
+                                          bool transparent_border) {
+    auto* descriptor = [MTLSamplerDescriptor new];
+    descriptor.normalizedCoordinates = NO;
+    const auto mode = transparent_border ? MTLSamplerAddressModeClampToZero :
+                                           MTLSamplerAddressModeClampToEdge;
+    descriptor.sAddressMode = mode;
+    descriptor.tAddressMode = mode;
+    descriptor.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    descriptor.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    descriptor.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    descriptor.magFilter = descriptor.minFilter;
+    descriptor.maxAnisotropy = 1;
+    id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:descriptor];
+    if (!state) error = "Could not create Direct pixel-coordinate sampler";
+    return state;
 }
 
 id<MTLSamplerState> MakeGuestSampler(id<MTLDevice> device, const MetalGuestSampler& sampler,

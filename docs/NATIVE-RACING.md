@@ -157,7 +157,7 @@ The countdown brackets run from the last capture without a number to the first c
 
 ## December 14, 2026, Spa-Francorchamps with 20 cars
 
-These development runs used the PS4 game `CUSA24769` v1.71, the WRX STI Type S ’14, two laps, R08 rain and 1× time. The M3 Pro ran the native arm64 game process and shadGT renderer with Metal, full screen and Game Mode active. Both the render source and the Metal drawable measured 1920 × 1080 throughout each interval. MetalFX and interpolation were off. Each run used a fresh process, a separate test save and a warm shader cache. The texture cache budget was 1,024 MiB.
+These development runs used the PS4 game `CUSA24769` v1.71, the WRX STI Type S ’14, two laps, R08 rain and 1× time. The M3 Pro ran the native arm64 game process and shadGT renderer with Direct Metal, full screen and Game Mode active. Both the render source and the Metal drawable measured 1920 × 1080 throughout each interval. MetalFX and interpolation were off. Each run used a fresh process, a separate test save and a warm shader cache. The texture cache budget was 1,024 MiB.
 
 | Run | Change under test | Shown frames | Wall time | FPS | Seconds below 30 | Worst second | p99 | Longest gap | Clock speed | Peak GB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -253,7 +253,7 @@ The earlier development runs finished races on two circuits. Every full second o
 
 ### Test conditions
 
-* The host was an Apple M3 Pro with 18 GB of unified memory. Both processes were native arm64. The renderer used the shadGT compiler bridge and Metal. The game's render source and the actual Metal drawable were both 1920 × 1080. MetalFX and frame interpolation were off.
+* The host was an Apple M3 Pro with 18 GB of unified memory. Both processes were native arm64. The renderer used the shadGT compiler bridge and Direct Metal. The game's render source and the actual Metal drawable were both 1920 × 1080. MetalFX and frame interpolation were off.
 * The PS4 game was GT7 `CUSA24769` v1.71. The player car was a WRX STI Type S ’14. The tests used the chase camera, automated controller input and the game's steering and braking assists. There were contacts with the barriers. The car remained in the race. These runs used a window and did not depend on Game Mode.
 * The launcher sampled the game, renderer, launcher and current user's Metal compiler processes. It stopped tests at 8,500 MiB combined, on elevated memory pressure or on 256 MiB of swap growth. The completed runs had zero swap growth. The guard checks samples and cannot guarantee an instantaneous maximum between checks.
 
