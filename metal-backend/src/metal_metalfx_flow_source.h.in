@@ -1,0 +1,9 @@
+#pragma once
+
+namespace armgt {
+
+inline constexpr const char* kMetalFxFlowSource = R"msl(
+@ARMGT_METALFX_FLOW_SOURCE@
+)msl";
+
+} // namespace armgt

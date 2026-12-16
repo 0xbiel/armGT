@@ -1,0 +1,104 @@
+--- a/src/qemu/target/i386/translate.c
++++ b/src/qemu/target/i386/translate.c
+@@ -22,6 +22,7 @@
+ #include "cpu.h"
+ #include "exec/exec-all.h"
+ #include "tcg/tcg-op.h"
++#include "tcg/tcg-op-gvec.h"
+ #include "exec/cpu_ldst.h"
+ #include "exec/translator.h"
+ 
+@@ -3308,6 +3309,9 @@
+     [0xdf] = AESNI_OP(aeskeygenassist),
+ };
+ 
++#include "vex_shuffle.h"
++#include "vex_shuffle_decode.c.inc"
++
+ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     target_ulong pc_start, int rex_r)
+ {
+@@ -3368,6 +3372,21 @@
+         gen_helper_emms(tcg_ctx, tcg_ctx->cpu_env);
+         return;
+     }
++    if (b == 0x77 && (s->prefix & PREFIX_VEX)) {
++        if (b1 != 0 || s->vex_v != 0) {
++            goto illegal_op;
++        }
++        TCGv_i64 zero = tcg_const_i64(tcg_ctx, 0);
++        for (int r = 0; r < (CODE64(s) ? 16 : 8); ++r) {
++            /* VZEROUPPER keeps XMM. VZEROALL clears the entire YMM. */
++            for (int lane = s->vex_l ? 0 : 2; lane < 4; ++lane) {
++                tcg_gen_st_i64(tcg_ctx, zero, tcg_ctx->cpu_env,
++                               offsetof(CPUX86State, xmm_regs[r].ZMM_Q(lane)));
++            }
++        }
++        tcg_temp_free_i64(tcg_ctx, zero);
++        return;
++    }
+     if (b == 0x77) {
+         /* emms */
+         gen_helper_emms(tcg_ctx, tcg_ctx->cpu_env);
+@@ -3384,6 +3403,40 @@
+     if (is_xmm)
+         reg |= rex_r;
+     mod = (modrm >> 6) & 3;
++    if ((s->prefix & PREFIX_VEX) && armgt_gen_vex_shuffle(env, s, b, b1, modrm, rex_r)) {
++        return;
++    }
++    if ((s->prefix & PREFIX_VEX) &&
++        ((b == 0x57 && b1 <= 1) || (b == 0xef && b1 == 1) ||
++         ((b == 0x10 || (b == 0x11 && mod == 3)) && b1 <= 1))) {
++        const bool move = b == 0x10 || b == 0x11;
++        const int width = s->vex_l ? 32 : 16;
++        const int dst = offsetof(CPUX86State, xmm_regs[reg]);
++        int operand;
++        if (move && s->vex_v != 0) {
++            goto illegal_op;
++        }
++        if (mod == 3) {
++            operand = offsetof(CPUX86State, xmm_regs[(modrm & 7) | REX_B(s)]);
++        } else {
++            gen_lea_modrm(env, s, modrm);
++            operand = offsetof(CPUX86State, xmm_t0);
++            for (int i = 0; i < width; i += 8) {
++                tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, i);
++                tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, s->mem_index, MO_LEQ);
++                tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, operand + i);
++            }
++        }
++        if (b == 0x11) {
++            tcg_gen_gvec_mov(tcg_ctx, 0, operand, dst, width, 32);
++        } else if (move) {
++            tcg_gen_gvec_mov(tcg_ctx, 0, dst, operand, width, 32);
++        } else {
++            tcg_gen_gvec_xor(tcg_ctx, 0, dst, offsetof(CPUX86State, xmm_regs[s->vex_v]),
++                             operand, width, 32);
++        }
++        return;
++    }
+     /* VEX.L (256 bit) encodings are not supported */
+     if (s->vex_l != 0) {
+         goto illegal_op; // perhaps it should be unknown_op?
+--- a/src/qemu/target/i386/helper.h
++++ b/src/qemu/target/i386/helper.h
+@@ -208,6 +208,7 @@
+ DEF_HELPER_FLAGS_2(pext, TCG_CALL_NO_RWG_SE, tl, tl, tl)
+ 
+ /* MMX/SSE */
++DEF_HELPER_5(armgt_vex_shuffle, void, env, i32, i32, i32, i32)
+ 
+ DEF_HELPER_2(ldmxcsr, void, env, i32)
+ DEF_HELPER_1(enter_mmx, void, env)
+--- a/src/qemu/target/i386/fpu_helper.c
++++ b/src/qemu/target/i386/fpu_helper.c
+@@ -25,6 +25,8 @@
+ #include "exec/exec-all.h"
+ #include "exec/cpu_ldst.h"
+ #include "fpu/softfloat.h"
++
++#include "vex_shuffle.c.inc"
+ 
+ #define FPU_RC_MASK         0xc00
+ #define FPU_RC_NEAR         0x000

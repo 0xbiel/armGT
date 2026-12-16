@@ -1,0 +1,17 @@
+diff --git a/src/regfile.cc b/src/regfile.cc
+index 029b1db..ed7bb90 100644
+--- a/src/regfile.cc
++++ b/src/regfile.cc
+@@ -523,7 +523,11 @@ llvm::Value* RegFile::impl::GetReg(ArchReg reg, Facet facet) {
+         }
+         break;
+     case Facet::I8H:
+-        assert(superValueTy->isIntegerTy() && "I8H from non-integer type");
++        // A preceding memory access may have materialized the GPR as a pointer.
++        // AH/BH/CH/DH still select bits 8..15 of that same architectural value.
++        if (superValueTy->isPointerTy())
++            superValue = irb.CreatePtrToInt(superValue, irb.getIntNTy(rvv->size));
++        assert(superValue->getType()->isIntegerTy() && "I8H from non-integer type");
+         // Return directly, don't attempt to cache I8H facet.
+         // TODO: caching I8H facets might give performance improvements.
+         return irb.CreateTrunc(irb.CreateLShr(superValue, uint64_t(8)), irb.getInt8Ty());

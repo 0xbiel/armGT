@@ -1,0 +1,51 @@
+--- a/src/x86-64/lifter-private.h
++++ b/src/x86-64/lifter-private.h
+@@ -156,6 +156,7 @@
+     void LiftCsep(const Instr& inst);
+     void LiftBitscan(const Instr& inst, bool trailing);
+     void LiftCountZeros(const Instr& inst, bool trailing);
++    void LiftBextr(const Instr& inst);
+     void LiftPopcnt(const Instr& inst);
+     void LiftBittest(const Instr& inst, llvm::Instruction::BinaryOps op,
+                      llvm::AtomicRMWInst::BinOp atomic_op);
+--- a/src/x86-64/lifter-gp.cc
++++ b/src/x86-64/lifter-gp.cc
+@@ -531,6 +531,28 @@
+     SetReg(ArchReg::CF, irb.CreateIsNull(src));
+     SetReg(ArchReg::ZF, irb.CreateIsNull(count));
+     SetFlagUndef({ArchReg::OF, ArchReg::SF, ArchReg::AF, ArchReg::PF});
++}
++
++void Lifter::LiftBextr(const Instr& inst) {
++    unsigned width = inst.op(0).bits();
++    llvm::Value* value = OpLoad(inst.op(1), Facet::I);
++    llvm::Value* control = irb.CreateZExtOrTrunc(OpLoad(inst.op(2), Facet::I), irb.getIntNTy(width));
++    llvm::Value* start = irb.CreateAnd(control, getIntN(width, 255));
++    llvm::Value* length = irb.CreateAnd(irb.CreateLShr(control, 8), getIntN(width, 255));
++    auto* width_value = getIntN(width, width);
++    auto* shift_mask = getIntN(width, width - 1);
++    auto* bounded_length = irb.CreateBinaryIntrinsic(llvm::Intrinsic::umin, length, width_value);
++    // Mask both shift counts to avoid LLVM poison on full-width or empty fields.
++    auto* right = irb.CreateAnd(irb.CreateSub(width_value, bounded_length), shift_mask);
++    auto* mask = irb.CreateLShr(getIntN(width, UINT64_MAX), right);
++    auto* shifted = irb.CreateLShr(value, irb.CreateAnd(start, shift_mask));
++    auto* valid = irb.CreateAnd(irb.CreateICmpULT(start, width_value), irb.CreateIsNotNull(length));
++    auto* result = irb.CreateSelect(valid, irb.CreateAnd(shifted, mask), getIntN(width, 0));
++    OpStoreGp(inst.op(0), result);
++    FlagCalcZ(result);
++    SetReg(ArchReg::CF, irb.getFalse());
++    SetReg(ArchReg::OF, irb.getFalse());
++    SetFlagUndef({ArchReg::SF, ArchReg::AF, ArchReg::PF});
+ }
+ 
+ void Lifter::LiftPopcnt(const Instr& inst) {
+--- a/src/x86-64/lifter.cc
++++ b/src/x86-64/lifter.cc
+@@ -142,6 +142,7 @@
+     case FDI_BSR: LiftBitscan(inst, /*trailing=*/false); break;
+     case FDI_LZCNT: LiftCountZeros(inst, /*trailing=*/false); break;
+     case FDI_POPCNT: LiftPopcnt(inst); break;
++    case FDI_BEXTR: LiftBextr(inst); break;
+     case FDI_BT: LiftBittest(inst, llvm::Instruction::Or, llvm::AtomicRMWInst::Or); break;
+     case FDI_BTC: LiftBittest(inst, llvm::Instruction::Xor, llvm::AtomicRMWInst::Xor); break;
+     case FDI_BTR: LiftBittest(inst, llvm::Instruction::And, llvm::AtomicRMWInst::And); break;

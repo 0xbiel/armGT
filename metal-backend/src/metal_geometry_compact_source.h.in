@@ -1,0 +1,9 @@
+#pragma once
+
+namespace armgt {
+
+inline constexpr char kMetalGeometryCompactSource[] = R"ARMGT_MSL(
+@ARMGT_METAL_GEOMETRY_COMPACT_SOURCE@
+)ARMGT_MSL";
+
+} // namespace armgt

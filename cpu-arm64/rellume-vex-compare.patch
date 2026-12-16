@@ -1,0 +1,15 @@
+diff --git a/src/x86-64/lifter.cc b/src/x86-64/lifter.cc
+index 72bc20f..36905d4 100644
+--- a/src/x86-64/lifter.cc
++++ b/src/x86-64/lifter.cc
+@@ -303,6 +303,10 @@ bool Lifter::Lift(const Instr& inst) {
+     case FDI_SSE_COMISD: LiftSseComis(inst, Facet::F64); break;
+     case FDI_SSE_UCOMISS: LiftSseComis(inst, Facet::F32); break;
+     case FDI_SSE_UCOMISD: LiftSseComis(inst, Facet::F64); break;
++    case FDI_VCOMISS:
++    case FDI_VUCOMISS: LiftSseComis(inst, Facet::F32); break;
++    case FDI_VCOMISD:
++    case FDI_VUCOMISD: LiftSseComis(inst, Facet::F64); break;
+     case FDI_SSE_CMPSS: LiftSseCmp(inst, Facet::F32); break;
+     case FDI_SSE_CMPSD: LiftSseCmp(inst, Facet::F64); break;
+     case FDI_SSE_CMPPS: LiftSseCmp(inst, Facet::VF32); break;

@@ -1,0 +1,1090 @@
+// Native arm64 AOT runtime shared library (libarmgt_runtime.dylib).
+#include "aot_runtime_api.hpp"
+#include "aot_direct_output.hpp"
+#include "aot_target_index.hpp"
+#include "native_direct_memory.hpp"
+#include "aot_memory_access.hpp"
+#include <mach/mach_time.h>
+#include "native_sync.hpp"
+#include "aot_threads.hpp"
+#include "aot_semaphore.hpp"
+#include "aot_sysmodule_ids.hpp"
+#include "aot_services.hpp"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <unordered_set>
+
+#if !defined(__APPLE__) || !defined(__aarch64__)
+#error This startup host requires Apple Silicon.
+#endif
+
+// libSceSysmodule: system libraries are provided natively, so loading a module only
+// records a reference. Unknown ids report success, as the retail HLE does for GT7.
+class SystemModules {
+    static constexpr uint32_t NotLoaded = 0x80A90002, UnloadNotLoaded = 0x80A90003;
+    std::mutex mutex;
+    std::unordered_map<uint32_t, int> references;
+    static bool known(uint32_t id) {
+        return std::binary_search(std::begin(kSysmoduleIds), std::end(kSysmoduleIds), id);
+    }
+public:
+    uint32_t is_loaded(uint32_t id) {
+        if (!known(id)) return 0;
+        std::lock_guard lock(mutex);
+        auto it = references.find(id);
+        return it != references.end() && it->second > 0 ? 0 : NotLoaded;
+    }
+    uint32_t load(uint32_t id) {
+        if (!known(id)) return 0;
+        std::lock_guard lock(mutex);
+        ++references[id];
+        return 0;
+    }
+    uint32_t unload(uint32_t id) {
+        if (!known(id)) return 0;
+        std::lock_guard lock(mutex);
+        auto it = references.find(id);
+        if (it == references.end() || it->second < 1) return UnloadNotLoaded;
+        --it->second;
+        return 0;
+    }
+};
+using armgt::aot::SyncOp;
+
+namespace {
+std::vector<armgt::aot::SegmentBacking> g_segment_backings;
+std::vector<std::string> g_temp_segment_files;
+thread_local AotThread* t_current_thread = nullptr;
+
+void cleanup_temp_segment_files() {
+    for (const auto& p : g_temp_segment_files) {
+        ::unlink(p.c_str());
+    }
+    g_temp_segment_files.clear();
+}
+}  // namespace
+
+bool LoadData(const AotImageDesc& desc, const std::filesystem::path& directory) {
+    mach_vm_address_t guard = desc.guard_address;
+    if (mach_vm_allocate(mach_task_self(), &guard, sizeof(Address), VM_FLAGS_FIXED) != KERN_SUCCESS)
+        return false;
+    arc4random_buf(reinterpret_cast<void*>(guard), sizeof(Address));
+    if (mprotect(reinterpret_cast<void*>(guard), sizeof(Address), PROT_READ))
+        return false;
+    const char* shm_env = std::getenv("ARMGT_SHM_PATH");
+    const bool share_with_daemon = (shm_env && *shm_env);
+    if (share_with_daemon) {
+        std::atexit(cleanup_temp_segment_files);
+    }
+    for (size_t i = 0; i < desc.segment_count; ++i) {
+        const auto& segment = desc.segments[i];
+        mach_vm_address_t address = segment.start;
+        const size_t aligned_size = (segment.size + 0x3fffull) & ~size_t(0x3fffull);
+        if (mach_vm_allocate(mach_task_self(), &address, aligned_size, VM_FLAGS_FIXED) !=
+            KERN_SUCCESS) {
+            std::fprintf(stderr, "Cannot reserve data segment at %#llx\n", segment.start);
+            return false;
+        }
+        const auto src_path = directory / segment.file;
+        if (share_with_daemon && aligned_size > 0) {
+            std::string backing_path;
+            int fd = -1;
+            const bool writable = (segment.protection & PROT_WRITE) != 0;
+            if (!writable && segment.size == aligned_size) {
+                backing_path = src_path.string();
+                fd = ::open(backing_path.c_str(), O_RDONLY);
+            } else {
+                const char* tmp = std::getenv("TMPDIR");
+                backing_path = (std::filesystem::path(tmp ? tmp : "/tmp") / "armgt-seg-XXXXXX").string();
+                fd = ::mkstemp(backing_path.data());
+                if (fd >= 0) {
+                    g_temp_segment_files.push_back(backing_path);
+                    if (::ftruncate(fd, static_cast<off_t>(aligned_size)) != 0) {
+                        ::close(fd);
+                        fd = -1;
+                    } else {
+                        std::ifstream in(src_path, std::ios::binary);
+                        std::vector<char> buf(1024 * 1024);
+                        size_t remaining = segment.size;
+                        off_t off = 0;
+                        while (remaining > 0 && in) {
+                            size_t chunk = std::min(remaining, buf.size());
+                            if (!in.read(buf.data(), static_cast<std::streamsize>(chunk))) {
+                                ::close(fd);
+                                fd = -1;
+                                break;
+                            }
+                            if (::pwrite(fd, buf.data(), chunk, off) != static_cast<ssize_t>(chunk)) {
+                                ::close(fd);
+                                fd = -1;
+                                break;
+                            }
+                            off += static_cast<off_t>(chunk);
+                            remaining -= chunk;
+                        }
+                    }
+                }
+            }
+            if (fd >= 0) {
+                void* mapped = ::mmap(reinterpret_cast<void*>(address), aligned_size,
+                                      segment.protection, MAP_FIXED | MAP_SHARED, fd, 0);
+                ::close(fd);
+                if (mapped != MAP_FAILED) {
+                    g_segment_backings.push_back(armgt::aot::SegmentBacking{
+                        segment.start, aligned_size, 0,
+                        static_cast<uint32_t>(writable ? 3u : 1u), backing_path});
+                    continue;
+                }
+            }
+            std::fprintf(stderr, "Cannot share-map %s, falling back to private load\n", segment.file);
+        }
+        std::ifstream file(src_path, std::ios::binary);
+        auto data = reinterpret_cast<char*>(address);
+        if (!file.read(data, segment.size) || mprotect(data, aligned_size, segment.protection)) {
+            std::fprintf(stderr, "Cannot load %s\n", segment.file);
+            return false;
+        }
+    }
+    return true;
+}
+
+struct BatchEntry {
+    Address start, offset, length;
+    uint8_t protection, type;
+    uint16_t padding;
+    int operation;
+};
+static_assert(sizeof(BatchEntry) == 32);
+
+struct Runtime {
+    const AotImageDesc& image;
+    armgt::aot::TargetIndex<Target> targets;
+    std::span<const Module> images_span;
+    std::span<const Module> startup_span;
+    std::span<const Import> imports_span;
+    std::span<const TlsTemplate> tls_span;
+
+    // Development stages can feed observed indirect targets back to offline discovery.
+    struct Coverage {
+        std::span<const Module> images;
+        FILE* file = nullptr;
+        std::mutex lock;
+        std::unordered_set<Address> seen;
+        explicit Coverage(std::span<const Module> imgs) : images(imgs) {
+            if (const char* path = std::getenv("ARMGT_AOT_COVERAGE")) {
+                file = std::fopen(path, "wx");
+                if (!file) { std::perror("AOT coverage"); std::exit(1); }
+            }
+        }
+        ~Coverage() { if (file) std::fclose(file); }
+        void record(Address pc) {
+            std::lock_guard guard(lock);
+            if (!seen.insert(pc).second) return;
+            for (const auto& im : images)
+                if (im.base <= pc && pc < im.end) {
+                    std::fprintf(file, "%s+%#llx\n", im.name, pc - im.base);
+                    break;
+                }
+        }
+    } coverage;
+    armgt::aot::NativeSync sync;
+    AotSemaphores semaphores;
+    armgt::aot::DirectMemory memory;
+
+    using TargetFn = void (*)(ThreadState*);
+    struct FastTarget {
+        Address pc = 0;
+        TargetFn fn = nullptr;
+    };
+    std::unordered_map<Address, const Import*> import_map;
+    const bool trace_dmem = [] {
+        const char* v = std::getenv("ARMGT_TRACE_DMEM");
+        return v && *v && *v != '0';
+    }();
+
+    explicit Runtime(const AotImageDesc& desc)
+        : image(desc),
+          targets({desc.targets, desc.target_count}),
+          images_span(desc.images, desc.image_count),
+          startup_span(desc.startup, desc.startup_count),
+          imports_span(desc.imports, desc.import_count),
+          tls_span(desc.tls_templates, desc.tls_template_count),
+          coverage(images_span),
+          memory(desc.direct_memory_size),
+          threads(tls_span, [this](AotThread& t, Address start, Address arg) {
+              auto& state = t.cpu;
+              state.pc = start;
+              state.gpr[SP] = t.stack_top() - 8;
+              *reinterpret_cast<Address*>(state.gpr[SP]) = returned;
+              state.gpr[DI] = arg;
+              return run(t);
+          }) {
+        import_map.reserve(imports_span.size() * 2 + 16);
+        for (const auto& imp : imports_span) {
+            import_map.emplace(imp.pc, &imp);
+        }
+    }
+
+    static Address status(int err) { return err ? 0x80020000u | static_cast<unsigned>(err) : 0; }
+
+    // Consecutive virtual pages frequently have descending or scattered backing
+    // offsets. Keep the individual host mappings and publish their successful
+    // prefix together. Fixed mappings leave the caller's start fields unchanged.
+    bool try_map_pages(BatchEntry* entries, int count, int& done, int& err) {
+        std::array<Address, 128> offsets;
+        const int limit = std::min(count - done, static_cast<int>(offsets.size()));
+        auto* first = entries + done;
+        if (limit < 2 || !armgt::aot::accessible(first, limit * sizeof(BatchEntry),
+                                                 VM_PROT_READ | VM_PROT_WRITE)) return false;
+        const auto table = reinterpret_cast<Address>(entries);
+        const auto table_bytes = count * sizeof(BatchEntry);
+        if (table > UINT64_MAX - table_bytes) return false;
+        auto next = first->start;
+        int n = 0;
+        for (; n < limit; ++n) {
+            const auto& e = first[n];
+            if (e.operation != 0 || e.start != next || e.length != first->length ||
+                e.protection != first->protection || e.length > UINT64_MAX - next ||
+                (next < table + table_bytes && table < next + e.length)) break;
+            offsets[n] = e.offset;
+            next += e.length;
+        }
+        if (n < 2) return false;
+        std::size_t mapped = 0;
+        err = memory.map_fixed_pages(first->start, first->length, first->protection,
+                                     std::span(offsets).first(n), mapped);
+        done += static_cast<int>(mapped);
+        return true;
+    }
+
+    bool batch_map(const ThreadState& state, int& err) {
+        auto entries = reinterpret_cast<BatchEntry*>(state.gpr[DI]);
+        auto out = reinterpret_cast<int*>(state.gpr[DX]);
+        if (out && !armgt::aot::accessible(out, sizeof(*out), VM_PROT_WRITE)) { err = EFAULT; return true; }
+        int done = 0;
+        for (; done < static_cast<int>(state.gpr[SI]); ++done) {
+            if (entries && !armgt::aot::accessible(entries + done, sizeof(BatchEntry), VM_PROT_READ)) { err = EFAULT; break; }
+            if (!entries || !entries[done].length) { err = EINVAL; break; }
+            auto& e = entries[done];
+            if (e.operation == 0) {
+                // GT7 submits contiguous GPU pages as individual 64 KiB entries.
+                // Register one physical span when all entries describe the same map.
+                Address length = e.length;
+                int next = done + 1;
+                if (!(e.protection & 4) && !(length % memory.page) &&
+                    armgt::aot::accessible(&e.start, sizeof(e.start), VM_PROT_WRITE)) {
+                    for (; next < static_cast<int>(state.gpr[SI]); ++next) {
+                        auto* candidate = entries + next;
+                        if (!armgt::aot::accessible(candidate, sizeof(*candidate), VM_PROT_READ | VM_PROT_WRITE) ||
+                            candidate->operation != 0 || candidate->protection != e.protection ||
+                            !candidate->length || candidate->length % memory.page ||
+                            length > UINT64_MAX - e.start || candidate->start != e.start + length ||
+                            length > UINT64_MAX - e.offset || candidate->offset != e.offset + length ||
+                            candidate->length > UINT64_MAX - length) break;
+                        length += candidate->length;
+                    }
+                }
+                if (next > done + 1) {
+                    // A failed combined map must report the first failing entry and keep its prefix.
+                    Address fixed = e.start;
+                    err = memory.map(&fixed, length, e.protection, 0x10, e.offset, 0);
+                    if (!err) {
+                        if (trace_dmem) std::fprintf(stderr,
+                            "[dmem] BatchMap mapped %d entries at %#llx+%#llx off=%#llx prot=%#x\n",
+                            next - done, (unsigned long long)e.start, (unsigned long long)length,
+                            (unsigned long long)e.offset, e.protection);
+                        done = next - 1;
+                        continue;
+                    }
+                }
+                if (next == done + 1 && try_map_pages(entries, static_cast<int>(state.gpr[SI]), done, err)) {
+                    if (err) break;
+                    --done;
+                    continue;
+                }
+                err = memory.map(&e.start, e.length, e.protection, 0x10, e.offset, 0);
+            }
+            else if (e.operation == 1) {
+                Address length = e.length;
+                int next = done + 1;
+                if (!(length % memory.page)) {
+                    for (; next < static_cast<int>(state.gpr[SI]); ++next) {
+                        auto* candidate = entries + next;
+                        if (!armgt::aot::accessible(candidate, sizeof(*candidate), VM_PROT_READ) ||
+                            candidate->operation != 1 || !candidate->length || candidate->length % memory.page ||
+                            length > UINT64_MAX - e.start || candidate->start != e.start + length ||
+                            candidate->length > UINT64_MAX - length) break;
+                        length += candidate->length;
+                    }
+                }
+                if (next > done + 1) {
+                    err = memory.unmap(e.start, length);
+                    if (!err) {
+                        done = next - 1;
+                        continue;
+                    }
+                }
+                err = memory.unmap(e.start, e.length);
+            }
+            else if (e.operation == 2 || e.operation == 4) err = memory.protect(e.start, e.length, e.protection);
+            else if (e.operation == 3) err = memory.map_flexible(&e.start, e.length, e.protection, 0x10);
+            else {
+                std::fprintf(stderr, "Unsupported batch operation %d at entry %d\n", e.operation, done);
+                return false;
+            }
+            if (trace_dmem && (err || done < 8)) {
+                std::fprintf(stderr, "[dmem] BatchMap entry=%d/%d op=%d start=%#llx off=%#llx len=%#llx prot=%#x err=%d\n",
+                             done, static_cast<int>(state.gpr[SI]), e.operation,
+                             static_cast<unsigned long long>(e.start),
+                             static_cast<unsigned long long>(e.offset),
+                             static_cast<unsigned long long>(e.length), e.protection, err);
+            }
+            if (err) break;
+        }
+        if (out) *out = done;
+        return true;
+    }
+
+    Address heap_trace_mask = 0;
+    std::array<Address, 64> heap_states{};
+    Address application_heap_table = 0;
+    const Address initial_ticks = mach_absolute_time();
+    const mach_timebase_info_data_t timebase = [] { mach_timebase_info_data_t tb; mach_timebase_info(&tb); return tb; }();
+    static constexpr Address returned = UINT64_MAX;
+    AotThreads threads;
+    Address atexit_count = 0;
+    Address atexit_report = 0;
+    SystemModules system_modules;
+    // Imports resolved to native services by NID at their first call.
+    std::mutex service_mutex;
+    std::unordered_map<Address, armgt::aot::Service> services;
+    std::unordered_set<Address> stubbed;
+    // ARMGT_STUB_UNKNOWN=1 makes unimplemented imports return 0 (logged once each) so a
+    // boot can be surveyed; it is a discovery aid, not a substitute for a service.
+    const bool stub_unknown = [] {
+        const char* value = std::getenv("ARMGT_STUB_UNKNOWN");
+        return value && *value && *value != '0';
+    }();
+
+    bool CallService(const Import& symbol, ThreadState& state, bool& control_transferred) {
+        struct TlsServiceSlot {
+            const Runtime* owner = nullptr;
+            Address pc = 0;
+            armgt::aot::Service service = nullptr;
+            bool resolved = false;
+        };
+        static constexpr size_t kTlsSlots = 64;
+        thread_local std::array<TlsServiceSlot, kTlsSlots> tls_cache{};
+        const size_t slot_idx = static_cast<size_t>((symbol.pc ^ (symbol.pc >> 6)) & (kTlsSlots - 1));
+        auto& slot = tls_cache[slot_idx];
+        armgt::aot::Service service = nullptr;
+        bool first_stub = false;
+        if (slot.resolved && slot.owner == this && slot.pc == symbol.pc) {
+            service = slot.service;
+        } else {
+            {
+                std::lock_guard lock(service_mutex);
+                auto it = services.find(symbol.pc);
+                if (it == services.end()) it = services.emplace(symbol.pc, armgt::aot::find_service(symbol.name)).first;
+                service = it->second;
+                if (!service && stub_unknown) first_stub = stubbed.insert(symbol.pc).second;
+            }
+            slot = {this, symbol.pc, service, true};
+        }
+        if (service) {
+            armgt::aot::ServiceCall call{state, symbol.name};
+            const bool ok = service(call);
+            control_transferred = call.control_transferred;
+            return ok;
+        }
+        if (!stub_unknown) return false;
+        if (first_stub) {
+            std::fprintf(stderr, "Stubbed %s (rdi=%#llx rsi=%#llx rdx=%#llx)\n", symbol.name,
+                         static_cast<unsigned long long>(state.gpr[DI]), static_cast<unsigned long long>(state.gpr[SI]),
+                         static_cast<unsigned long long>(state.gpr[DX]));
+        }
+        state.gpr[AX] = 0;
+        return true;
+    }
+
+    bool Call(const Import &symbol, AotThread &thread) {
+        auto& state = thread.cpu;
+        auto& r = state.gpr;
+        auto* out = reinterpret_cast<Address*>(r[DI]);
+        static thread_local const char* last_import_name = nullptr;
+        last_import_name = symbol.name;
+        switch (symbol.function) {
+        case KernelFunction::Strchr:
+            r[AX] = reinterpret_cast<Address>(std::strchr(reinterpret_cast<const char*>(out),int(r[SI])));
+            break;
+        case KernelFunction::Strrchr:
+            r[AX] = reinterpret_cast<Address>(std::strrchr(reinterpret_cast<const char*>(out),int(r[SI])));
+            break;
+        case KernelFunction::Strcmp:
+            r[AX] = static_cast<uint32_t>(std::strcmp(reinterpret_cast<const char*>(out),reinterpret_cast<const char*>(r[SI])));
+            break;
+        case KernelFunction::Strncmp:
+            r[AX] = static_cast<uint32_t>(std::strncmp(reinterpret_cast<const char*>(out),reinterpret_cast<const char*>(r[SI]),r[DX]));
+            break;
+        case KernelFunction::Strnlen:
+            r[AX] = strnlen(reinterpret_cast<const char*>(out),r[SI]);
+            break;
+        case KernelFunction::Memchr:
+            r[AX] = reinterpret_cast<Address>(std::memchr(out,int(r[SI]),r[DX]));
+            break;
+        case KernelFunction::Memset:
+            r[AX] = reinterpret_cast<Address>(std::memset(out, int(r[SI]), r[DX]));
+            break;
+        case KernelFunction::Memcpy:
+            r[AX] = reinterpret_cast<Address>(std::memcpy(out, reinterpret_cast<void*>(r[SI]), r[DX]));
+            break;
+        case KernelFunction::Memmove:
+            r[AX] = reinterpret_cast<Address>(std::memmove(out, reinterpret_cast<void*>(r[SI]), r[DX]));
+            break;
+        case KernelFunction::Memcmp:
+            r[AX] = static_cast<uint32_t>(std::memcmp(out, reinterpret_cast<void*>(r[SI]), r[DX]));
+            break;
+        case KernelFunction::Strlen:
+            r[AX] = std::strlen(reinterpret_cast<const char*>(out));
+            break;
+        case KernelFunction::AllocateDirect:
+            r[AX] = status(armgt::aot::allocate_guest_direct(memory, r[DI], r[SI], r[DX], r[CX], r[R8],
+                                                            reinterpret_cast<Address*>(r[R9])));
+            break;
+        case KernelFunction::AllocateMainDirect:
+            r[AX] = status(armgt::aot::allocate_guest_direct(memory, 0, image.direct_memory_size, r[DI], r[SI],
+                                                            r[DX], reinterpret_cast<Address*>(r[CX])));
+            break;
+        case KernelFunction::ReserveVirtual: {
+            Address in_addr = out ? *out : 0;
+            r[AX] = status(memory.reserve(out, r[SI], r[DX], r[CX]));
+            if (trace_dmem) {
+                std::fprintf(stderr, "[dmem] ReserveVirtual in=%#llx out=%#llx len=%#llx flags=%#x align=%#llx -> %#llx\n",
+                             static_cast<unsigned long long>(in_addr),
+                             out ? static_cast<unsigned long long>(*out) : 0ull,
+                             static_cast<unsigned long long>(r[SI]),
+                             static_cast<unsigned>(r[DX]),
+                             static_cast<unsigned long long>(r[CX]),
+                             static_cast<unsigned long long>(r[AX]));
+            }
+            break;
+        }
+        case KernelFunction::MapNamedDirect: {
+            const char* name = *reinterpret_cast<const char**>(r[SP]+8);
+            if (!name || strnlen(name,32) == 32) {
+                r[AX] = status(name ? ENAMETOOLONG : EFAULT);
+                break;
+            }
+            [[fallthrough]];
+        }
+        case KernelFunction::MapDirect: {
+            Address in_addr = out ? *out : 0;
+            r[AX] = status(memory.map(out, r[SI], r[DX], r[CX], r[R8], r[R9]));
+            if (trace_dmem) {
+                std::fprintf(stderr, "[dmem] MapDirect in=%#llx out=%#llx len=%#llx prot=%#x flags=%#x off=%#llx align=%#llx -> %#llx\n",
+                             static_cast<unsigned long long>(in_addr),
+                             out ? static_cast<unsigned long long>(*out) : 0ull,
+                             static_cast<unsigned long long>(r[SI]),
+                             static_cast<unsigned>(r[DX]), static_cast<unsigned>(r[CX]),
+                             static_cast<unsigned long long>(r[R8]),
+                             static_cast<unsigned long long>(r[R9]),
+                             static_cast<unsigned long long>(r[AX]));
+            }
+            break;
+        }
+        case KernelFunction::BatchMap: {
+            int err = 0;
+            if (!batch_map(state, err)) return false;
+            r[AX] = status(err);
+            if (trace_dmem && err) {
+                std::fprintf(stderr, "[dmem] BatchMap FAILED err=%d -> %#llx\n",
+                             err, static_cast<unsigned long long>(r[AX]));
+                std::fflush(stderr);
+            }
+            break;
+        }
+        case KernelFunction::Unmap:
+            r[AX] = status(memory.unmap(r[DI],r[SI]));
+            break;
+        case KernelFunction::Release:
+        case KernelFunction::CheckedRelease:
+            r[AX] = status(memory.release(r[DI],r[SI],symbol.function == KernelFunction::CheckedRelease));
+            break;
+        case KernelFunction::EnableAliases:
+            memory.enable_aliases();
+            r[AX] = 0;
+            break;
+        case KernelFunction::TlsAddress: {
+            if (!out || !out[0] || out[0] > tls_span.size() ||
+                out[1] >= tls_span[out[0] - 1].size) {
+                std::fprintf(stderr, "Invalid ELF TLS index\n");
+                return false;
+            }
+            r[AX] = thread.dtv[out[0] + 1] + out[1];
+            break;
+        }
+        case KernelFunction::SetThreadDestructor:
+            threads.thread_destructor.store(state.gpr[DI]);
+            break;
+        case KernelFunction::SetAtexitCount:
+            atexit_count = state.gpr[DI];
+            break;
+        case KernelFunction::SetAtexitReport:
+            atexit_report = state.gpr[DI];
+            break;
+        case KernelFunction::HeapTraceInfo: {
+            struct HeapInfo {
+                Address size;
+                uint32_t flags, segment_info;
+                Address *mask;
+                Address *table;
+            };
+            auto info = reinterpret_cast<HeapInfo *>(state.gpr[DI]);
+            info->segment_info = 0;
+            info->mask = &heap_trace_mask;
+            info->table = heap_states.data();
+            break;
+        }
+        case KernelFunction::SetApplicationHeap:
+            application_heap_table = state.gpr[DI];
+            break;
+        case KernelFunction::SemCreate:
+            r[AX] = status(r[SI] ? semaphores.create(reinterpret_cast<uint32_t*>(out),r[DX],r[CX],r[R8]) : EINVAL);
+            break;
+        case KernelFunction::SemWait:
+        case KernelFunction::SemPoll: {
+            bool poll = symbol.function == KernelFunction::SemPoll;
+            r[AX] = status(semaphores.wait(r[DI],r[SI],thread.attr.priority,
+                poll ? nullptr : reinterpret_cast<uint32_t*>(r[DX]),poll));
+            break;
+        }
+        case KernelFunction::SemSignal:
+            r[AX] = status(semaphores.signal(r[DI],r[SI]));
+            break;
+        case KernelFunction::SemCancel:
+            r[AX] = status(semaphores.cancel(r[DI],r[SI],reinterpret_cast<int*>(r[DX])));
+            break;
+        case KernelFunction::SemDelete:
+            r[AX] = status(semaphores.remove(r[DI]));
+            break;
+        case KernelFunction::CounterFrequency:
+            r[AX] = uint64_t(1000000000) * timebase.denom / timebase.numer;
+            break;
+        case KernelFunction::Counter:
+            r[AX] = mach_absolute_time() - initial_ticks;
+            break;
+        case KernelFunction::ReadTsc:
+            r[AX] = mach_absolute_time();
+            break;
+        case KernelFunction::ProcessMicros:
+            r[AX] = static_cast<__uint128_t>(mach_absolute_time()-initial_ticks) * timebase.numer / timebase.denom / 1000;
+            break;
+        case KernelFunction::CompiledSdk:
+            if (!out || !images_span[0].parameter) r[AX] = status(EINVAL);
+            else if (!armgt::aot::accessible(out, 4, VM_PROT_WRITE)) r[AX] = status(EFAULT);
+            else {
+                std::memcpy(out, reinterpret_cast<void*>(images_span[0].parameter + 16), 4);
+                r[AX] = 0;
+            }
+            break;
+        case KernelFunction::GetDirectMemorySize:
+            state.gpr[AX] = image.direct_memory_size;
+            break;
+        case KernelFunction::SysmoduleIsLoaded:
+            if (!(r[DI] & 0xffff)) {
+                std::fprintf(stderr, "sceSysmoduleIsLoaded: invalid id 0\n");
+                return false;
+            }
+            r[AX] = system_modules.is_loaded(r[DI] & 0xffff);
+            break;
+        case KernelFunction::SysmoduleLoad:
+            if (!(r[DI] & 0xffff)) {
+                std::fprintf(stderr, "sceSysmoduleLoadModule: invalid id 0\n");
+                return false;
+            }
+            r[AX] = system_modules.load(r[DI] & 0xffff);
+            break;
+        case KernelFunction::SysmoduleUnload:
+            if (!(r[DI] & 0xffff)) {
+                std::fprintf(stderr, "sceSysmoduleUnloadModule: invalid id 0\n");
+                return false;
+            }
+            r[AX] = system_modules.unload(r[DI] & 0xffff);
+            break;
+        case KernelFunction::IsNeoMode:
+            state.gpr[AX] = 0;
+            break;
+        case KernelFunction::GetProcessParameter:
+            state.gpr[AX] = images_span[0].parameter;
+            break;
+        case KernelFunction::GetSanitizerAllocator:
+            state.gpr[AX] = 0;
+            break;
+        case KernelFunction::Unavailable: {
+            if (symbol.thread != ThreadOp::None) {
+                bool error;
+                auto value = threads.call(thread,symbol.thread,error);
+                r[AX] = error && symbol.orbis ? status(static_cast<int>(value)) : value;
+                if (thread.exiting) { state.pc = returned; return true; }
+                break;
+            }
+            if (symbol.sync == SyncOp::None) {
+                bool control_transferred = false;
+                if (!CallService(symbol, state, control_transferred)) return false;
+                if (control_transferred) return true;
+                break;
+            }
+            int err = sync.call(symbol.sync, out, r[SI]);
+            r[AX] = symbol.orbis ? status(err) : err;
+            break;
+        }
+        }
+        std::memcpy(&state.pc, reinterpret_cast<void *>(state.gpr[SP]), sizeof(Address));
+        state.gpr[SP] += sizeof(Address);
+        return true;
+    }
+    std::filesystem::path stage_dir;
+    std::mutex jit_mutex;
+    std::unordered_map<Address, TargetFn> jit_targets;
+    std::atomic<size_t> jit_target_count{0};
+
+    void load_jit_dylib_locked(const std::filesystem::path& dylib_path) {
+        void* handle = ::dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            std::fprintf(stderr, "[armgt-jit] dlopen(%s) failed: %s\n", dylib_path.c_str(), ::dlerror());
+            return;
+        }
+        std::ifstream syms(dylib_path.parent_path() / (dylib_path.stem().string() + ".syms"));
+        std::string line;
+        while (std::getline(syms, line)) {
+            constexpr std::string_view prefix = "_armgt_guest_";
+            if (!line.starts_with(prefix)) continue;
+            // dlsym omits the leading underscore on Mach-O.
+            void* fn = ::dlsym(handle, line.c_str() + 1);
+            if (!fn) continue;
+            Address pc = std::strtoull(line.c_str() + prefix.size(), nullptr, 16);
+            if (jit_targets.emplace(pc, reinterpret_cast<TargetFn>(fn)).second) {
+                jit_target_count.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+
+    // Writable cache for on-demand JIT dylibs. A packaged app keeps its stage read-only
+    // (inside the signed bundle) and points ARMGT_JIT_CACHE_DIR at its data folder.
+    std::filesystem::path writable_jit_cache_dir() const {
+        if (const char* dir = std::getenv("ARMGT_JIT_CACHE_DIR"); dir && *dir) return dir;
+        return stage_dir / "runtime/jit-cache";
+    }
+
+    void preload_jit_cache() {
+        std::lock_guard lock(jit_mutex);
+        size_t files = 0;
+        const auto stage_cache = stage_dir / "runtime/jit-cache";
+        const auto user_cache = writable_jit_cache_dir();
+        std::vector<std::filesystem::path> cache_dirs{stage_cache};
+        if (std::error_code eq_ec; !std::filesystem::equivalent(user_cache, stage_cache, eq_ec)) {
+            cache_dirs.push_back(user_cache);
+        }
+        for (const auto& cache_dir : cache_dirs) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(cache_dir, ec)) continue;
+            for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+                if (entry.path().extension() == ".dylib") {
+                    load_jit_dylib_locked(entry.path());
+                    ++files;
+                }
+            }
+        }
+        if (files > 0) {
+            std::fprintf(stderr, "[armgt-jit] Preloaded %zu cached JIT dylibs (%zu targets)\n",
+                         files, jit_targets.size());
+        }
+    }
+
+    TargetFn jit_compile_target(const Module& im, Address pc) {
+        std::lock_guard lock(jit_mutex);
+        if (auto it = jit_targets.find(pc); it != jit_targets.end()) return it->second;
+
+        const char* elf_dir_env = std::getenv("ARMGT_ELF_DIR");
+        const char* app0_env = std::getenv("ARMGT_APP0");
+        std::filesystem::path elf_dir = (elf_dir_env && *elf_dir_env) ? std::filesystem::path(elf_dir_env)
+            : (app0_env && *app0_env) ? std::filesystem::path(app0_env) / "elf"
+                                      : std::filesystem::path();
+        std::filesystem::path elf_path = (std::strcmp(im.name, "eboot.bin") == 0)
+            ? (elf_dir / im.name)
+            : (elf_dir / "sce_module" / im.name);
+        if (!std::filesystem::is_regular_file(elf_path)) {
+            if (const char* app0 = std::getenv("ARMGT_APP0")) {
+                auto alt = (std::strcmp(im.name, "eboot.bin") == 0)
+                    ? (std::filesystem::path(app0) / "elf" / im.name)
+                    : (std::filesystem::path(app0) / "elf/sce_module" / im.name);
+                if (std::filesystem::is_regular_file(alt)) elf_path = alt;
+            }
+        }
+        if (!std::filesystem::is_regular_file(elf_path)) return nullptr;
+
+        auto cache_dir = writable_jit_cache_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(cache_dir, ec);
+        char name_buf[128];
+        std::snprintf(name_buf, sizeof(name_buf), "%s-%llx.dylib",
+                      im.name, static_cast<unsigned long long>(pc - im.base));
+        auto dylib_path = cache_dir / name_buf;
+        if (!std::filesystem::is_regular_file(dylib_path)) {
+            const char* py_env = std::getenv("ARMGT_JIT_PYTHON");
+            std::string py = (py_env && *py_env)
+                ? py_env
+                : "local/native-cpu-tools/venv/bin/python";
+            const char* script_env = std::getenv("ARMGT_JIT_SCRIPT");
+            std::string script = (script_env && *script_env)
+                ? script_env
+                : "cpu-arm64/jit_one.py";
+            char base_hex[32], off_hex[32];
+            std::snprintf(base_hex, sizeof(base_hex), "0x%llx", static_cast<unsigned long long>(im.base));
+            std::snprintf(off_hex, sizeof(off_hex), "0x%llx", static_cast<unsigned long long>(pc - im.base));
+            pid_t pid = ::fork();
+            if (pid == 0) {
+                ::execl(py.c_str(), py.c_str(), script.c_str(),
+                        elf_path.c_str(), base_hex, off_hex, dylib_path.c_str(), nullptr);
+                ::_exit(127);
+            }
+            int st = 0;
+            if (pid < 0 || ::waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                return nullptr;
+            }
+        }
+        load_jit_dylib_locked(dylib_path);
+        auto it = jit_targets.find(pc);
+        if (it != jit_targets.end()) {
+            std::fprintf(stderr, "[armgt-jit] Compiled %s+%#llx on demand (cache=%zu targets)\n",
+                         im.name, static_cast<unsigned long long>(pc - im.base), jit_targets.size());
+            std::fflush(stderr);
+            return it->second;
+        }
+        return nullptr;
+    }
+
+    TargetFn lookup_fast_target(Address pc) const {
+        return targets.lookup(pc);
+    }
+
+    TargetFn override_fast_target(Address pc, TargetFn replacement) {
+        return targets.replace(pc, replacement);
+    }
+
+    bool run(AotThread& thread) {
+        AotThread* prev_thread = t_current_thread;
+        t_current_thread = &thread;
+        struct ResetThread {
+            AotThread* prev;
+            ~ResetThread() { t_current_thread = prev; }
+        } reset_thread{prev_thread};
+        auto& state = thread.cpu;
+        const bool record_cov = (coverage.file != nullptr);
+        // Per-thread direct-mapped target cache. A miss falls back to the global table
+        // (tens of MB, DRAM-resident), so size it for hot loops spanning many blocks
+        // (256 KB per thread) and spread nearby addresses with a multiplicative hash.
+        constexpr unsigned kL1Bits = 14;
+        static thread_local std::array<FastTarget, size_t{1} << kL1Bits> l1_cache{};
+        // Import call sites (OS services) always missed l1_cache and paid a global table probe
+        // plus an unordered_map lookup per call. import_map never changes after construction,
+        // and an entry is cached only after the compiled-target table missed for that pc.
+        struct ImportSlot {
+            Address pc;
+            const Import* import;
+        };
+        constexpr unsigned kImportBits = 10;
+        static thread_local std::array<ImportSlot, size_t{1} << kImportBits> import_cache{};
+        while (state.pc != returned) {
+            const Address pc = state.pc;
+            if (record_cov) coverage.record(pc);
+            auto& slot = l1_cache[(pc * 0x9E3779B97F4A7C15ull) >> (64 - kL1Bits)];
+            if (slot.pc == pc) [[likely]] {
+                slot.fn(&state);
+                continue;
+            }
+            auto& import_slot = import_cache[(pc * 0x9E3779B97F4A7C15ull) >> (64 - kImportBits)];
+            if (import_slot.pc == pc) {
+                if (Call(*import_slot.import, thread)) continue;
+                std::fprintf(stderr, "Missing macOS implementation of %s\n", import_slot.import->name);
+                return false;
+            }
+            if (TargetFn fn = lookup_fast_target(pc)) [[likely]] {
+                slot = {pc, fn};
+                fn(&state);
+                continue;
+            }
+            if (auto imp_it = import_map.find(pc); imp_it != import_map.end()) {
+                import_slot = {pc, imp_it->second};
+                if (Call(*imp_it->second, thread))
+                    continue;
+                std::fprintf(stderr, "Missing macOS implementation of %s\n", imp_it->second->name);
+                return false;
+            }
+            if (jit_target_count.load(std::memory_order_acquire) > 0) {
+                TargetFn jit_fn = nullptr;
+                {
+                    std::lock_guard lock(jit_mutex);
+                    if (auto jit_it = jit_targets.find(pc); jit_it != jit_targets.end()) {
+                        jit_fn = jit_it->second;
+                    }
+                }
+                if (jit_fn) {
+                    slot = {pc, jit_fn};
+                    jit_fn(&state);
+                    continue;
+                }
+            }
+            for (auto& im : images_span) {
+                if (im.base <= pc && pc < im.end) {
+                    if (auto compiled = jit_compile_target(im, pc)) {
+                        slot = {pc, compiled};
+                        compiled(&state);
+                        goto next_iter;
+                    }
+                    std::fprintf(stderr, "Missing compiled code at %s+%#llx\n", im.name,
+                                 pc - im.base);
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "Unknown native branch target %#llx\n", pc);
+            return false;
+        next_iter:;
+        }
+        return true;
+    }
+};
+
+namespace armgt::aot {
+namespace {
+Runtime* g_active_runtime = nullptr;
+}  // namespace
+
+DirectMemory* active_direct_memory() {
+    return g_active_runtime ? &g_active_runtime->memory : nullptr;
+}
+
+NativeSync* active_native_sync() {
+    return g_active_runtime ? &g_active_runtime->sync : nullptr;
+}
+
+std::span<const SegmentBacking> active_segment_backings() {
+    return g_segment_backings;
+}
+
+uint32_t active_compiled_sdk_version() {
+    if (!g_active_runtime || g_active_runtime->images_span.empty() || !g_active_runtime->images_span[0].parameter)
+        return 0x09008000u;
+    uint32_t ver = 0;
+    std::memcpy(&ver, reinterpret_cast<const void*>(g_active_runtime->images_span[0].parameter + 16), 4);
+    return ver ? ver : 0x09008000u;
+}
+
+uint64_t active_process_time_us() {
+    if (!g_active_runtime) return 0;
+    return static_cast<uint64_t>(
+        static_cast<__uint128_t>(mach_absolute_time() - g_active_runtime->initial_ticks) *
+        g_active_runtime->timebase.numer / g_active_runtime->timebase.denom / 1000);
+}
+
+uint64_t active_tsc_frequency() {
+    if (!g_active_runtime) return 1000000000ull;
+    return uint64_t(1000000000) * g_active_runtime->timebase.denom / g_active_runtime->timebase.numer;
+}
+
+uint64_t active_read_tsc() {
+    return mach_absolute_time();
+}
+
+bool run_guest_callback(Address entry, uint64_t arg0) {
+    if (!g_active_runtime || !t_current_thread || !entry) return false;
+    AotThread& thread = *t_current_thread;
+    const ThreadState saved = thread.cpu;
+    const Address cb_sp = ((saved.gpr[SP] - 128) & ~Address(15)) - sizeof(Address);
+    *reinterpret_cast<Address*>(cb_sp) = Runtime::returned;
+    thread.cpu.pc = entry;
+    thread.cpu.gpr[SP] = cb_sp;
+    thread.cpu.gpr[DI] = arg0;
+    const bool ok = g_active_runtime->run(thread);
+    thread.cpu = saved;
+    return ok;
+}
+
+uint64_t current_guest_pc() {
+    return t_current_thread ? t_current_thread->cpu.pc : 0;
+}
+
+uint64_t current_guest_sp() {
+    return t_current_thread ? t_current_thread->cpu.gpr[SP] : 0;
+}
+
+}  // namespace armgt::aot
+
+extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
+    if (argc != 1 || !desc)
+        return 2;
+    const auto stage_path = std::filesystem::canonical(argv[0]).parent_path();
+#ifdef __APPLE__
+    // The game window belongs to armgt-daemon, so macOS leaves this process at the default
+    // darwin role, which caps every thread at priority 31 whatever QoS it asks for: GT7's
+    // frame-building thread then loses Performance cores to the daemon (46) and to other
+    // apps. Declare the process UI-focal so USER_INTERACTIVE/USER_INITIATED threads get
+    // 46-47/37 as in a foreground app. ARMGT_GUEST_UI_ROLE=0 keeps the default role.
+    if (const char* env = std::getenv("ARMGT_GUEST_UI_ROLE"); !env || std::atoi(env) != 0) {
+        constexpr int kPrioDarwinRole = 6, kRoleUiFocal = 1;  // <sys/resource.h> private values
+        if (setpriority(kPrioDarwinRole, 0, kRoleUiFocal) != 0)
+            std::fprintf(stderr, "[armgt-thread] setpriority(PRIO_DARWIN_ROLE, UI_FOCAL) failed: %s\n",
+                         std::strerror(errno));
+    }
+#endif
+    if (!LoadData(*desc, stage_path))
+        return 1;
+    constexpr Address returned = UINT64_MAX;
+    Runtime runtime{*desc};
+    runtime.stage_dir = stage_path;
+    runtime.preload_jit_cache();
+    armgt::aot::g_active_runtime = &runtime;
+    // On Apple Silicon macOS, XNU reserves 0x0fc0000000..0x7000000000 as an immutable
+    // GPU carveout guard, which blocks PS4's hardcoded 0x1000000000 virtual-arena base
+    // and GT7's 0x3000000000 CPU+GPU streamed PRT texture aperture (prot=0x12).
+    // Relocate GT7's initial arena bump pointer (eboot+0x58fc088) to 0x8000000000 and
+    // its streamed PRT aperture 1 (eboot+0x271c3e7 / eboot+0x271c905) to 0x9000000000
+    // (open 40-bit space above xzone_malloc 0x70..0x7f and below GT7's 0xe4..0xf4 arenas).
+    {
+        constexpr Address kPs4ArenaStart = 0x1000000000ull;
+        constexpr Address kMacArenaStart = 0x8000000000ull;
+        const Address bump_addr = desc->executable_base + 0x58fc088ull;
+        if (armgt::aot::accessible(reinterpret_cast<void*>(bump_addr), 8, VM_PROT_READ | VM_PROT_WRITE)) {
+            Address current = 0;
+            std::memcpy(&current, reinterpret_cast<const void*>(bump_addr), sizeof(current));
+            if (current == kPs4ArenaStart) {
+                mach_vm_address_t probe = kPs4ArenaStart;
+                if (mach_vm_map(mach_task_self(), &probe, 0x4000, 0, VM_FLAGS_FIXED,
+                                MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE,
+                                VM_INHERIT_NONE) != KERN_SUCCESS) {
+                    std::memcpy(reinterpret_cast<void*>(bump_addr), &kMacArenaStart, sizeof(kMacArenaStart));
+                    std::fprintf(stderr, "[armgt-native] Relocated PS4 arena base %#llx -> %#llx (avoiding XNU GPU carveout)\n",
+                                 static_cast<unsigned long long>(kPs4ArenaStart),
+                                 static_cast<unsigned long long>(kMacArenaStart));
+                } else {
+                    mach_vm_deallocate(mach_task_self(), probe, 0x4000);
+                }
+            }
+        }
+
+        static constexpr Address kPs4PrtAperture1 = 0x3000000000ull;
+        static constexpr Address kMacPrtAperture1 = 0x9000000000ull;
+        static constexpr unsigned kRegBp = 5;
+        static Runtime::TargetFn g_orig_prt_init_3d3 = nullptr;
+        static Runtime::TargetFn g_orig_prt_init_3d7 = nullptr;
+        static Runtime::TargetFn g_orig_prt_init_3df = nullptr;
+        static Runtime::TargetFn g_orig_prt_init_3e7 = nullptr;
+        static Runtime::TargetFn g_orig_prt_texture_base = nullptr;
+        const Address init_3d3 = desc->executable_base + 0x271c3d3ull;
+        const Address init_3d7 = desc->executable_base + 0x271c3d7ull;
+        const Address init_3df = desc->executable_base + 0x271c3dfull;
+        const Address init_3e7 = desc->executable_base + 0x271c3e7ull;
+        const Address base_pc = desc->executable_base + 0x271c905ull;
+        if (runtime.lookup_fast_target(init_3e7) && runtime.lookup_fast_target(base_pc)) {
+            mach_vm_address_t probe = kPs4PrtAperture1;
+            if (mach_vm_map(mach_task_self(), &probe, 0x4000, 0, VM_FLAGS_FIXED,
+                            MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE,
+                            VM_INHERIT_NONE) != KERN_SUCCESS) {
+                // Vector-lowered blocks at 0x271c3d3/3d7/3df tail-chain directly into 0x271c3e7
+                // via a direct branch, bypassing the hook at 0x271c3e7. Wrap all four entries.
+                if (runtime.lookup_fast_target(init_3d3)) {
+                    g_orig_prt_init_3d3 = runtime.override_fast_target(init_3d3, [](ThreadState* s) {
+                        g_orig_prt_init_3d3(s);
+                        if (s->gpr[SI] == kPs4PrtAperture1) s->gpr[SI] = kMacPrtAperture1;
+                    });
+                }
+                if (runtime.lookup_fast_target(init_3d7)) {
+                    g_orig_prt_init_3d7 = runtime.override_fast_target(init_3d7, [](ThreadState* s) {
+                        g_orig_prt_init_3d7(s);
+                        if (s->gpr[SI] == kPs4PrtAperture1) s->gpr[SI] = kMacPrtAperture1;
+                    });
+                }
+                if (runtime.lookup_fast_target(init_3df)) {
+                    g_orig_prt_init_3df = runtime.override_fast_target(init_3df, [](ThreadState* s) {
+                        g_orig_prt_init_3df(s);
+                        if (s->gpr[SI] == kPs4PrtAperture1) s->gpr[SI] = kMacPrtAperture1;
+                    });
+                }
+                g_orig_prt_init_3e7 = runtime.override_fast_target(init_3e7, [](ThreadState* s) {
+                    g_orig_prt_init_3e7(s);
+                    if (s->gpr[SI] == kPs4PrtAperture1) s->gpr[SI] = kMacPrtAperture1;
+                });
+                g_orig_prt_texture_base = runtime.override_fast_target(base_pc, [](ThreadState* s) {
+                    g_orig_prt_texture_base(s);
+                    auto* slot = reinterpret_cast<Address*>(s->gpr[kRegBp] - 0x60);
+                    if (armgt::aot::accessible(slot, sizeof(*slot), VM_PROT_READ | VM_PROT_WRITE) &&
+                        *slot == kPs4PrtAperture1) {
+                        *slot = kMacPrtAperture1;
+                    }
+                });
+                std::fprintf(stderr, "[armgt-native] Relocated PS4 PRT aperture 1 %#llx -> %#llx (avoiding XNU GPU carveout)\n",
+                             static_cast<unsigned long long>(kPs4PrtAperture1),
+                             static_cast<unsigned long long>(kMacPrtAperture1));
+            } else {
+                mach_vm_deallocate(mach_task_self(), probe, 0x4000);
+            }
+        }
+    }
+    armgt::aot::notify_runtime_ready();
+    auto& thread = *runtime.threads.entry;
+    auto& state = thread.cpu;
+    for (auto& module : runtime.startup_span) {
+        std::printf("Entering ahead-of-time compiled %s at %#llx\n", module.name,
+                    module.start - module.base);
+        std::fflush(stdout);
+        state.pc = module.start;
+        state.gpr[SP] = thread.stack_top() - 8;
+        *reinterpret_cast<Address*>(state.gpr[SP]) = returned;
+        state.gpr[DI] = state.gpr[SI] = 0;
+        state.gpr[DX] = module.parameter;
+        if (module.base == desc->executable_base) {
+            // The PS4 entry ABI also supplies argc/argv on the stack.
+            static const char path[] = "/app0/eboot.bin";
+            static std::array<Address, 35> args{1, reinterpret_cast<Address>(path)};
+            args.back() = module.start;
+            state.gpr[SP] -= 16;
+            std::memcpy(reinterpret_cast<void*>(state.gpr[SP]), args.data(), 2 * sizeof(Address));
+            state.gpr[DI] = reinterpret_cast<Address>(args.data());
+            state.gpr[SI] = returned;
+        }
+        if (!runtime.run(thread)) std::exit(1);
+        if (thread.exiting) {
+            auto exit_status = thread.result;
+            if (!runtime.threads.finish(thread, runtime.threads.thread_destructor.load())) std::exit(1);
+            runtime.threads.await_workers();
+            std::fprintf(stderr, "Entry thread exited with %#llx\n", exit_status);
+            return 1;
+        }
+        if (module.base == desc->executable_base || uint32_t(state.gpr[AX]) != 0) {
+            std::fprintf(stderr, "%s returned %#x\n", module.name, uint32_t(state.gpr[AX]));
+            return module.base == desc->executable_base ? 1 : 2;
+        }
+        std::printf("Initialized %s\n", module.name);
+    }
+    return 1;
+}

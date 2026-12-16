@@ -1,0 +1,6 @@
+find_package(LLVM REQUIRED CONFIG)
+find_path(RELLUME_INCLUDE_DIR rellume/rellume.h REQUIRED)
+find_library(RELLUME_LIBRARY rellume REQUIRED)
+add_executable(armgt-recompile recompile.cpp)
+target_include_directories(armgt-recompile SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${RELLUME_INCLUDE_DIR})
+target_link_libraries(armgt-recompile PRIVATE LLVM ${RELLUME_LIBRARY})

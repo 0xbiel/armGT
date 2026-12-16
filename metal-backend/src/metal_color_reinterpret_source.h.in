@@ -1,0 +1,9 @@
+#pragma once
+
+namespace armgt {
+
+inline constexpr char kMetalColorReinterpretSource[] = R"msl(
+@ARMGT_METAL_COLOR_REINTERPRET_SOURCE@
+)msl";
+
+} // namespace armgt

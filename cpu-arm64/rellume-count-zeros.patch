@@ -1,0 +1,49 @@
+diff --git a/src/x86-64/lifter-gp.cc b/src/x86-64/lifter-gp.cc
+index 17ccb8a..e955432 100644
+--- a/src/x86-64/lifter-gp.cc
++++ b/src/x86-64/lifter-gp.cc
+@@ -523,6 +523,16 @@ void Lifter::LiftBitscan(const Instr& inst, bool trailing) {
+     SetFlagUndef({ArchReg::OF, ArchReg::SF, ArchReg::AF, ArchReg::PF, ArchReg::CF});
+ }
+ 
++void Lifter::LiftCountZeros(const Instr& inst, bool trailing) {
++    llvm::Value* src = OpLoad(inst.op(1), Facet::I);
++    auto id = trailing ? llvm::Intrinsic::cttz : llvm::Intrinsic::ctlz;
++    llvm::Value* count = irb.CreateBinaryIntrinsic(id, src, /*zero_undef=*/irb.getFalse());
++    OpStoreGp(inst.op(0), count);
++    SetReg(ArchReg::CF, irb.CreateIsNull(src));
++    SetReg(ArchReg::ZF, irb.CreateIsNull(count));
++    SetFlagUndef({ArchReg::OF, ArchReg::SF, ArchReg::AF, ArchReg::PF});
++}
++
+ void Lifter::LiftPopcnt(const Instr& inst) {
+     llvm::Value* src = OpLoad(inst.op(1), Facet::I);
+     OpStoreGp(inst.op(0), irb.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, src));
+diff --git a/src/x86-64/lifter-private.h b/src/x86-64/lifter-private.h
+index a017eef..5c989ef 100644
+--- a/src/x86-64/lifter-private.h
++++ b/src/x86-64/lifter-private.h
+@@ -155,6 +155,7 @@ private:
+     void LiftCext(const Instr& inst);
+     void LiftCsep(const Instr& inst);
+     void LiftBitscan(const Instr& inst, bool trailing);
++    void LiftCountZeros(const Instr& inst, bool trailing);
+     void LiftPopcnt(const Instr& inst);
+     void LiftBittest(const Instr& inst, llvm::Instruction::BinaryOps op,
+                      llvm::AtomicRMWInst::BinOp atomic_op);
+diff --git a/src/x86-64/lifter.cc b/src/x86-64/lifter.cc
+index 72bc20f..26ab6b6 100644
+--- a/src/x86-64/lifter.cc
++++ b/src/x86-64/lifter.cc
+@@ -138,9 +138,9 @@ bool Lifter::Lift(const Instr& inst) {
+     case FDI_SHLD: LiftShiftdouble(inst); break;
+     case FDI_SHRD: LiftShiftdouble(inst); break;
+     case FDI_BSF: LiftBitscan(inst, /*trailing=*/true); break;
+-    case FDI_TZCNT: LiftBitscan(inst, /*trailing=*/true); break; // TODO: support TZCNT
++    case FDI_TZCNT: LiftCountZeros(inst, /*trailing=*/true); break;
+     case FDI_BSR: LiftBitscan(inst, /*trailing=*/false); break;
+-    case FDI_LZCNT: LiftBitscan(inst, /*trailing=*/false); break; // TODO: support LZCNT
++    case FDI_LZCNT: LiftCountZeros(inst, /*trailing=*/false); break;
+     case FDI_POPCNT: LiftPopcnt(inst); break;
+     case FDI_BT: LiftBittest(inst, llvm::Instruction::Or, llvm::AtomicRMWInst::Or); break;
+     case FDI_BTC: LiftBittest(inst, llvm::Instruction::Xor, llvm::AtomicRMWInst::Xor); break;

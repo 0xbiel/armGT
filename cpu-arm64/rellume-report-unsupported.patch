@@ -1,0 +1,25 @@
+diff --git a/src/function.cc b/src/function.cc
+index 5572fec..a02b857 100644
+--- a/src/function.cc
++++ b/src/function.cc
+@@ -21,6 +21,8 @@
+  * \file
+  **/
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include "function.h"
+ 
+ #include "arch.h"
+@@ -168,6 +170,11 @@ llvm::Function* LiftHelper::Lift() {
+ 
+             bool success = lift_fn(decinst.inst, fi, *cfg, *cur_ab);
+             if (!success) {
++                // armGT: report instructions the lifter declines so the stage can lower them.
++                static const bool report = std::getenv("RELLUME_REPORT_UNSUPPORTED") != nullptr;
++                if (report)
++                    std::fprintf(stderr, "unsupported instruction at %#llx\n",
++                                 static_cast<unsigned long long>(decinst.inst.start()));
+                 if (i == 0) { // failure at first instruction, propagate error
+                     fn->eraseFromParent();
+                     return nullptr;
