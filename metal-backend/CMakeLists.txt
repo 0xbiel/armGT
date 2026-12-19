@@ -22,6 +22,7 @@ configure_file(src/metal_metalfx_flow_source.h.in generated/metal_metalfx_flow_s
 
 add_library(armgt_metal_backend STATIC
     src/metal_backend.mm
+    src/metal_host_pad.mm
     src/metal_color_attachment.cpp
     src/metal_color_reinterpret.mm
     src/metal_color_surface.cpp
@@ -123,6 +124,7 @@ target_link_libraries(armgt_metal_backend
         "-framework QuartzCore"
         "-framework Cocoa"
         "-framework GameController"
+        "-framework CoreHaptics"
         "-framework ImageIO"
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"

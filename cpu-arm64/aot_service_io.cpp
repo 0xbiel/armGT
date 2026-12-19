@@ -27,6 +27,8 @@
 #include <iterator>
 #include <mutex>
 #include <queue>
+#include <array>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +38,11 @@ namespace armgt::aot {
 
 // Provided by aot_service_graphics.cpp (from armgt-daemon reverse ring).
 armgt::PadInput latest_pad_input();
+std::optional<armgt::PadMotion> latest_pad_motion();
+// Controller output, applied by armgt-daemon to the host controller.
+void set_pad_vibration(uint8_t large_motor, uint8_t small_motor);
+void set_pad_light_bar(std::optional<std::array<uint8_t, 3>> rgb);
+void reset_pad_orientation();
 
 namespace {
 
@@ -193,6 +200,26 @@ static void fill_pad_data(OrbisPadData* out) {
     out->r2 = pad.r2;
     out->ow = 1.0f;
     out->ay = 0.96f;
+    if (const auto motion = latest_pad_motion()) {
+        out->ox = motion->orientation[0];
+        out->oy = motion->orientation[1];
+        out->oz = motion->orientation[2];
+        out->ow = motion->orientation[3];
+        out->ax = motion->acceleration[0];
+        out->ay = motion->acceleration[1];
+        out->az = motion->acceleration[2];
+        out->gx = motion->angular_velocity[0];
+        out->gy = motion->angular_velocity[1];
+        out->gz = motion->angular_velocity[2];
+        // Active contacts fill touch[] from the front, as on a PS4.
+        for (const auto& t : motion->touches) {
+            if (!t.active) continue;
+            auto& dst = out->touchData.touch[out->touchData.touchNum++];
+            dst.x = t.x;
+            dst.y = t.y;
+            dst.id = t.id;
+        }
+    }
     out->connected = 1;
     out->timestamp = active_process_time_us();
     out->connectedCount = 1;
@@ -262,10 +289,30 @@ ARMGT_SERVICE(scePadGetExtControllerInformation) {
 ARMGT_SERVICE(scePadSetTiltCorrectionState) { call.result(0); return true; }
 ARMGT_SERVICE(scePadSetAngularVelocityDeadbandState) { call.result(0); return true; }
 ARMGT_SERVICE(scePadSetMotionSensorState) { call.result(0); return true; }
-ARMGT_SERVICE(scePadSetLightBar) { call.result(0); return true; }
-ARMGT_SERVICE(scePadResetLightBar) { call.result(0); return true; }
-ARMGT_SERVICE(scePadResetOrientation) { call.result(0); return true; }
-ARMGT_SERVICE(scePadSetVibration) { call.result(0); return true; }
+struct OrbisPadLightBarParam {
+    uint8_t r, g, b;
+    uint8_t reserve[1];
+};
+struct OrbisPadVibrationParam {
+    uint8_t largeMotor;
+    uint8_t smallMotor;
+};
+ARMGT_SERVICE(scePadSetLightBar) {
+    const auto* p = call.pointer<OrbisPadLightBarParam>(1);
+    if (!p) { call.status(int32_t(0x80920001)); return true; }
+    set_pad_light_bar(std::array<uint8_t, 3>{p->r, p->g, p->b});
+    call.result(0);
+    return true;
+}
+ARMGT_SERVICE(scePadResetLightBar) { set_pad_light_bar(std::nullopt); call.result(0); return true; }
+ARMGT_SERVICE(scePadResetOrientation) { reset_pad_orientation(); call.result(0); return true; }
+ARMGT_SERVICE(scePadSetVibration) {
+    const auto* p = call.pointer<OrbisPadVibrationParam>(1);
+    if (!p) { call.status(int32_t(0x80920001)); return true; }
+    set_pad_vibration(p->largeMotor, p->smallMotor);
+    call.result(0);
+    return true;
+}
 ARMGT_SERVICE(scePadSetVibrationMode) { call.result(0); return true; }
 ARMGT_SERVICE(scePadSetProcessPrivilege) { call.result(0); return true; }
 ARMGT_SERVICE(scePadDeviceClassGetExtendedInformation) {

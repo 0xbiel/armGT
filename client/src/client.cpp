@@ -670,6 +670,22 @@ void Client::AckProtectSeq(std::uint64_t seq) {
     session_->protect_ack_seq.store(seq, std::memory_order_release);
 }
 
+void Client::SetPadVibration(std::uint8_t large_motor, std::uint8_t small_motor) noexcept {
+    if (session_) session_->pad_vibration.store(PackPadVibration(large_motor, small_motor), std::memory_order_relaxed);
+}
+
+void Client::SetPadLightBar(std::uint8_t r, std::uint8_t g, std::uint8_t b) noexcept {
+    if (session_) session_->pad_light_bar.store(PackPadLightBar(r, g, b), std::memory_order_relaxed);
+}
+
+void Client::ResetPadLightBar() noexcept {
+    if (session_) session_->pad_light_bar.store(0, std::memory_order_relaxed);
+}
+
+void Client::ResetPadOrientation() noexcept {
+    if (session_) session_->pad_orientation_resets.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // namespace armgt
 
 extern "C" {

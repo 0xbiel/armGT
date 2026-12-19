@@ -108,6 +108,12 @@ public:
     void WaitReversePacket(std::uint32_t timeout_us);
     void AckProtectSeq(std::uint64_t seq);
 
+    // Controller output (scePad). Lock-free; armgt-daemon applies the latest values.
+    void SetPadVibration(std::uint8_t large_motor, std::uint8_t small_motor) noexcept;
+    void SetPadLightBar(std::uint8_t r, std::uint8_t g, std::uint8_t b) noexcept;
+    void ResetPadLightBar() noexcept;
+    void ResetPadOrientation() noexcept;
+
 private:
     Status PushRingBlocking(const CommandPacket& pkt, std::uint32_t timeout_ms = 5000);
     Status CallRpc(const CommandPacket& req, RpcMailbox& out_reply,

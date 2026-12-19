@@ -98,6 +98,10 @@ public:
                                          std::uint32_t perms);
     std::uint64_t ProtectAckSeq() const noexcept;
     bool EmitGuestPadInput(const PadInput& input);
+    // Never waits: motion is resent with the next sample.
+    bool TryEmitGuestPadMotion(const PadMotion& motion);
+    // Latest controller output requested by the guest (zero before it connects).
+    PadFeedback ReadPadFeedback() const noexcept;
     bool EmitGuestEqueueAdd(std::int64_t eq, std::uint64_t ident, std::int16_t filter,
                             std::uint16_t flags, std::uint32_t fflags, std::int64_t data,
                             std::uint64_t udata, int mode, int triggered);

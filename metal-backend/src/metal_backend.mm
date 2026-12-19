@@ -12,6 +12,7 @@
 #include "armgt/native_memory_backing.hpp"
 #include "armgt/uniform_bytes.hpp"
 #include "metal_color_seed_word.h"
+#include "metal_host_pad.h"
 #include "armgt/metal_backend.hpp"
 #include "armgt/metal_color_attachment.hpp"
 #include "armgt/metal_color_surface.hpp"
@@ -3224,6 +3225,7 @@ struct DirectMetalBackend::Impl {
     NSEventModifierFlags modifier_flags = 0;
     id<NSObject> gc_connect_observer = nil;
     id<NSObject> gc_disconnect_observer = nil;
+    std::unique_ptr<HostPad> host_pad;
     bool window_open = false;
     bool pending_fullscreen = false;
     bool show_shader_compilation = false;
@@ -7452,6 +7454,16 @@ PadInput DirectMetalBackend::ReadHostPadInput() const {
     return pad;
 }
 
+std::optional<PadMotion> DirectMetalBackend::ReadHostPadMotion(std::uint32_t orientation_resets) {
+    if (!impl_ || !impl_->initialized || !impl_->config.create_window) return std::nullopt;
+    if (!impl_->host_pad) impl_->host_pad = std::make_unique<HostPad>();
+    return impl_->host_pad->Poll(orientation_resets);
+}
+
+void DirectMetalBackend::ApplyHostPadFeedback(const PadFeedback& feedback) {
+    if (impl_ && impl_->initialized && impl_->host_pad) impl_->host_pad->Apply(feedback);
+}
+
 bool DirectMetalBackend::IsWindowOpen() const {
     return impl_->initialized && (!impl_->config.create_window || impl_->window_open);
 }
@@ -7479,6 +7491,7 @@ void DirectMetalBackend::Shutdown() {
             [[NSNotificationCenter defaultCenter] removeObserver:impl_->gc_disconnect_observer];
             impl_->gc_disconnect_observer = nil;
         }
+        impl_->host_pad.reset(); // Stops rumble and restores the light bar.
         if (impl_->config.create_window) {
             [GCController stopWirelessControllerDiscovery];
         }
