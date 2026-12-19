@@ -120,6 +120,31 @@ void CheckRegisterBankBoundaries() {
     ARMGT_CHECK(Draws(decoder.Decode(kDrawAuto)).front().state.Program(Stage::Vs).UserData()[12] == 11);
 }
 
+void CheckUserClipPlaneSnapshots() {
+    MetalGraphicsPm4Decoder decoder;
+    constexpr std::array words{
+        0xc0016900u, 0x204u, 0x80003u,
+        0xc0046900u, 0x16fu, 0x3f800000u, 0u, 0u, 0x3f000000u,
+        0xc0012d00u, 3u, 2u,
+        0xc0016900u, 0x171u, 0x3f800000u,
+        0xc0016900u, 0x186u, 0x40000000u,
+        0xc0016900u, 0x187u, 0xdeadbeefu,
+        0xc0012d00u, 3u, 2u,
+    };
+    const auto result = decoder.Decode(words);
+    const auto& draws = Draws(result);
+    ARMGT_CHECK(draws.size() == 2);
+    ARMGT_CHECK(draws[0].state.shaders.clipper_control == 0x80003u);
+    ARMGT_CHECK(draws[0].state.user_clip_plane_written == 0xfu &&
+                draws[0].state.user_clip_plane_words[0] == 0x3f800000u &&
+                draws[0].state.user_clip_plane_words[2] == 0u &&
+                draws[0].state.user_clip_plane_words[3] == 0x3f000000u);
+    ARMGT_CHECK(draws[1].state.user_clip_plane_written == 0x80000fu &&
+                draws[1].state.user_clip_plane_words[0] == 0x3f800000u &&
+                draws[1].state.user_clip_plane_words[2] == 0x3f800000u &&
+                draws[1].state.user_clip_plane_words[23] == 0x40000000u);
+}
+
 void CheckCommandExecutionDecode() {
     using armgt::MetalGraphicsOp;
     using armgt::MetalGuestDraw;
@@ -780,6 +805,21 @@ void CheckIndexedIndirectDraw() {
     ARMGT_CHECK(draws.size() == 2 && ops.size() == 2);
     const auto& indexed = draws[0];
     ARMGT_CHECK(indexed.indirect_args_address == 0x7200078080ull);
+    ARMGT_CHECK(!indexed.ExplicitlyIndexed() && !draws[1].ExplicitlyIndexed());
+    auto resolved = indexed;
+    resolved.indirect_args_address = 0;
+    resolved.resolved_indirect = true;
+    ARMGT_CHECK(!resolved.ExplicitlyIndexed());
+
+    // A SET_BASE may persist while the packet following it is a direct DRAW_INDEX_2.
+    constexpr std::array explicit_packet{
+        0xc0021100u, 1u, 0x78000u, 0x72u,
+        0xc0042700u, 256u, 0x2000u, 0x72u, 144u, 0u,
+    };
+    MetalGraphicsPm4Decoder direct;
+    const auto packets = Draws(direct.Decode(explicit_packet, {}, {}, {}, {}, &ops));
+    ARMGT_CHECK(packets.size() == 1 && packets[0].state.indirect_args_addr == 0x7200078000ull);
+    ARMGT_CHECK(packets[0].ExplicitlyIndexed() && packets[0].count == 144);
     ARMGT_CHECK(indexed.indices && indexed.indices->address == 0x7200002000ull &&
                 indexed.indices->capacity == 256);
     ARMGT_CHECK(indexed.state.shaders.vertex_sgpr_offset == 0x4e &&
@@ -1535,6 +1575,7 @@ void CheckEqaaColorResolve() {
 
 int main() {
     CheckRegisterBankBoundaries();
+    CheckUserClipPlaneSnapshots();
     CheckCommandExecutionDecode();
     CheckDrawState();
     CheckShaderContextSnapshots();

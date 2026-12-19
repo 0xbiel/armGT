@@ -1,5 +1,6 @@
 // Synthetic ISA microprograms built from encoding fields. No external shaders.
 #include <armgt/direct/resources.hpp>
+#include "../src/resource_lane.hpp"
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -149,7 +150,41 @@ void reject() {
     assert(AnalyzeResources(w,{},4).error==Error::BadInput);
     assert(AnalyzeResources({},a,4).error==Error::BadInput);
 }
+void prefix_lane_sampler() {
+    constexpr auto lane_write=[](U vgpr, U lane, U sgpr) {
+        return (2u<<25)|(vgpr<<17)|((128u+lane)<<9)|sgpr;
+    };
+    constexpr auto lane_read=[](U sgpr, U lane, U vgpr) {
+        return (1u<<25)|(sgpr<<17)|((128u+lane)<<9)|(256u+vgpr);
+    };
+    const Words code{read(3,20,2,46),read(3,12,4,12),
+        lane_write(27,5,24),lane_write(27,5,20),lane_write(27,6,21),
+        lane_write(27,7,22),lane_write(27,8,23),br(4,1),br(0),
+        lane_read(8,5,27),lane_read(9,6,27),lane_read(10,7,27),lane_read(11,8,27),
+        image(32),tex(12,8),br(0),end};
+    const auto resolve=[](const Words& words) {
+        return detail::AnalyzeFragmentPrefixLaneResources(words,decode(words),6);
+    };
+    rejected(code,Error::Unresolved,13);
+    const auto plan=resolve(code);
+    assert(plan);
+    const auto& sampler=plan.resources.at(plan.uses[13].sampler);
+    assert(sampler.kind==ResourceKind::Sampler && sampler.word_count==4);
+    for(U i=0;i<4;++i)assert((sampler.words[i]==ResourceWord{WordSource::RootWord,46+i,2}));
+    auto modified=code;
+    modified[3]=lane_write(27,5,0);
+    assert(!resolve(modified)); // The final writer is not a descriptor word.
+    modified=code;
+    modified[8]=lane_write(27,5,24);
+    assert(!resolve(modified)); // A lane store in one arm is not universal.
+    modified=code;
+    modified[15]=br(5,-14);
+    assert(!resolve(modified)); // No control-flow edge can re-enter the saved prefix.
+    modified=code;
+    modified[5]=lane_write(28,7,22);
+    assert(!resolve(modified)); // A second bank has no alias to the first.
+}
 int main() {
-    descriptors();constants();ranges();control();reject();
+    descriptors();constants();ranges();control();reject();prefix_lane_sampler();
     std::puts("synthetic resource provenance tests passed");
 }

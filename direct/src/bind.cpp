@@ -40,6 +40,12 @@ BindingPlan Failure(Error e, U i = kNoResource) {
     return p;
 }
 
+thread_local ShortRangeInfo g_short{};
+void NoteShort(U site, Wide need, Wide have, bool formatted = false, U stride = 0) {
+    g_short = {site, static_cast<U>(std::min<Wide>(need, ~U{0})), static_cast<U>(std::min<Wide>(have, ~U{0})),
+               stride, formatted};
+}
+
 struct Root {
     U owner{kNoResource};
     Wide address{};
@@ -61,11 +67,15 @@ Error Extent(const BindingReader& reader, U index, Kind kind, U root, Wide base,
     if (base & 3u) return Error::Misaligned;
     if (base >= kLimit || required > kLimit - base) return Error::Overflow;
     if (required > budget || !budget) return Error::Limit;
-    if (!reader.extent) return Error::NoExtent;
-    const auto extent = reader.extent(index, kind, root, base);
+    if (!reader.extent_fn && !reader.extent) return Error::NoExtent;
+    const auto extent = reader.extent_fn ? reader.extent_fn(reader.extent_ctx, index, kind, root, base)
+                                         : reader.extent(index, kind, root, base);
     if (!extent) return Error::NoExtent;
     if (*extent > kLimit - base) return Error::Overflow;
-    if (!*extent || *extent < required) return Error::ShortRange;
+    if (!*extent || *extent < required) {
+        NoteShort(1, required, *extent);
+        return Error::ShortRange;
+    }
     available = static_cast<U>(std::min<Wide>(*extent, budget));
     return Error::None;
 }
@@ -116,17 +126,33 @@ Error Shape(const Resource& r) {
     return Error::BadPlan;
 }
 
+struct SingleRequests {
+    std::array<Request, 8> rows;
+    std::size_t count{};
+    auto begin() { return rows.begin(); }
+    auto end() { return rows.begin() + count; }
+    auto size() const { return count; }
+    bool empty() const { return !count; }
+    const Request& front() const { return rows.front(); }
+    const Request& operator[](std::size_t i) const { return rows[i]; }
+    void push_back(Request r) { rows[count++] = r; }
+};
+
+template<class Requests>
 struct Snapshot {
-    BindingPlan result;
+    std::span<ResolvedResource> resources;
+    std::span<U> flat_words;
+    Parameters& parameters;
+    std::uint8_t& normalized_raw;
     std::array<Root, kUser/2> roots{};
-    std::vector<Request> requests;
+    Requests requests{};
     U active{kNoResource};
     static_assert(kBufferSlots <= 32);
     U checked_raw_slots{}, r32_float_slots{};
     U zero_stride_prefix_slots{};
 
     Error Stage(U i, U users, BindingLimits limits) {
-        auto& out = result.resources[i];
+        auto& out = resources[i];
         const auto& r = out.provenance;
         if (auto e = Shape(r); e != Error::None) return e;
         out.flat_dword = BindingDword(i);
@@ -138,7 +164,7 @@ struct Snapshot {
             case WordSource::Constant: out.words[lane] = w.value; break;
             case WordSource::UserSGPR:
                 if (w.value >= users) return Error::BadRegister;
-                out.words[lane] = result.parameters.user[w.value];
+                out.words[lane] = parameters.user[w.value];
                 break;
             case WordSource::RootWord: {
                 const U low = w.root_sgpr;
@@ -166,7 +192,7 @@ struct Snapshot {
     }
 
     Error Authorize(const BindingReader& reader, BindingLimits limits) {
-        const auto& user = result.parameters.user;
+        const auto& user = parameters.user;
         for (U low = 0; low < kUser; low += 2) {
             auto& root = roots[low/2];
             if (root.owner == kNoResource) continue;
@@ -180,7 +206,7 @@ struct Snapshot {
             if (root.address >= kLimit || root.required > kLimit-root.address) return Error::Overflow;
             if (root.required > limits.max_root_bytes) return Error::Limit;
         }
-        if (!requests.empty() && !reader.read) {
+        if (!requests.empty() && !reader.read_fn && !reader.read) {
             active = roots[requests.front().root / 2].owner;
             return Error::NoReader;
         }
@@ -192,7 +218,7 @@ struct Snapshot {
                                   root.required, limits.max_root_bytes, root.available);
             if (e != Error::None) return e;
             if (root.explicit_root) {
-                auto& out = result.resources[active];
+                auto& out = resources[active];
                 out.address = root.address;
                 out.byte_length = out.provenance.dynamic ? (root.available & ~3u)
                                                          : static_cast<U>(root.statically_read);
@@ -204,10 +230,13 @@ struct Snapshot {
     Error Materialize(const BindingReader& reader) {
         // A descriptor may contain mixed source kinds. Coalesce only demanded
         // adjacent words. Never inspect a gap between requested intervals.
-        std::sort(requests.begin(), requests.end(), [](Request a, Request b) {
+        const auto cmp = [](Request a, Request b) {
             return std::tie(a.root, a.dword, a.consumer, a.lane) <
                    std::tie(b.root, b.dword, b.consumer, b.lane);
-        });
+        };
+        if (!std::is_sorted(requests.begin(), requests.end(), cmp)) {
+            std::sort(requests.begin(), requests.end(), cmp);
+        }
         std::array<U, 128> copy;
         const U width = reader.batch_adjacent_words ? U(copy.size()) : 8u;
         for (std::size_t pos=0; pos<requests.size();) {
@@ -222,24 +251,29 @@ struct Snapshot {
             const U count = last-first+1;
             const Wide offset = Wide{first} * 4;
             active = root.owner;
-            if (offset > root.available || Wide{count}*4 > root.available-offset)
+            if (offset > root.available || Wide{count}*4 > root.available-offset) {
+                NoteShort(2, offset + Wide{count}*4, root.available);
                 return Error::ShortRange;
+            }
             std::fill_n(copy.begin(), count, 0u);
-            if (reader.read(active, low, root.address+offset, std::span(copy).first(count)) != count)
+            const auto got = reader.read_fn
+                ? reader.read_fn(reader.read_ctx, active, low, root.address+offset, std::span(copy).first(count))
+                : reader.read(active, low, root.address+offset, std::span(copy).first(count));
+            if (got != count)
                 return Error::ShortRead;
             while (pos < end) {
                 const auto& req = requests[pos++];
-                result.resources[req.consumer].words[req.lane] = copy[req.dword-first];
+                resources[req.consumer].words[req.lane] = copy[req.dword-first];
             }
         }
         return Error::None;
     }
 
     Error Finish(const BindingReader& reader, BindingLimits limits) {
-        for (active = 0; active < result.resources.size(); ++active) {
-            auto& x = result.resources[active];
+        for (active = 0; active < resources.size(); ++active) {
+            auto& x = resources[active];
             const auto& r = x.provenance;
-            std::copy_n(x.words.begin(), x.word_count, result.flat_words.begin()+x.flat_dword);
+            if (!flat_words.empty()) std::copy_n(x.words.begin(), x.word_count, flat_words.begin()+x.flat_dword);
             if (r.kind == Kind::Image || r.kind == Kind::Sampler) continue;
             if (r.kind == Kind::Buffer) {
                 const bool checked = limits.allow_checked_empty && (checked_raw_slots & (1u << x.slot));
@@ -251,7 +285,7 @@ struct Snapshot {
                     std::copy_n(x.words.begin(), 4, canonical.begin());
                     canonical[1] &= ~0xff00u;
                     descriptor = canonical;
-                    ++result.normalized_raw;
+                    ++normalized_raw;
                 }
                 x.buffer = checked ? DecodeCheckedRawBuffer(descriptor) : DecodeBuffer(descriptor);
                 if (!x.buffer) {
@@ -269,14 +303,24 @@ struct Snapshot {
                 // For checked dword loads bytes=0 returns zero before any
                 // pointer is formed. Never waive the minimum for a short,
                 // nonempty range, an unsupported descriptor or scalar reads.
-                if (b.byte_length < r.min_bytes && !(checked && !b.num_records))
+                // Padding is opt-in and only for a bound, unformatted range,
+                // including an empty one (every read past it is zero); the
+                // caller supplies the zeros GCN would return.
+                const bool pad = limits.pad_short_buffers && b.byte_length < r.min_bytes &&
+                                 !b.unbound && !r.formatted && !checked &&
+                                 !(r32_float_slots & (1u << x.slot));
+                if (b.byte_length < r.min_bytes && !(checked && !b.num_records) && !pad) {
+                    NoteShort(3, r.min_bytes, b.byte_length, r.formatted, b.stride);
                     return Error::ShortRange;
+                }
                 if (b.unbound || !b.byte_length) {
                     x.dummy = true;
+                    x.short_padded = pad; // empty: an all-zero copy of min_bytes
                 } else {
                     U allowed{};
                     auto e = Extent(reader, active, Kind::Buffer, kNoSgpr, b.address,
-                                    r.min_bytes, limits.max_buffer_bytes, allowed);
+                                    pad ? b.byte_length : r.min_bytes, limits.max_buffer_bytes, allowed);
+                    x.short_padded = pad;
                     if (e != Error::None) return e;
                     x.address = b.address;
                     // Extent has already checked the complete prefix against
@@ -287,21 +331,54 @@ struct Snapshot {
                     x.byte_length = x.bounded_open_ended ? static_cast<U>(r.min_bytes)
                                                         : std::min(b.byte_length, allowed);
                 }
-                if ((r32_float_slots & (1u << x.slot)) && x.byte_length != b.byte_length)
+                if ((r32_float_slots & (1u << x.slot)) && x.byte_length != b.byte_length) {
+                    NoteShort(4, b.byte_length, x.byte_length, r.formatted, b.stride);
                     return Error::ShortRange;
-                result.parameters.stride[x.slot] = b.stride;
+                }
+                parameters.stride[x.slot] = b.stride;
             }
-            result.parameters.bytes[x.slot] = x.byte_length;
+            parameters.bytes[x.slot] = x.byte_length;
         }
         return Error::None;
     }
 };
 
+struct BindingPlanPool {
+    static constexpr std::size_t kMaxDepth = 8;
+    std::array<std::vector<ResolvedResource>, kMaxDepth> res;
+    std::size_t res_n{};
+    std::array<std::vector<U>, kMaxDepth> words;
+    std::size_t words_n{};
+    bool* alive{};
+    explicit BindingPlanPool(bool& flag) noexcept : alive(&flag) { *alive = true; }
+    ~BindingPlanPool() noexcept { if (alive) *alive = false; }
+};
+thread_local bool g_plan_pool_alive = false;
+BindingPlanPool& PlanPool() noexcept {
+    static thread_local BindingPlanPool pool{g_plan_pool_alive};
+    return pool;
+}
+
 template<class Item>
 BindingPlan Resolve(std::span<const Item> input, std::span<const U> users,
                     const BindingReader& reader, BindingLimits limits) noexcept {
-    Snapshot snapshot;
-    auto& p = snapshot.result;
+    BindingPlan p;
+    {
+        auto& pool = PlanPool();
+        if (pool.res_n) p.resources = std::move(pool.res[--pool.res_n]);
+        if (pool.words_n) p.flat_words = std::move(pool.words[--pool.words_n]);
+    }
+    static thread_local std::vector<Request> tls_requests;
+    tls_requests.clear();
+    Snapshot<std::vector<Request>> snapshot{{}, {}, p.parameters, p.normalized_raw, {}, std::move(tls_requests)};
+    struct ReturnRequests {
+        std::vector<Request>& dst;
+        std::vector<Request>& src;
+        ~ReturnRequests() {
+            src.clear();
+            if (src.capacity() <= 2048) dst = std::move(src);
+        }
+    } return_requests{tls_requests, snapshot.requests};
     try {
         if (input.size() > kMaxBindingResources) return Failure(Error::Limit);
         if (users.size() > kUser) return Failure(Error::BadRegister);
@@ -309,6 +386,8 @@ BindingPlan Resolve(std::span<const Item> input, std::span<const U> users,
         std::copy(users.begin(), users.end(), p.flat_words.begin());
         std::copy(users.begin(), users.end(), p.parameters.user);
         p.resources.resize(input.size());
+        snapshot.resources = p.resources;
+        snapshot.flat_words = p.flat_words;
         Slots slots;
         // Freeze every provenance and user word before invoking a callback.
         for (U i=0; i<input.size(); ++i) {
@@ -361,6 +440,21 @@ BindingPlan Resolve(std::span<const Item> input, std::span<const U> users,
 }
 } // namespace
 
+ShortRangeInfo LastShortRange() noexcept { return g_short; }
+
+BindingPlan::~BindingPlan() {
+    if (!g_plan_pool_alive) return;
+    auto& pool = PlanPool();
+    if (resources.capacity() > 0 && resources.capacity() <= 512 && pool.res_n < BindingPlanPool::kMaxDepth) {
+        resources.clear();
+        pool.res[pool.res_n++] = std::move(resources);
+    }
+    if (flat_words.capacity() > 0 && flat_words.capacity() <= 2048 && pool.words_n < BindingPlanPool::kMaxDepth) {
+        flat_words.clear();
+        pool.words[pool.words_n++] = std::move(flat_words);
+    }
+}
+
 BindingPlan ResolveBindings(std::span<const Resource> resources, std::span<const U> users,
                             const BindingReader& reader, BindingLimits limits) noexcept {
     return Resolve(resources, users, reader, limits);
@@ -369,6 +463,33 @@ BindingPlan ResolveBindings(std::span<const Resource> resources, std::span<const
 BindingPlan ResolveBindings(std::span<const Binding> bindings, std::span<const U> users,
                             const BindingReader& reader, BindingLimits limits) noexcept {
     return Resolve(bindings, users, reader, limits);
+}
+
+std::optional<ResolvedResource> ResolveSingleBinding(
+    const Resource& resource, std::span<const U> users, const BindingReader& reader,
+    BindingLimits limits, BindingError* error) noexcept {
+    if (error) *error = Error::None;
+    const auto fail = [&](Error e) -> std::optional<ResolvedResource> {
+        if (error) *error = e;
+        return std::nullopt;
+    };
+    try {
+        if (users.size() > kUser) return fail(Error::BadRegister);
+        ResolvedResource out{resource};
+        Parameters parameters{};
+        std::uint8_t normalized_raw{};
+        std::copy(users.begin(), users.end(), parameters.user);
+        // Shape permits at most eight request lanes in a single binding.
+        Snapshot<SingleRequests> snapshot{{&out, 1}, {}, parameters, normalized_raw};
+        Slots slots;
+        if (auto e = slots.Assign(out.provenance.kind, out.slot, false); e != Error::None) return fail(e);
+        if (auto e = snapshot.Stage(0, static_cast<U>(users.size()), limits); e != Error::None) return fail(e);
+        if (auto e = snapshot.Authorize(reader, limits); e != Error::None) return fail(e);
+        if (auto e = snapshot.Materialize(reader); e != Error::None) return fail(e);
+        if (auto e = snapshot.Finish(reader, limits); e != Error::None) return fail(e);
+        return out;
+    } catch (const std::bad_alloc&) { return fail(Error::Allocation); }
+    catch (...) { return fail(Error::Callback); }
 }
 
 std::optional<U> CheckedScalarIndex(const ResolvedResource& r, U offset, U width) noexcept {

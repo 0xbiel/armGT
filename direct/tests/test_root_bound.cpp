@@ -277,6 +277,41 @@ void CheckPair() {
             assert(lib && lib.entries.size()==1 && lib.entries[0].bindings[1].root_alias);
         }
     };
+    // The compact compare-and-mask encoding performs the sentinel
+    // exclusion without an intervening AND_SAVEEXEC. Preserve both
+    // lanes of EXEC and the identity of the lane-selected candidate.
+    auto fused=p;
+    fused[candidate+2]=cmp(149,193,5);
+    fused[candidate+3]=nop;
+    variant(fused,true);
+    auto fused_empty=empty;
+    fused_empty[candidate+4]=cmp(149,193,5);
+    fused_empty[candidate+5]=nop;
+    variant(fused_empty,true);
+    assert(CompileFragment(fused_empty,state).root_bound->empty_pair_safe);
+    for (auto word : {cmp(133,193,5),cmp(146,193,5),cmp(149,194,5),cmp(149,193,6)}) {
+        auto bad=fused;
+        bad[candidate+2]=word;
+        variant(bad,false);
+    }
+    fused[candidate+3]=0xbefe0406u;
+    variant(fused,false);
+    // The final EXECZ diamond can reuse selected before the candidate
+    // replaces it. The skipped path still carries the original sentinel.
+    auto scratch=empty;
+    scratch.insert(scratch.begin()+candidate+3,{vector(8,5,129,6),nop,vector(3,5,128,5)});
+    scratch[entry]=branch(8,candidate+7-entry-1);
+    scratch[candidate+2]=branch(8,4);
+    variant(scratch,true);
+    assert(CompileFragment(scratch,state).root_bound->empty_pair_safe);
+    scratch[candidate+4]=0xbefe0406u;           // a different lane mask may survive
+    variant(scratch,false);
+    scratch[candidate+4]=branch(8,2);           // bypass the final assignment
+    variant(scratch,false);
+    scratch[candidate+4]=nop;
+    scratch[0]=mov(5,194);                    // skipped path no longer a sentinel
+    variant(scratch,false);
+
     // A late scalar load cannot replace the initial zero after the move,
     // even when it has retired by the time of the first comparison.
     auto pending=p;
@@ -294,6 +329,67 @@ void CheckPair() {
     joined[3]=nop;
     joined[2]=branch(4,2);                  // skips the sentinel itself
     variant(joined,false);
+    // The lanes skipped during unrelated material arithmetic rejoin
+    // before restoring EXEC. An unknown source or write to either saved
+    // half must invalidate the sentinel proof, as must a pending SMRD.
+    auto balanced=p;
+    balanced.insert(balanced.begin(),{0xbefe0a7eu,nop,0xbe90246au,branch(8,1),
+                                      mov(6,129),nop,0xbefe0410u});
+    variant(balanced,true);
+    balanced[6]=0xbefe0412u;
+    variant(balanced,false);
+    balanced[6]=0xbefe0410u;
+    for (U r:{16,17}) {
+        balanced[4]=move_s(r,128);
+        variant(balanced,false);
+        balanced[4]=mov(6,129);
+        balanced[1]=load(r,256,0);
+        variant(balanced,false);
+        balanced[1]=nop;
+    }
+    balanced[3]=branch(8,3);
+    variant(balanced,false);
+
+    // A material loop saves full EXEC before its first narrowing compare.
+    // Even when the first iteration exits cleanly, a write on the backedge
+    // must invalidate the save for all subsequent exits.
+    auto loop=p;
+    loop.insert(loop.begin(),{0xbefe0a7eu,0xbe90047eu,cmp(149,128,6),branch(8,2),
+                              nop,branch(2,-4),0xbefe0410u});
+    variant(loop,true);
+    for (U r:{16,17}) {
+        loop[4]=move_s(r,128);
+        variant(loop,false);
+        loop[4]=load(r,256,0);
+        variant(loop,false);
+    }
+    loop[4]=nop;
+    loop[1]=0xbe900412u; // not a save of entry EXEC
+    variant(loop,false);
+
+    // One path skips both masks. The other enters a nested lane branch
+    // and restores the outer pair after the inner one has rejoined.
+    auto nested=p;
+    nested.insert(nested.begin(),{0xbefe0a7eu,scalar(2,3,128,128),branch(4,8),nop,
+        0xbe90246au,branch(8,4),0xbe92246au,branch(8,1),mov(6,129),0xbefe0412u,0xbefe0410u});
+    variant(nested,true);
+    for (U r:{16,17}) {
+        nested[8]=move_s(r,128);
+        variant(nested,false);
+        nested[8]=mov(6,129);
+    }
+    nested[10]=0xbefe0412u;                 // restored the inner, narrowed mask
+    variant(nested,false);
+    nested[10]=0xbefe0410u;
+    nested[5]=branch(8,5);                  // missed the outer restore
+    variant(nested,false);
+    auto delayed=p;
+    delayed.insert(delayed.begin(),{0xbefe0a7eu,scalar(2,3,128,128),load(16,256,0),
+        branch(4,1),wait,0xbe90246au,branch(8,1),mov(6,129),0xbefe0410u});
+    variant(delayed,false);                 // a scalar path can bypass the wait
+    delayed[3]=nop;
+    variant(delayed,true);
+
     // V_CMP_NE_I32_e64 writes s[28:29]. Keep both halves live until
     // S_AND_SAVEEXEC and require the same source as the narrow form.
     auto wide=p;
@@ -310,6 +406,17 @@ void CheckPair() {
     wide[candidate+3]=193u|(263u<<9);
     variant(wide,false);
     // An unrelated value in B must be overwritten before any exit.
+    auto alu=p;
+    alu[update-1]=vector(0,8,264,5);
+    variant(alu,true);                     // B is overwritten by the proved A
+    alu[update]=vector(0,8,264,5);
+    variant(alu,false);                    // B is still a floating-point sum
+    alu[update]=p[update];
+    alu[update+1]=vector(0,8,264,5);
+    variant(alu,false);                    // the sum follows the final assignment
+    alu[update+1]=p[update+1];
+    alu[update-1]=vector(0,9,265,5);
+    variant(alu,false);                    // the scratch register clobbers A
     auto temporary=p;
     temporary[update-1]=mov(8,3);
     variant(temporary,true);

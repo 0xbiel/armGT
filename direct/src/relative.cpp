@@ -163,7 +163,7 @@ bool EffectsOf(const I& i, Effects& e) {
         switch (op) {
         case 0: e.read(kVcc, 2); break;
         case 3: case 4: case 5: case 8: case 15: case 16:
-        case 31: case 32: case 33: case 47: break;
+        case 26: case 31: case 32: case 33: case 35: case 47: break;
         default: return false;
         }
         e.read(V(i)); e.vector_dst = Vd(i);
@@ -181,7 +181,7 @@ bool EffectsOf(const I& i, Effects& e) {
         }
         switch (op) {
         case 256: e.read(Src(i, 2), 2); break;
-        case 259: case 260: case 264: case 272: case 287: case 303: break;
+        case 259: case 260: case 264: case 272: case 287: case 292: case 303: break;
         case 321: case 324: case 325: case 326: case 327: case 328: case 330:
         case 331: case 340: case 343: e.read(Src(i, 2)); break;
         case 385: case 423: case 426: case 435: break;
@@ -193,6 +193,13 @@ bool EffectsOf(const I& i, Effects& e) {
         break;
     case F::Vintrp:
         e.read(kM0); e.vector_dst = (i.lo >> 18) & 255;
+        break;
+    case F::Ds:
+        // Private spill reads and writes depend on M0, not on any other
+        // scalar operand. Keep LDS operations out of the guarded blocks.
+        if ((op != 13 && op != 54) || (i.lo & 0x30000)) return false;
+        e.read(kM0);
+        if (op == 54) e.vector_dst = i.hi >> 24;
         break;
     case F::Mimg:
         if (op != 14 && op != 32 && op != 36 && op != 39) return false;
@@ -212,12 +219,18 @@ bool WritesPair(const Effects& e, U s) {
 
 // Establish that the two EXEC restores use precisely the set of lanes which
 // initialized the guard. Either value was copied to the other, or both were
-// copied from the same unmodified VCC. No branches are admitted in this span.
+// copied from the same unmodified VCC. A scalar early-out may bypass the
+// entire region; only its fallthrough participates in the mask proof.
 Pos MaskAnchor(Code c, Pos init, U saved) {
+    constexpr Pos kMaxMaskLookback = 144;
     constexpr U none = 128;
     U other = none;
-    for (Pos p = init; p > 0 && init - p < kMaxLookback;) {
+    for (Pos p = init; p > 0 && init - p < kMaxMaskLookback;) {
         const I& i = c[--p];
+        // S_CBRANCH_SCC0 changes neither EXEC nor the saved mask. Closed
+        // verifies a real instruction target beyond the M0 restore and
+        // rejects any branch back into the region after the anchor.
+        if (Is(i, F::Sopp, 4) && Target(i) > c[init].pc) continue;
         if (other == none && (Mov(i, kExec, saved, 2) || Mov(i, saved, kExec, 2))) return p;
         if (other != none && Mov(i, other, kVcc, 2)) return p;
         if (other == none && (Mov(i, kExec, kVcc, 2) || Mov(i, saved, kVcc, 2))) {
@@ -256,7 +269,8 @@ Pos GuardBody(Code c, Pos restore, U saved, U guard, U selector, U limit, U sgpr
         }
         Effects e;
         if (!EffectsOf(i, e) || Branch(i) || Is(i, F::Sopp, 1) ||
-            i.format == F::Mimg || WritesPair(e, saved) || WritesPair(e, kExec))
+            i.format == F::Mimg || i.format == F::Ds ||
+            WritesPair(e, saved) || WritesPair(e, kExec))
             return c.size();
         if (e.vector_dst == guard) {
             if (change || !GuardWrite(i, guard, 4, 3, sgprs)) return c.size();
@@ -287,8 +301,27 @@ Pos RestoreM0(Code c, Pos start, U spare) {
 }
 
 // Reject any path reading an erased scalar result before a definite write.
-// Acyclic, bounded, forward-only dataflow. Join both dirty and outstanding
-// SMRD masks by union. A load is a definite kill only after lgkmcnt(0).
+// These instructions are allowed only after the selection. Vector results
+// and VCC/EXEC cannot kill any tracked temporary; model scalar inputs only.
+bool TailEffects(const I& i, Effects& e) {
+    if (Is(i, F::Mimg, 0) || Is(i, F::Mimg, 40)) {
+        e.read(4 * ((i.hi >> 16) & 31), 8);
+        if (i.opcode == 40) e.read(4 * ((i.hi >> 21) & 31), 4);
+    } else if (Is(i, F::Mubuf, 12) || Is(i, F::Mubuf, 14) || Is(i, F::Mubuf, 15)) {
+        if (i.lo & (1u << 16)) return false; // no LDS destination
+        e.read(4 * ((i.hi >> 16) & 31), 4);
+        e.read(i.hi >> 24);
+    } else if (Is(i, F::Sop2, 30)) {
+        e.read(S(i)); e.read(S1(i)); e.write(Sd(i)); e.writes[kScc] = true;
+    } else if (Is(i, F::Vopc, 149) || Is(i, F::Vop2, 22) || Is(i, F::Vop2, 27) ||
+               Is(i, F::Vop2, 37) || Is(i, F::Vop1, 6) || Is(i, F::Vop1, 11)) {
+        e.read(V(i));
+    } else return EffectsOf(i, e);
+    return e.valid;
+}
+
+// Join dirty and outstanding SMRD masks by union. A load is a definite
+// kill only after lgkmcnt(0). Backedges must add no states to that union.
 bool NoLiveOut(Code c, Pos start, const std::array<U,7>& regs, U sgprs) {
     struct Pending { std::uint8_t dirty, loading; };
     std::array<Pending, kMaxLiveRange> pending{};
@@ -299,7 +332,7 @@ bool NoLiveOut(Code c, Pos start, const std::array<U,7>& regs, U sgprs) {
         if (!(state.dirty | state.loading)) continue;
         const I& i = c[p];
         Effects e;
-        if (!EffectsOf(i, e)) return false;
+        if (!TailEffects(i, e)) return false;
         // An out-of-allocation multi-register write must never be treated
         // as a definite kill of a subset of the live SGPRs.
         for (U s = sgprs; s < 104; ++s) {
@@ -317,7 +350,16 @@ bool NoLiveOut(Code c, Pos start, const std::array<U,7>& regs, U sgprs) {
         if (Is(i, F::Sopp, 12) && !(i.lo & 0xf00)) state.loading = 0;
         if (!(state.dirty | state.loading) || Is(i, F::Sopp, 1)) continue;
         const auto add = [&](Pos n) {
-            if (n <= p || n >= c.size() || n - start >= pending.size()) return false;
+            if (n < start || n >= c.size() || n - start >= pending.size()) return false;
+            if (n <= p) {
+                // A counted, masked loop may repeat only if its header was
+                // already checked for every incoming dirty and pending bit.
+                // No new state means the forward traversal is a fixed point.
+                if (n + 1 >= p || !Is(i, F::Sopp, 2) || !Is(c[n], F::Vopc, 149) ||
+                    !Is(c[n+1], F::Sopp, 8) || Target(c[n+1]) <= i.pc) return false;
+                const auto header = pending[n-start];
+                return !(state.dirty & ~header.dirty) && !(state.loading & ~header.loading);
+            }
             pending[n-start].dirty |= state.dirty;
             pending[n-start].loading |= state.loading;
             last = std::max(last, n);
@@ -381,9 +423,20 @@ std::optional<RelativeLoop> MatchRelativeLoop(Code c, Pos j, U vgprs, U sgprs) n
     const Pos second = GuardBody(c, final_test-1, mask, guard, selector, 2, sgprs);
     if (second == c.size() || !second) return std::nullopt;
     const Pos first = GuardBody(c, second-1, mask, guard, selector, 1, sgprs);
-    if (first == c.size() || !first || !GuardWrite(c[first-1], guard, 1, 2, sgprs))
-        return std::nullopt;
-    const Pos anchor = MaskAnchor(c, first-1, mask);
+    if (first == c.size() || !first) return std::nullopt;
+    // Independent vector arithmetic may be scheduled after the conditional
+    // move. Require a known single VGPR destination and no mask changes.
+    Pos init = first - 1;
+    while (!GuardWrite(c[init], guard, 1, 2, sgprs)) {
+        const I& op = c[init];
+        Effects e;
+        if (!init || first - init >= kMaxLookback ||
+            (op.format != F::Vop1 && op.format != F::Vop2 && op.format != F::Vop3) ||
+            !EffectsOf(op, e) || e.vector_dst >= vgprs || e.vector_dst == guard || e.writes.any())
+            return std::nullopt;
+        --init;
+    }
+    const Pos anchor = MaskAnchor(c, init, mask);
     if (anchor == c.size()) return std::nullopt;
 
     RelativeLoop out{j, j+10, index, selector, {}, {}};

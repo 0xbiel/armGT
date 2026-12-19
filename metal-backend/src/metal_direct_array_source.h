@@ -1,7 +1,8 @@
 #pragma once
 // Included inside namespace armgt after DirectMetalBackend::Impl is complete.
-// Current frame only. Every visible slice must already have been written
-// and still be tracked by this exact producer, including nonzero base slices.
+// Current frame or published retained float color (when retained colors are
+// enabled). Every sampled slice must already have been written and still be
+// tracked by this exact producer, including nonzero base slices.
 const NativeRasterFrame::Color*
 DirectMetalBackend::Impl::DirectArrayColorSource(NativeRasterFrame& frame, GuestMemoryRange range,
                                                  const MetalGuestTexture& image, std::string_view* reject) {
@@ -33,6 +34,20 @@ DirectMetalBackend::Impl::DirectArrayColorSource(NativeRasterFrame& frame, Guest
         if (selected) return fail("array-multiple");
         selected = &c;
     }
+    static const bool allow_retained = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_RETAINED_COLOR");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (!selected && allow_retained) {
+        const auto* previous = FindRetainedFloatColor(a, n);
+        if (!previous) return fail("array-no-local");
+        const auto& c = previous->attachment;
+        if (!previous->producer || !previous->Available() || !c.submission ||
+            c.submission->latest != previous->producer || c.submission->encoding ||
+            c.unpublished_writes.Any() || previous->producer->has_publication_dependencies)
+            return fail("array-not-published");
+        selected = &c;
+    }
     if (!selected) return fail("array-no-local");
     const auto& c = *selected;
     const auto slices = ResolveMetalColorSampleSlices(c.surface, image);
@@ -51,8 +66,9 @@ DirectMetalBackend::Impl::DirectArrayColorSource(NativeRasterFrame& frame, Guest
     const MetalDepthSlices covered{slices->first, slices->count};
     if (!c.contents.Has(covered) || c.partial.Intersects(covered) || c.lost_local_gpu_backing)
         return fail("array-incomplete");
-    if (!c.writes.Has(covered) || !c.submission || !c.write_gen)
-        return fail("array-write");
+    const auto required = metal::DirectArrayRequiredWrites(c.surface, covered);
+    if (!c.writes.Has(required)) return fail("array-write");
+    if (!c.submission || !c.write_gen) return fail("array-generation");
     const auto& submission = *c.submission;
     if (submission.encoding && (submission.encoding != frame.commands || submission.latest))
         return fail("array-recording");
@@ -81,7 +97,7 @@ DirectMetalBackend::Impl::DirectArrayColorSource(NativeRasterFrame& frame, Guest
     }
     if (!submission.encoding && (!published || submission.latest != published->producer ||
         c.unpublished_writes.Any())) return fail("array-submission");
-    for (auto i = covered.first; i < covered.End(); ++i) {
+    for (auto i = required.first; i < required.End(); ++i) {
         if (c.unpublished_writes.HasSlice(i)) continue;
         if (!published || !published->attachment.writes.HasSlice(i) ||
             !published->attachment.contents.HasSlice(i) || published->attachment.partial.HasSlice(i) ||

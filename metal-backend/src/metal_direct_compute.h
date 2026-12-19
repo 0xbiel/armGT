@@ -16,6 +16,7 @@ void ProbeMetalDirectReduction(const MetalGuestComputeDispatch& dispatch, const 
                                const GuestMemoryMap& memory, const std::function<bool(GuestMemoryRange)>& readable);
 
 struct MetalDirectComputeOptions {
+    bool record_math = true;
     bool store_coverage = false;
     bool linear_depth = false;
     bool filtered_mips = false;
@@ -29,6 +30,8 @@ struct MetalDirectComputeOptions {
     bool volume_filter = false;
     bool volume_seed = false;
     bool volume_light = false;
+    bool visibility = false;
+    bool visibility_batches = false;
     bool color_lut = false;
 };
 

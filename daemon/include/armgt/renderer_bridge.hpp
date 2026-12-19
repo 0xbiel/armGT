@@ -33,6 +33,7 @@ struct IRendererTarget {
     virtual void SubmitDone() = 0;
     virtual bool SubmissionIdle() const { return true; }
     virtual bool HasInFlightWork() const { return !SubmissionIdle(); }
+    virtual std::uint32_t IdleWaitReasonMask() const { return 0; }
     virtual void SetCompletionWakeCallback(std::function<void()> /*cb*/) {}
     virtual void SynchronizeGuestMemory() {}
     virtual void SynchronizeGuestMemoryRange(std::uint64_t /*address*/, std::uint64_t /*size*/,

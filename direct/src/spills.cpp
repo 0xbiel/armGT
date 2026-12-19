@@ -1,5 +1,6 @@
 #include "spills.hpp"
 #include "bindings.hpp"
+#include "mask_coverage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -110,8 +111,21 @@ Error Addresses(const Program& p, std::vector<Operation>& ops, U vgprs, std::vec
             locals.set(spill + ((ins.lo >> 8) & 255));
         }
         for (const auto& w : op.writes) {
-            if (w.dst >= vgpr && !c.Overwrite(w.dst - vgpr))
+            if (w.dst < vgpr)
+                continue;
+            const auto r = w.dst - vgpr;
+            // A register allocator can abandon a complete MBCNT pair
+            // before the shift and reuse the temporary in a vector ALU
+            // instruction. It is not a valid DS address. Keep both
+            // definitions hidden so CheckVisibility still rejects any
+            // use (including a read by this very overwrite).
+            if (c.stage[r] == Chain::Both && op.writes.size() == 1 &&
+                (ins.format == F::Vop1 || ins.format == F::Vop2 || ins.format == F::Vop3)) {
+                c.stage[r] = Chain::Empty;
+                --c.pending;
+            } else if (!c.Overwrite(r)) {
                 return SpillError{ins.pc, "overwritten lane address"};
+            }
         }
         if ((p.control[n].action != FlowAction::Execute || Writes(op, exec) || Writes(op, exec + 1)) &&
             !c.Clear())
@@ -163,7 +177,13 @@ Error CheckSize(const Program& p, const std::vector<Operation>& ops) {
 // uniform records that every lane in the quad agrees on that predicate.
 enum Truth : unsigned char { Unknown, Off, On };
 struct Masks {
-    std::uint64_t zero{}, one{}, uniform{}, equal_exec{};
+    std::uint64_t zero{}, one{}, uniform{}, subset_exec{};
+    // At joins of multiple hidden definitions a lane can satisfy
+    // (saved,EXEC)=(0,0) or (1,1) without either bit being constant.
+    // Keep the implication saved => EXEC for the complementary arm.
+    std::uint64_t Subsets() const {
+        return Get(exec)==On ? ~std::uint64_t{} : zero | subset_exec;
+    }
     static std::uint64_t Bit(U s) { return std::uint64_t{1} << (s / 2); }
     Truth Get(U s) const {
         if (s == 128)
@@ -179,8 +199,8 @@ struct Masks {
     }
     void Set(U s, Truth t, bool same = false) {
         const auto bit = Bit(s);
-        if (bit == Bit(exec)) equal_exec = 0;
-        else equal_exec &= ~bit;
+        if (bit == Bit(exec)) subset_exec = 0;
+        else subset_exec &= ~bit;
         one = t == On ? one | bit : one & ~bit;
         zero = t == Off ? zero | bit : zero & ~bit;
         uniform = same ? uniform | bit : uniform & ~bit;
@@ -188,19 +208,19 @@ struct Masks {
     void Inactive(bool same) {
         // This path retains an erased value only for inactive lanes.
         // This fact about the saved bit applies to just this lane.
-        zero |= equal_exec;
-        one &= ~equal_exec;
+        zero |= subset_exec;
+        one &= ~subset_exec;
         Set(exec, Off, same);
     }
     bool Merge(Masks f) {
         const auto a = zero & f.zero, b = one & f.one, c = uniform & f.uniform;
-        const auto d = equal_exec & f.equal_exec;
-        if (a == zero && b == one && c == uniform && d == equal_exec)
+        const auto d = Subsets() & f.Subsets();
+        if (a == zero && b == one && c == uniform && d == Subsets())
             return false;
         zero = a;
         one = b;
         uniform = c;
-        equal_exec = d;
+        subset_exec = d;
         return true;
     }
 };
@@ -238,6 +258,8 @@ void Advance(Masks& f, const I& ins, const Operation& op, bool direct, Truth who
     const auto x = f.Get(ins.lo & 255), y = f.Get((ins.lo >> 8) & 255), old = f.Get(exec);
     const auto xq = f.Uniform(ins.lo & 255), yq = f.Uniform((ins.lo >> 8) & 255), eq = f.Uniform(exec);
     const U dst = (ins.lo >> 16) & 127;
+    const U lhs=ins.lo & 255;
+    const bool contained=lhs<128 && !(lhs&1) && (f.Subsets() & Masks::Bit(lhs));
     bool scalar = false;
     for (const auto& w : op.writes) {
         if (w.dst >= 128)
@@ -262,7 +284,8 @@ void Advance(Masks& f, const I& ins, const Operation& op, bool direct, Truth who
         f.Set(dst, old, eq);
         f.Set(exec, And(old, x), (eq && xq) || (eq && old == Off) || (xq && x == Off));
     } else if (ins.format == F::Sop2 && ins.opcode >= 15 && ins.opcode <= 29 && (ins.opcode & 1)) {
-        const auto bit = Logic(ins.opcode, x, y);
+        const auto bit = ins.opcode == 21 && ((ins.lo >> 8)&255)==exec && contained
+                         ? Off : Logic(ins.opcode, x, y);
         const bool same =
             (xq && yq) || (bit != Unknown && ((xq && Logic(ins.opcode, x, Unknown) == bit) ||
                                               (yq && Logic(ins.opcode, Unknown, y) == bit)));
@@ -273,7 +296,7 @@ void Advance(Masks& f, const I& ins, const Operation& op, bool direct, Truth who
         const U saved = ins.lo & 255;
         if (ins.opcode == 21 && dst == exec && ((ins.lo >> 8) & 255) == exec &&
             old == Off && (saved < 104 || saved == 106) && !(saved & 1))
-            f.equal_exec = Masks::Bit(saved);
+            f.subset_exec = Masks::Bit(saved);
     } else if (old == Off && (!direct || op.mask_test) &&
                (ins.format == F::Vopc || (ins.format == F::Vop3 && ins.opcode < 256))) {
         for (auto& w : op.writes)
@@ -290,7 +313,8 @@ Registers Uses(const Analysis& a, U n, const Operation& op) {
     return r;
 }
 
-bool NeedsNeighbors(const I& ins, U reg) {
+bool NeedsNeighbors(const Frontend& ir, U n, U reg) {
+    const auto& ins = ir.program.instructions[n];
     if (IsQuadBroadcast(ins)) return true;
     if (ins.format != F::Mimg)
         return false;
@@ -304,8 +328,19 @@ bool NeedsNeighbors(const I& ins, U reg) {
     case 39:
     case 47:
         return false;
-    case 40:
-        return reg != vgpr + (ins.hi & 255); // Comparison reference, not coordinate.
+    case 40: {
+        const U base = vgpr + (ins.hi & 255);
+        if (reg == base) return false; // Comparison reference, not coordinate.
+        // Both AIR and MSL supply the depth-array layer as a separate
+        // integer slice. Only U and V enter the implicit LOD calculation.
+        // The active lane must still define the layer before sampling.
+        if (reg != base + 3 || !(ins.lo & (1u << 14)) || n >= ir.resources.uses.size())
+            return true;
+        const auto id = ir.resources.uses[n].resource;
+        if (id >= ir.layout.bindings.size()) return true;
+        const auto& view = ir.layout.bindings[id].image;
+        return !view || view->kind != ImageKind::D2Array || view->scalar != ImageScalar::Depth;
+    }
     default:
         return true;
     }
@@ -317,16 +352,28 @@ bool FixSampleLevel(Frontend& ir, U n) {
     auto& op = ir.ops[n];
     if (op.base_level_sample) return true;
     const auto image = DecodeImage(ir.program, n);
-    if (!image || image->opcode != 32 || !image->da || image->unorm || image->r128 ||
-        image->tfe || image->lwe)
+    if (!image || image->unorm || image->r128) return false;
+    const bool compare = image->opcode == 40;
+    if (!compare && (image->opcode != 32 || !image->da || image->tfe || image->lwe))
         return false;
     if (n >= ir.resources.uses.size()) return false;
     const auto& use = ir.resources.uses[n];
     const auto& bindings = ir.layout.bindings;
     if (use.resource >= bindings.size() || use.sampler >= bindings.size()) return false;
     const auto& view = bindings[use.resource].image;
-    if (!view || view->IsInactive() || view->kind != ImageKind::D2Array || view->scalar != ImageScalar::Float)
+    if (!view || view->IsInactive()) return false;
+    if (compare) {
+        // Both native backends emit this sparse PCF ABI at level zero.
+        // Do not rewrite a status-reporting opcode: status validation
+        // and instruction waiting must still see the original sample.
+        if (!SparseDepthStatus(*image, {.kind=view->kind, .scalar=view->scalar,
+                                       .known_zero_status=view->known_zero_status,
+                                       .sparse_depth_status=view->sparse_depth_status})) return false;
+    } else if ((view->kind != ImageKind::D2Array && view->kind != ImageKind::D2 &&
+                view->kind != ImageKind::CubeArray) ||
+               view->scalar != ImageScalar::Float) {
         return false;
+    }
     const auto& sampler = bindings[use.sampler].resource;
     if (sampler.kind != ResourceKind::Sampler || sampler.word_count != 4) return false;
     const auto& s = sampler.words;
@@ -338,6 +385,21 @@ bool FixSampleLevel(Frontend& ir, U n) {
     // the chosen level nor the footprint depends on the quad derivatives.
     constexpr U linear = 1, z_linear = 2, max_lod = 4095;
     constexpr U address_modes = (1u << 9) - 1;
+    if (compare) {
+        constexpr U border=6, less_equal=3, opaque_white=2;
+        return s[0].value == (border | (border << 3) | (less_equal << 12)) &&
+               s[1].value == (max_lod << 12) &&
+               s[2].value == ((linear << 20) | (linear << 22) | (z_linear << 24)) &&
+               s[3].value == (opaque_white << 30);
+    }
+    if (view->kind == ImageKind::D2 || view->kind == ImageKind::CubeArray) {
+        // DA consumes the same third operand in both forms: ignored for
+        // D2, packed face and probe index for CubeArray. Restrict both to
+        // the observed edge-clamped RGB tap; only the LOD may change.
+        constexpr U edge = 2;
+        if (image->dmask != 7 || !image->auxiliary_bit || image->offset ||
+            s[0].value != (edge | (edge << 3))) return false;
+    }
     if ((s[0].value & ~address_modes) || s[1].value != (max_lod << 12) ||
         s[2].value != ((linear << 20) | (linear << 22) | (z_linear << 24)) || s[3].value)
         return false;
@@ -351,8 +413,12 @@ bool FixSampleLevel(Frontend& ir, U n) {
     return true;
 }
 
+struct QuadCoverage {
+    U last;
+    Truth first, second;
+};
 Error CheckVisibility(Frontend& ir, const std::vector<U>& hidden,
-                      const std::vector<Registers>& uses, U reg, bool direct, Truth whole, Truth entry,
+                      const std::vector<Registers>& uses, U reg, bool direct, QuadCoverage coverage, Truth entry,
                       std::vector<Masks>& ambient, std::vector<Registers>& overwritten) {
     const auto& p = ir.program;
     const auto& ops = ir.ops;
@@ -399,7 +465,7 @@ Error CheckVisibility(Frontend& ir, const std::vector<U>& hidden,
         // lane's erased value could affect such an operation.
         if (reg < slots && uses[n][reg] &&
             (f.Get(exec) != Off || (direct && !ops[n].masked && !ops[n].mask_test) ||
-             (NeedsNeighbors(ins, reg) && (direct || !f.Uniform(exec)) && !FixSampleLevel(ir, n))))
+             (NeedsNeighbors(ir, n, reg) && (direct || !f.Uniform(exec)) && !FixSampleLevel(ir, n))))
             return SpillError{ins.pc, local ? "uninitialized lane spill" : "visible lane address"};
         if (Writes(ops[n], reg)) {
             // A pending asynchronous overwrite has not yet killed the guest address.
@@ -410,6 +476,7 @@ Error CheckVisibility(Frontend& ir, const std::vector<U>& hidden,
                 continue;
             f.Inactive(f.Uniform(exec));
         }
+        const Truth whole = n < coverage.last ? coverage.first : coverage.second;
         if (!direct && ops[n].whole_quad) {
             const U src = ins.lo & 255;
             if (whole == On && f.Get(src) == Off && f.Uniform(src))
@@ -473,6 +540,23 @@ bool IssuedSample(const Frontend& ir, const FragmentState& state, U n) {
            view->scalar == ImageScalar::Float && !view->IsInactive() && !view->sparse_depth_status;
 }
 
+// A younger LDS operation in the parent arm covers every lane that
+// issued an older private read in a nested arm. Require an intact
+// AND_SAVEEXEC source and a forward-only path through the restore.
+bool RestoresIssue(const Frontend& ir, U origin, U n) {
+    const auto& p=ir.program;
+    const auto& ins=p.instructions[n];
+    if (n<=origin || !Is(ins,F::Sop1,4) || ((ins.lo>>16)&127)!=exec)
+        return false;
+    const U saved=ins.lo&255;
+    if ((saved>=104 && saved!=vcc) || (saved&1)) return false;
+    for (U k=origin+1; k<n; ++k) {
+        const auto& written=ir.analysis.pc[k].written;
+        if (written[saved] || written[saved+1]) return false;
+    }
+    return SavedCovers(ir,origin,saved);
+}
+
 // LDS and VMEM each complete in issue order (Sea Islands ISA §4.4).
 // A nonzero threshold can retire a read if enough younger operations
 // from the same queue were issued under the same EXEC. Never credit SMRD.
@@ -484,14 +568,14 @@ Error CheckWaits(const Frontend& ir, const FragmentState& state, const std::vect
     const auto& analysis = ir.analysis;
     struct Point {
         U n, younger;
-        bool steady;
+        bool steady, forward;
     };
     const U count = static_cast<U>(ops.size());
     struct Visit {
         U origin{};
         U youngest{};
     };
-    std::vector<std::array<Visit, 2>> seen(count);
+    std::vector<std::array<Visit, 4>> seen(count);
     std::vector<Point> work;
     for (U origin = 0; origin < count; ++origin) {
         const bool vm = Vmem(p.instructions[origin]);
@@ -509,13 +593,13 @@ Error CheckWaits(const Frontend& ir, const FragmentState& state, const std::vect
         // For a sample reusing a broadcast destination, guard the
         // complete result through retirement, even its dead components.
         const auto& guarded = vm && !quad ? overwritten[origin] : pending;
-        work.push_back({origin + 1, 0, true});
+        work.push_back({origin + 1, 0, true, true});
         while (!work.empty()) {
-            auto [n, younger, steady] = work.back();
+            auto [n, younger, steady, forward] = work.back();
             work.pop_back();
             if (n >= count)
                 continue;
-            auto& prev = seen[n][steady];
+            auto& prev = seen[n][2 * forward + steady];
             if (prev.origin == origin + 1 && prev.youngest <= younger)
                 continue;
             prev = {origin + 1, younger};
@@ -535,13 +619,19 @@ Error CheckWaits(const Frontend& ir, const FragmentState& state, const std::vect
                                   vm ? "pending spill address write" : "pending lane spill read"};
             }
             if (Writes(ops[n], exec) || Writes(ops[n], exec + 1))
-                steady = false;
+                steady = forward && !vm && !IsQuadBroadcast(p.instructions[origin]) &&
+                         RestoresIssue(ir,origin,n);
             const bool same_queue = vm
                 ? Vmem(ins) && (!quad || IssuedSample(ir, state, n))
                 : ins.format == F::Ds && IsQuadBroadcast(ins) == IsQuadBroadcast(p.instructions[origin]);
             if (steady && same_queue)
                 younger = std::min(younger + 1, 14u);
-            Edges(p, n, [&](U next, bool) { work.push_back({next, younger, steady}); });
+            // The saved-mask proof scans [origin, restore]. Once this
+            // outstanding operation crosses a back edge, a write outside
+            // that interval may invalidate the saved pair.
+            Edges(p, n, [&](U next, bool) {
+                work.push_back({next, younger, steady, forward && next>n});
+            });
         }
     }
     return std::nullopt;
@@ -594,7 +684,7 @@ Error ProveSpills(Frontend& ir, const FragmentState& state, bool has_spills,
     if (!has_spills) return CheckWaits(ir, state, hidden, uses, {}, check, quad_samples);
     // Check true wave control and then the branch decisions of one Metal
     // fragment. Ambient mask facts seed the address proof at each definition.
-    U guarded = 0, at = 0, first_loop = static_cast<U>(ops.size());
+    U guarded = 0, first = 0, at = 0, first_loop = static_cast<U>(ops.size());
     bool prologue = false;
     for (const auto& edge : p.control)
         if (edge.action == FlowAction::BackEdge)
@@ -604,6 +694,7 @@ Error ProveSpills(Frontend& ir, const FragmentState& state, bool has_spills,
         if (!Is(i, F::Sop1, 10))
             continue;
         if (ops[n].whole_quad) {
+            if (!guarded) first = n;
             ++guarded;
             at = n;
         } else {
@@ -612,12 +703,15 @@ Error ProveSpills(Frontend& ir, const FragmentState& state, bool has_spills,
             prologue = true;
         }
     }
-    bool split = guarded == 1;
-    for (U n = at; n < ops.size(); ++n)
-        if (p.control[n].action == FlowAction::BackEdge && p.control[n].target <= at)
+    bool split = guarded == 1 || guarded == 2;
+    for (U n = first; split && n < ops.size(); ++n) {
+        const auto& edge = p.control[n];
+        if (edge.action == FlowAction::BackEdge &&
+            (edge.target <= first || (n >= at && edge.target <= at)))
             split = false;
+    }
     std::vector<Registers> overwritten(ops.size());
-    const auto prove = [&](bool direct, Truth whole, Truth entry) -> Error {
+    const auto prove = [&](bool direct, QuadCoverage whole, Truth entry) -> Error {
         std::vector<Masks> ambient;
         if (auto e =
                 CheckVisibility(ir, hidden, uses, slots, direct, whole, entry, ambient, overwritten))
@@ -631,20 +725,23 @@ Error ProveSpills(Frontend& ir, const FragmentState& state, bool has_spills,
         }
         return std::nullopt;
     };
-    // Split the guest proof at a single non-repeating WQM. A wave may
-    // contain both participating and inactive quads. Check each separately.
+    // Enumerate all quad outcomes of up to two non-repeating alpha votes.
+    // In particular, keep the first vote's inactive mask known across
+    // stores until the second vote. Advance discards impossible paths.
+    // Fall back to the conservative join for more votes or repeated ones.
     for (const Truth entry : {Off, On}) {
         if (!prologue && entry == Off)
             continue;
         if (split) {
-            if (auto e = prove(false, Off, entry))
-                return e;
-            if (auto e = prove(false, On, entry))
-                return e;
-        } else if (auto e = prove(false, Unknown, entry))
+            for (const Truth a : {Off, On})
+                for (const Truth b : {Off, On}) {
+                    if (guarded == 1 && a != b) continue;
+                    if (auto e = prove(false, {at, a, b}, entry)) return e;
+                }
+        } else if (auto e = prove(false, {at, Unknown, Unknown}, entry))
             return e;
     }
-    if (auto e = prove(true, On, On))
+    if (auto e = prove(true, {at, On, On}, On))
         return e;
     return CheckWaits(ir, state, hidden, uses, overwritten, check, quad_samples);
 }

@@ -21,6 +21,159 @@ constexpr U vertex_bytes = 12 * kPs4PageSize;
 constexpr U format = 0x20052fac;
 constexpr U normal = 0x20049fac;
 
+void ProgramTable(GuestMemoryMap& map) {
+    air::VertexEntry entry;
+    entry.program_relative = entry.uses_parameters = true;
+    entry.fetch_begin = 1;
+    Resource table{ResourceKind::Buffer, 4};
+    table.dynamic = true;
+    table.min_bytes = 16;
+    constexpr U words[]{96, 0, 48, 0x2000c004u};
+    for (U j = 0; j < 4; ++j) table.words[j] = {WordSource::Constant, words[j]};
+    entry.bindings = {{table, 1, {}}};
+    const std::array<MetalTessellationBinding, 2> rows{{
+        {Kind::UniformBuffer, 0, MetalDirectFragment::kParametersBinding, 0, {}, 1},
+        {Kind::StorageBuffer, 0, 0, 1, {}, 1}
+    }};
+    const MetalShaderInputMemory memory{map, {}};
+    MetalGuestDraw draw{};
+    draw.count = 3;
+    draw.state.primitive = 4;
+    const auto capture = [&](Address code, bool ready = true) {
+        MetalGuestGraphicsProgram vs{};
+        vs.words[0] = U(code >> 8);
+        vs.words[1] = U(code >> 40);
+        metal::DirectBufferBudget budget{1024, 3};
+        return metal::CaptureDirectVertex(memory, vs, entry, rows, budget,
+            [&](auto r) { return ready && r.address == code + 96 && r.size == 48; },
+            nullptr, false, {}, nullptr, &draw);
+    };
+    const auto a = capture(base);
+    const auto b = capture(vertex);
+    ARMGT_CHECK(a && b && a->plan && b->plan);
+    ARMGT_CHECK(a->plan->resources[0].address == base + 96);
+    ARMGT_CHECK(b->plan->resources[0].address == vertex + 96);
+    ARMGT_CHECK(a->plan->parameters.bytes[1] == 48 && !a->plan->parameters.stride[1]);
+    ARMGT_CHECK(!capture(0) && !capture(base, false));
+    map.MarkGpuWritten(base + 140, 4);
+    ARMGT_CHECK(!a->Stable(map) && b->Stable(map) && !capture(base));
+    map.ClearGpuWritten(base + 140, 4);
+    draw.count = 4;
+    ARMGT_CHECK(!capture(base));
+    draw.count = 3;
+    draw.state.index_offset = 1;
+    ARMGT_CHECK(!capture(base));
+    draw.state.index_offset = 0;
+    entry.bindings[0].resource.words[0].value = 0xfffffffc;
+    ARMGT_CHECK(!capture(kBindingAddressLimit - 256));
+
+    Resource scales{ResourceKind::RootMemory, 2};
+    scales.words[0] = {WordSource::UserSGPR, 0};
+    scales.words[1] = {WordSource::UserSGPR, 1};
+    scales.min_bytes = 12;
+    entry.bindings = {{table, 1, {}}, {scales, 2, {}}};
+    entry.fetch_begin = 2;
+    const std::array<MetalTessellationBinding, 3> rooted{{
+        rows[0], rows[1], {Kind::StorageBuffer, 0, 1, 2, {}, 1}
+    }};
+    const std::array<U, 3> data{23, 17, 1};
+    ARMGT_CHECK(map.WriteDirect(root, data.data(), sizeof(data)));
+    const MetalShaderInputMemory read{map, [&](Address addr, std::span<std::byte> out) {
+        return addr == root && out.size() == sizeof(data) && map.ReadNonFaulting(addr, out.data(), out.size());
+    }};
+    const auto inspect = [&](U users = 2, bool ready = true) {
+        MetalGuestGraphicsProgram vs{};
+        vs.words[0] = U(vertex >> 8);
+        vs.words[1] = U(vertex >> 40);
+        vs.words[3] = users << 1;
+        vs.words[4] = U(root);
+        vs.words[5] = U(root >> 32);
+        metal::DirectBufferBudget budget{2048, 4};
+        return metal::CaptureDirectVertex(read, vs, entry, rooted, budget, [&](auto r) {
+            return (r.address == vertex + 96 && r.size == 48) ||
+                   (ready && r.address == root && r.size == sizeof(data));
+        }, nullptr, false, {}, nullptr, &draw);
+    };
+    const auto both = inspect();
+    ARMGT_CHECK(both && both->plan && both->plan->resources[0].address == vertex + 96);
+    ARMGT_CHECK(both->plan->resources[1].address == root && both->slices[2].length == sizeof(data));
+    ARMGT_CHECK(!std::memcmp(both->bytes.data() + both->slices[2].offset, data.data(), sizeof(data)));
+    ARMGT_CHECK(!inspect(1) && !inspect(3) && !inspect(2, false));
+    map.MarkGpuWritten(root + 8, 4);
+    ARMGT_CHECK(!both->Stable(map) && !inspect());
+    map.ClearGpuWritten(root + 8, 4);
+    ARMGT_CHECK(inspect());
+    entry.bindings[1].resource.words[1] = {WordSource::Constant, U(root >> 32)};
+    ARMGT_CHECK(!inspect());
+}
+
+void LayerBuffer(GuestMemoryMap& map) {
+    // A 4x4 transform and its packed view-relative layer share one V#.
+    // The second SMRD overwrites s0 with the layer before it reaches POS1.Z.
+    constexpr U code[]{0xc3040500u, 0xc2000510u, 0xbf8c007fu, 0x7e0c0200u,
+        0x7e020208u, 0x7e040280u, 0x7e0602f2u,
+        0xf80000cfu, 0x03020201u, 0xf80008d4u, 0x00060000u, 0xbf810000u};
+    air::VertexState state{};
+    state.user_sgprs = 8;
+    state.output.vs_output_control = 0x1240000;
+    const auto module = air::BuildVertex(code, state);
+    ARMGT_CHECK(module && module.entry.layer_load && module.entry.bindings.size() == 1);
+    auto entry = module.entry;
+    ARMGT_CHECK(entry.layer_load->resource == 0 && entry.layer_load->offset_bytes == 64);
+    ARMGT_CHECK(entry.bindings[0].resource.kind == ResourceKind::Buffer &&
+                entry.bindings[0].resource.min_bytes == 68);
+    const std::array<MetalTessellationBinding, 2> rows{{
+        {Kind::StorageBuffer, 0, 0, 1, {}, 1},
+        {Kind::UniformBuffer, 0, MetalDirectFragment::kParametersBinding, 0, {}, 1}
+    }};
+    MetalGuestGraphicsProgram vs{};
+    vs.words[3] = 8u << 1;
+    vs.words[8] = U(body);
+    vs.words[9] = U(body >> 32);
+    vs.words[10] = 256;
+    std::array<U, 17> constants{};
+    constants[0] = 0x3f800000;
+    constants[16] = 0x8802;
+    ARMGT_CHECK(map.WriteDirect(body, constants.data(), sizeof(constants)));
+    U reads = 0;
+    bool mutate = false;
+    const MetalShaderInputMemory memory{map, [&](Address addr, std::span<std::byte> out) {
+        ARMGT_CHECK(addr == body && out.size() == sizeof(constants));
+        ++reads;
+        const bool ok = map.ReadNonFaulting(addr, out.data(), out.size());
+        if (mutate) ARMGT_CHECK(map.WriteDirect(body, constants.data(), sizeof(constants)));
+        return ok;
+    }};
+    const auto capture = [&](bool ready = true) {
+        metal::DirectBufferBudget budget{4096, 4};
+        return metal::CaptureDirectVertex(memory, vs, entry, rows, budget,
+            [&](auto r) { return ready && r.address == body && r.size == sizeof(constants); });
+    };
+    const auto saved = capture();
+    ARMGT_CHECK(saved && reads == 1 && saved->Stable(map));
+    ARMGT_CHECK(saved->slices[0].length == sizeof(constants));
+    ARMGT_CHECK(!std::memcmp(saved->bytes.data()+saved->slices[0].offset, constants.data(), sizeof(constants)));
+    ARMGT_CHECK(metal::DirectDepthLayer(entry, rows, *saved, {1, 3}));
+    ARMGT_CHECK(!metal::DirectDepthLayer(entry, rows, *saved, {2, 2}));
+    constants[16] = 0x8800;
+    ARMGT_CHECK(map.WriteDirect(body, constants.data(), sizeof(constants)));
+    ARMGT_CHECK(!saved->Stable(map) && !metal::DirectDepthLayer(entry, rows, *saved, {2, 2}));
+    const auto fresh = capture();
+    ARMGT_CHECK(fresh && metal::DirectDepthLayer(entry, rows, *fresh, {3, 1}));
+    ARMGT_CHECK(!capture(false));
+    map.MarkGpuWritten(body + 64, 4);
+    ARMGT_CHECK(!capture());
+    map.ClearGpuWritten(body + 64, 4);
+    mutate = true;
+    ARMGT_CHECK(!capture());
+    mutate = false;
+    vs.words[10] = 64;
+    ARMGT_CHECK(!capture());
+    vs.words[10] = 256;
+    entry.bindings[0].resource.dynamic = true;
+    ARMGT_CHECK(!capture() && !metal::DirectDepthLayer(entry, rows, *fresh, {0, 4}));
+}
+
 void GuardedUploads(GuestMemoryMap& map) {
     constexpr U control = 0x20000facu;
     Resource data{ResourceKind::Buffer, 4};
@@ -243,6 +396,41 @@ air::VertexEntry Entry() {
     e.bindings.push_back(e.fetch->bindings.front());
     return e;
 }
+void BatchFetchSpecialization(GuestMemoryMap& map) {
+    auto entry = Entry();
+    auto& fetch = *entry.fetch;
+    auto second = fetch.bindings.front();
+    auto attr = fetch.attributes.front();
+    ++second.slot;
+    ++attr.slot;
+    attr.table_dword += 16;
+    for (auto& word : second.resource.words) word.value += 16;
+    fetch.bindings.push_back(second);
+    fetch.attributes.push_back(attr);
+    const Address table = root + 512;
+    const Address a = table + 12 * sizeof(U);
+    const Address b = table + 28 * sizeof(U);
+    MetalGuestGraphicsProgram vs{};
+    vs.words[3] = 4u << 1;
+    vs.words[6] = U(table);
+    vs.words[7] = U(table >> 32);
+    std::array<U, 4> desc{U(vertex), U(vertex >> 32) | (16u << 16), 16, format};
+    ARMGT_CHECK(map.WriteDirect(a, desc.data(), sizeof(desc)));
+    ARMGT_CHECK(map.WriteDirect(b, desc.data(), sizeof(desc)));
+    const MetalShaderInputMemory memory{map};
+    ARMGT_CHECK(MatchMetalDirectVertex(entry, memory, vs));
+    // The pipeline cannot keep an old fetch type when a late slot changes.
+    desc[3] = normal;
+    ARMGT_CHECK(map.WriteDirect(b, desc.data(), sizeof(desc)));
+    ARMGT_CHECK(!MatchMetalDirectVertex(entry, memory, vs));
+    desc[3] = format;
+    ARMGT_CHECK(map.WriteDirect(b, desc.data(), sizeof(desc)));
+    map.MarkGpuWritten(b, sizeof(desc));
+    ARMGT_CHECK(!MatchMetalDirectVertex(entry, memory, vs));
+    map.ClearGpuWritten(b, sizeof(desc));
+    ARMGT_CHECK(MatchMetalDirectVertex(entry, memory, vs));
+}
+
 } // namespace
 
 int main() {
@@ -256,6 +444,9 @@ int main() {
     };
     attach(0, base);
     ::close(fd);
+    BatchFetchSpecialization(map);
+    ProgramTable(map);
+    LayerBuffer(map);
     GuardedUploads(map);
     SelectorUploads(map);
     auto entry = Entry();

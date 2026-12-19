@@ -15,6 +15,29 @@ struct Texture {
 
 using Cache = armgt::metal::RetainedTextures<Texture>;
 
+void ReboundOwnerIsNotPooled() {
+    struct Waiting { unsigned tex, fence; };
+    std::vector<unsigned> available{8, 3, 5};
+    std::vector<Waiting> pending{{1, 21}, {3, 22}, {7, 23}};
+    std::size_t bytes = 6 * 256;
+    auto publish = [&](unsigned id) {
+        armgt::metal::WithdrawPooledTexture(id, 256, available, pending, bytes);
+    };
+    publish(3); // old can be immediately reusable or still deferred
+    ARMGT_CHECK(bytes == 4 * 256 && available.size() == 2 && pending.size() == 2);
+    ARMGT_CHECK(available[0] == 8 && available[1] == 5);
+    ARMGT_CHECK(pending[0].fence == 21 && pending[1].fence == 23);
+    publish(3);
+    publish(9);
+    ARMGT_CHECK(bytes == 4 * 256);
+    publish(8);
+    publish(1);
+    ARMGT_CHECK(bytes == 2 * 256 && available.front() == 5 && pending.front().tex == 7);
+    for (const auto& entry : pending) available.push_back(entry.tex);
+    pending.clear();
+    ARMGT_CHECK(std::ranges::find(available, 3) == available.end());
+}
+
 void Compare(Cache& cache, const std::vector<Texture>& reference,
              std::uint64_t address, std::uint64_t bytes) {
     std::vector<unsigned> expected, found;
@@ -33,6 +56,17 @@ void Compare(Cache& cache, const std::vector<Texture>& reference,
     }));
     ARMGT_CHECK(cache.Overlaps(address, bytes) == !expected.empty());
     ARMGT_CHECK(cache.Any(address, bytes, [](const auto& t) { return t.id % 2; }) == odd);
+    for (unsigned filter : {0u,1u,2u,3u}) {
+        const auto keep=[filter](unsigned id) { return !filter || id%3 == filter-1; };
+        Texture* owner=nullptr;
+        const auto matching=std::ranges::count_if(expected,keep);
+        ARMGT_CHECK(cache.FindUnique(address,bytes,owner,[&](const auto& t) {return keep(t.id);}) == (matching<2));
+        if (matching==1) {
+            ARMGT_CHECK(owner && owner->id==*std::ranges::find_if(expected,keep));
+        } else {
+            ARMGT_CHECK(!owner);
+        }
+    }
     for (auto hit : cache.Lookup(address, bytes)) found.push_back(hit.position->id);
     ARMGT_CHECK(found == expected);
     std::ranges::reverse(expected);
@@ -76,6 +110,22 @@ void CheckMutations() {
     ARMGT_CHECK(!cache.HasPendingReadbacks());
 }
 
+void CheckUniquePublication() {
+    Cache cache;
+    const auto recipe=Texture{8,16,16,1};
+    const auto accept=[](const auto&) { return true; };
+    Texture* owner=nullptr;
+    std::uint64_t first{}, second{};
+    cache.Insert(recipe);
+    ARMGT_CHECK(cache.FindUnique(8,8,owner,accept,&first) && owner && first);
+    cache.TakeOldest();
+    ARMGT_CHECK(cache.FindUnique(8,8,owner,accept,&second) && !owner && !second);
+    cache.Insert(recipe);
+    ARMGT_CHECK(cache.FindUnique(8,8,owner,accept,&second) && owner && second>first);
+    cache.Insert(recipe);
+    ARMGT_CHECK(!cache.FindUnique(8,8,owner,accept,&second) && !owner && !second);
+}
+
 void CheckReadbacks() {
     Cache cache;
     cache.Insert({64, 128, 64, 1, false, 1});
@@ -98,6 +148,7 @@ void CheckReadbacks() {
 } // namespace
 
 int main() {
+    ReboundOwnerIsNotPooled();
     Cache cache;
     const std::vector<Texture> data{
         {8, 24, 4, 1}, {4, 8, 8, 2}, {8, 10, 4, 3}, {3, 5, 6, 4}, {UINT64_MAX - 4, UINT64_MAX, 16, 5}};
@@ -109,5 +160,6 @@ int main() {
     Compare(cache, data, UINT64_MAX, UINT64_MAX);
     Compare(cache, data, 9, UINT64_MAX);
     CheckMutations();
+    CheckUniquePublication();
     CheckReadbacks();
 }

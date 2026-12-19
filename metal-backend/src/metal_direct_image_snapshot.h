@@ -5,9 +5,17 @@
 #include "armgt/guest_memory_map.hpp"
 #include "armgt/metal_direct_images.hpp"
 
+#include "armgt/direct/image.hpp"
+#include "armgt/direct/vertex_fetch.hpp"
+
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <optional>
 #include <string>
+
+namespace armgt { struct MetalShaderInputMemory; }
 
 namespace armgt::metal {
 
@@ -23,25 +31,32 @@ inline bool InlineImageDescriptor(const direct::ResolvedResource& resolved) {
            });
 }
 
-// The fetch compiler consumes only the V# format. ResolveBinding coalesces
-// a contiguous four-word V# into one read; the vertex buffer is bound and
-// validated separately on each draw. Do not retry on unrelated traffic.
-inline bool StableFetchDescriptor(const GuestMemoryMap& map, std::uint64_t before,
-                                  const direct::ResolvedResource& resolved,
-                                  std::span<const std::uint32_t> users) {
+// ResolveBinding coalesces one contiguous V# or T# into a single read.
+// Unrelated writes may be ignored only when we can name and revalidate
+// all of its bytes. Pixel/vertex data still has separate draw-time checks.
+inline bool StableRootDescriptor(const GuestMemoryMap& map, std::uint64_t before,
+                                 const direct::ResolvedResource& resolved,
+                                 std::span<const std::uint32_t> users) {
     const auto& r = resolved.provenance;
-    if (r.kind != direct::ResourceKind::Buffer || r.word_count != 4 || r.dynamic || r.formatted ||
-        r.min_bytes || resolved.word_count != 4 || resolved.dummy || !resolved.buffer) return false;
     const auto first = r.words[0];
-    if (first.source != direct::WordSource::RootWord || first.root_sgpr != 2 || users.size() < 4 ||
-        first.value > 252 || (first.value & 3)) return false;
-    for (unsigned i = 1; i < 4; ++i)
-        if (r.words[i] != direct::ResourceWord{first.source, first.value + i, 2}) return false;
-    const auto base = users[2] | (std::uint64_t{users[3]} << 32);
+    const auto low = first.root_sgpr;
+    if (r.dynamic || r.formatted || r.min_bytes || resolved.dummy ||
+        r.word_count != resolved.word_count || first.source != direct::WordSource::RootWord ||
+        (low & 1u) || low >= 16 || users.size() < low + 2) return false;
+    if (r.kind == direct::ResourceKind::Buffer) {
+        if (r.word_count != 4 || !resolved.buffer || low != 2 || first.value > 252 || (first.value & 3))
+            return false;
+    } else if (r.kind != direct::ResourceKind::Image || r.word_count != 8 || first.value > 16384 - 8) {
+        return false;
+    }
+    for (unsigned i = 1; i < r.word_count; ++i)
+        if (r.words[i] != direct::ResourceWord{first.source, first.value + i, low}) return false;
+    const auto base = users[low] | (std::uint64_t{users[low + 1]} << 32);
     constexpr auto limit = direct::kBindingAddressLimit;
     const auto offset = first.value * 4;
-    if (!base || (base & 3) || base >= limit || offset + 16 > limit - base) return false;
-    const GuestMemoryRange range{base + offset, 16};
+    const auto size = r.word_count * 4;
+    if (!base || (base & 3) || base >= limit || offset + size > limit - base) return false;
+    const GuestMemoryRange range{base + offset, size};
     return map.RendererWriteSequence() - before <= 32 && !map.RangeMayFileAlias(range.address, range.size) &&
            map.HasUniqueBacking(range) && !map.IsSubresourceGpuWritten(range.address, range.size) &&
            !map.WrittenSince(before, range);
@@ -62,7 +77,7 @@ template<class Read>
         auto descriptor = read();
         if (!descriptor) return std::nullopt;
         const bool stable = writes == map.RendererWriteSequence() ||
-            (retry && !users.empty() && StableFetchDescriptor(map, writes, *descriptor, users));
+            (retry && !users.empty() && StableRootDescriptor(map, writes, *descriptor, users));
         if (mapping != map.MappingGeneration()) {
             if (issue) *issue = "mapping";
             return std::nullopt;
@@ -73,6 +88,80 @@ template<class Read>
     if (issue) *issue = "writes";
     return std::nullopt;
 }
+
+inline MetalDirectImageOptions DirectImageOptions(bool comparison, const char** label = nullptr) {
+    static const bool allow_null = [] {
+        const char* flag = std::getenv("ARMGT_DIRECT_NULL_DEPTH");
+        return flag && std::strcmp(flag,"1")==0;
+    }();
+    static const bool allow_null_images = [] {
+        const char* flag = std::getenv("ARMGT_DIRECT_NULL_IMAGES");
+        return flag && std::strcmp(flag,"1")==0;
+    }();
+    const bool allow_prt_color = !comparison && MetalDirectPrtColorEnabled();
+    return {
+        .allow_resident_prt = comparison || allow_prt_color, .sparse_depth_status = comparison,
+        .null_depth_comparison = allow_null, .null_images = allow_null_images,
+        .defer_prt_color = allow_prt_color, .rejection = label};
+}
+
+// Only descriptor locations established from the shader's own provenance.
+// Neither a table pointer, a texture address nor guest bytes leave the reader.
+struct DirectImageSlot {
+    std::uint16_t first;
+    std::uint8_t root;
+    bool comparison, array;
+
+    bool operator==(const DirectImageSlot&) const = default;
+    static std::optional<DirectImageSlot> From(const direct::Resource& r, bool comparison, bool array) {
+        if (r.kind != direct::ResourceKind::Image ||
+            r.word_count != 8 || r.dynamic || r.formatted || r.min_bytes) return {};
+        const auto& start = r.words[0];
+        if (start.root_sgpr > 14 || (start.root_sgpr & 1u) || start.value > 16384-8) return {};
+        for (unsigned j=0; j<8; ++j) {
+            const auto& word = r.words[j];
+            if (word.source != direct::WordSource::RootWord ||
+                word.root_sgpr != start.root_sgpr || word.value != start.value+j) return {};
+        }
+        return DirectImageSlot{std::uint16_t(start.value), std::uint8_t(start.root_sgpr), comparison, array};
+    }
+
+    bool Read(const GuestMemoryMap& map, std::span<const std::uint32_t> users,
+              direct::ResolvedResource& probe) const {
+        if (root > 14 || (root & 1u) || users.size() <= root + 1u) return false;
+        const auto base = users[root] | (std::uint64_t{users[root+1]} << 32);
+        constexpr auto limit = direct::kBindingAddressLimit;
+        constexpr std::size_t bytes = 8*sizeof(std::uint32_t);
+        const std::uint64_t end = std::uint64_t{first} * 4 + bytes;
+        if (!base || (base & 3u) || base >= limit || end > limit-base || end > 65536) return false;
+        const auto address = base + end - bytes;
+        const auto mapping = map.MappingGeneration(), writes = map.RendererWriteSequence();
+        if (map.MappedAreaEnd(base,base+end) != base+end || !map.HasUniqueBacking({address,bytes}) ||
+            map.IsSubresourceGpuWritten(address,bytes)) return false;
+        probe.provenance.kind = direct::ResourceKind::Image;
+        probe.provenance.word_count = probe.word_count = 8;
+        bool gpu = false;
+        return map.ReadSubresource(address, probe.words.data(), bytes, &gpu) && !gpu &&
+               map.MappingGeneration() == mapping && map.RendererWriteSequence() == writes;
+    }
+};
+
+struct DirectImageShape {
+    DirectImageSlot slot;
+    direct::ImageView view;
+};
+struct DirectFetchFormat {
+    std::uint32_t offset{}, control{};
+};
+struct DirectImageShapes {
+    std::vector<DirectImageShape> images;
+    std::vector<DirectFetchFormat> formats;
+    [[nodiscard]] bool empty() const { return images.empty() && formats.empty(); }
+};
+
+// Compile-time ABI only. No addresses, buffer sizes or guest pointers survive.
+std::vector<DirectFetchFormat> CaptureFetchFormats(const MetalShaderInputMemory& memory,
+    std::span<const std::uint32_t> users, std::uint64_t slots);
 
 // A delayed Direct reader can see an unrelated table after the ring wraps.
 // Keep only the rejected image's register-relative location and fingerprint.
@@ -92,23 +181,30 @@ struct DirectImageFailure {
         return h;
     }
 
-    bool Changed(const GuestMemoryMap& map, std::span<const std::uint32_t> users) const {
-        if (root > 14 || (root & 1u) || users.size() <= root + 1u) return false;
-        const auto base = users[root] | (std::uint64_t{users[root+1]} << 32);
-        constexpr auto limit = direct::kBindingAddressLimit;
-        constexpr std::size_t bytes = 8*sizeof(std::uint32_t);
-        const std::uint64_t end = std::uint64_t{first} * 4 + bytes;
-        if (!base || (base & 3u) || base >= limit || end > limit-base || end > 65536) return false;
-        const auto address = base + end - bytes;
+    std::vector<DirectImageSlot> table;
+    std::uint64_t fetch_slots{};
+
+    // At retry admission the SRT still belongs to this draw. Resolve the
+    // image ABI now, never texels or bindings. Revalidate each live draw.
+    DirectImageShapes Capture(const GuestMemoryMap& map, std::span<const std::uint32_t> users) const {
+        DirectImageShapes result;
         const auto mapping = map.MappingGeneration(), writes = map.RendererWriteSequence();
-        if (map.MappedAreaEnd(base,base+end) != base+end || !map.HasUniqueBacking({address,bytes}) ||
-            map.IsSubresourceGpuWritten(address,bytes)) return false;
+        result.images.reserve(table.size());
+        for (const auto& slot : table) {
+            direct::ResolvedResource probe{};
+            if (!slot.Read(map, users, probe)) return {};
+            const auto view = ResolveMetalDirectImage(probe,slot.comparison,slot.array,{},
+                                                      DirectImageOptions(slot.comparison));
+            if (!view) return {};
+            result.images.push_back({slot,*view});
+        }
+        if (map.MappingGeneration() != mapping || map.RendererWriteSequence() != writes) return {};
+        return result;
+    }
+
+    bool Changed(const GuestMemoryMap& map, std::span<const std::uint32_t> users) const {
         direct::ResolvedResource probe{};
-        probe.provenance.kind = direct::ResourceKind::Image;
-        probe.provenance.word_count = probe.word_count = 8;
-        bool gpu = false;
-        if (!map.ReadSubresource(address,probe.words.data(),bytes,&gpu) || gpu ||
-            map.MappingGeneration() != mapping || map.RendererWriteSequence() != writes ||
+        if (!DirectImageSlot{first,root,comparison,array}.Read(map, users, probe) ||
             (condition == Probe::Changed && Fingerprint(probe.words) == fingerprint)) return false;
         // Different garbage, an incomplete write or an unsupported live
         // format must not spend a fresh compiler slot.
@@ -122,9 +218,63 @@ struct DirectImageFailure {
 // guest pointers or the caller's rejection-label pointer into a queued job.
 class DirectImageFailureScope {
 public:
-    explicit DirectImageFailureScope(DirectImageFailure* target) noexcept : previous_(active_) { active_ = target; }
-    ~DirectImageFailureScope() { active_ = previous_; }
+    explicit DirectImageFailureScope(DirectImageFailure* target, const DirectImageShapes* shapes = nullptr) noexcept
+        : previous_shapes_(shapes_), previous_(active_) {
+        active_ = target;
+        shapes_ = target && shapes && !shapes->empty() ? shapes : nullptr;
+    }
+    ~DirectImageFailureScope() { active_ = previous_; shapes_ = previous_shapes_; }
     DirectImageFailureScope(const DirectImageFailureScope&) = delete;
+
+    // Rediscover the remaining static image slots only after a failed
+    // capture. A valid program's resource scan stays on its normal path.
+    static void ObserveFetch(std::span<const std::uint32_t> fetch) {
+        if (active_ && active_->root==0xff)
+            active_->fetch_slots=direct::air::vertex::FetchDescriptorSlots(fetch);
+    }
+
+    static void ObserveTable(std::span<const std::uint32_t> code, unsigned users,
+                             std::span<const std::uint32_t> fetch = {}) {
+        if (!active_ || active_->root == 0xff) return;
+        const auto program = direct::AnalyzeFlow(code);
+        if (!program) return;
+        const auto plan = direct::AnalyzeResources(code,program.instructions,users);
+        if (!plan) return;
+        std::vector<DirectImageSlot> table;
+        for (std::size_t n=0; n<plan.resources.size(); ++n) {
+            if (plan.resources[n].kind != direct::ResourceKind::Image) continue;
+            bool comparison=false, array=false;
+            for (std::size_t i=0; i<plan.uses.size(); ++i) {
+                if (plan.uses[i].resource != n) continue;
+                const auto op = direct::DecodeImage(program,i);
+                if (!op) return;
+                comparison |= op->comparison;
+                array |= op->da;
+            }
+            const auto slot = DirectImageSlot::From(plan.resources[n],comparison,array);
+            if (!slot) continue;
+            if (table.size() == 64) return;
+            table.push_back(*slot);
+        }
+        active_->table = std::move(table);
+        active_->fetch_slots = direct::air::vertex::FetchDescriptorSlots(fetch);
+    }
+
+    static std::optional<std::uint32_t> CapturedFetch(std::uint32_t low, std::uint32_t offset) {
+        if (!shapes_ || low != 2) return {};
+        const auto it = std::ranges::find(shapes_->formats,offset,&DirectFetchFormat::offset);
+        if (it == shapes_->formats.end()) return {};
+        return it->control;
+    }
+
+    static std::optional<direct::ImageView> Captured(const direct::Resource& r, bool comparison, bool array) {
+        if (!shapes_) return {};
+        const auto slot = DirectImageSlot::From(r,comparison,array);
+        if (!slot) return {};
+        const auto it = std::ranges::find(shapes_->images,*slot,&DirectImageShape::slot);
+        if (it == shapes_->images.end()) return {};
+        return it->view;
+    }
 
     static void Observe(const direct::ResolvedResource& descriptor, bool comparison, bool array,
                         MetalDirectImageOptions options) {
@@ -170,20 +320,15 @@ private:
     static void Record(const direct::Resource& r, bool comparison, bool array,
                        MetalDirectImageOptions options, DirectImageFailure::Probe probe,
                        std::uint64_t fingerprint = 0) {
-        if (!active_ || r.kind != direct::ResourceKind::Image ||
-            r.word_count != 8 || r.dynamic || r.formatted || r.min_bytes) return;
-        const auto& start = r.words[0];
-        if (start.root_sgpr > 14 || (start.root_sgpr & 1u) || start.value > 16384-8) return;
-        for (unsigned j=0; j<8; ++j) {
-            const auto& word = r.words[j];
-            if (word.source != direct::WordSource::RootWord ||
-                word.root_sgpr != start.root_sgpr || word.value != start.value+j) return;
-        }
+        if (!active_) return;
+        const auto slot = DirectImageSlot::From(r,comparison,array);
+        if (!slot) return;
         options.rejection = nullptr;
-        *active_ = {fingerprint,std::uint16_t(start.value),
-                    std::uint8_t(start.root_sgpr),comparison,array,probe,options};
+        *active_ = {fingerprint,slot->first,slot->root,comparison,array,probe,options};
     }
 
+    const DirectImageShapes* previous_shapes_;
+    static inline thread_local const DirectImageShapes* shapes_{};
     DirectImageFailure* previous_;
     static inline thread_local DirectImageFailure* active_{};
 };

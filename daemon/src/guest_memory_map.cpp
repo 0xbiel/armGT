@@ -817,12 +817,47 @@ bool GuestMemoryMap::MayAlias(GuestMemoryRange first, GuestMemoryRange second) c
 
 bool GuestMemoryMap::HasUniqueBacking(GuestMemoryRange range) const {
     if (!range.size || range.size > UINT64_MAX - range.address) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto s1 = alias_seq_.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        const std::size_t un = unique_fast_count_;
+        bool found = false;
+        for (std::size_t i = 0; i < un; ++i) {
+            const auto& u = unique_fast_regions_[i];
+            if (range.address >= u.address &&
+                range.address - u.address <= u.size &&
+                range.size <= u.size - (range.address - u.address)) {
+                found = true;
+                break;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (alias_seq_.load(std::memory_order_relaxed) == s1) {
+            if (found) return true;
+            break;
+        }
+    }
     FastSharedLock lock(mutex_, single_thread_owner_);
-    const auto after = std::ranges::upper_bound(regions_, range.address, {}, &MappedRegion::guest_vaddr);
-    if (after == regions_.begin()) return false;
-    const auto& source = *std::prev(after);
-    const auto offset = range.address - source.guest_vaddr;
-    if (!source.file_inode || offset >= source.size_bytes || range.size > source.size_bytes - offset) return false;
+    const MappedRegion* source = nullptr;
+    const auto hint = region_hints_[RegionHintSlot(range.address)].load(std::memory_order_relaxed);
+    if (hint < regions_.size()) {
+        const auto& r = regions_[hint];
+        if (range.address >= r.guest_vaddr) {
+            const auto offset = range.address - r.guest_vaddr;
+            if (offset < r.size_bytes && range.size <= r.size_bytes - offset) {
+                source = &r;
+            }
+        }
+    }
+    if (!source) {
+        const auto after = std::ranges::upper_bound(regions_, range.address, {}, &MappedRegion::guest_vaddr);
+        if (after == regions_.begin()) return false;
+        const auto& r = *std::prev(after);
+        const auto offset = range.address - r.guest_vaddr;
+        if (offset >= r.size_bytes || range.size > r.size_bytes - offset) return false;
+        source = &r;
+    }
+    if (!source->file_inode) return false;
     if (!HasFileAliases()) return true;
     return std::ranges::none_of(alias_windows_, [&](const AliasWindow& window) {
         return window.Project(range).has_value();

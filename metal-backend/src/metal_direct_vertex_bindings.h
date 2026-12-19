@@ -14,6 +14,7 @@ struct DirectVertexTrace {
     std::uint64_t descriptor{}, short_range{}, address{}, binding{}, typed{}, fetch{}, dummy{}, clipped{};
     std::uint64_t role_fetch{}, role_body{}, role_root{}, exception{};
     std::uint64_t zero{}, unaligned{}, root_overflow{}, buffer_overflow{}, normalized_raw{};
+    std::uint64_t padded{}; // short buffers bound as zero-padded copies
 };
 
 // Shape-only probes distinguish an all-zero descriptor, a zero-length
@@ -66,6 +67,11 @@ inline const char* DirectVertexStaticError(const direct::air::VertexEntry& entry
     for (const auto& binding : entry.bindings) {
         const auto& r = binding.resource;
         if (r.kind == Resource::Buffer) continue;
+        if (r.kind == Resource::Image || r.kind == Resource::Sampler) {
+            if (!entry.samples || entry.samples->bindings.size() != entry.bindings.size() ||
+                entry.samples->images.empty()) return "Invalid Direct vertex sample plan";
+            continue;
+        }
         if (r.kind != Resource::RootMemory || r.dynamic || r.formatted || !r.min_bytes ||
             r.min_bytes > Upload::kPerBinding || (r.min_bytes & 3u))
             return "Unsupported Direct vertex root";
@@ -88,6 +94,19 @@ struct DirectVertexUpload {
     std::uint64_t mapping{}, writes{};
     std::vector<GuestMemoryRange> reads;
 
+    DirectVertexUpload() {
+        TakeDirectScratch<DirectVertexUpload>(bytes);
+        TakeDirectScratch<DirectVertexUpload>(slices);
+        TakeDirectScratch<DirectVertexUpload>(reads);
+    }
+    DirectVertexUpload(DirectVertexUpload&&) = default;
+    DirectVertexUpload& operator=(DirectVertexUpload&&) = default;
+    ~DirectVertexUpload() {
+        ReturnDirectScratch<DirectVertexUpload>(bytes, DirectBufferUpload::kPerDraw);
+        ReturnDirectScratch<DirectVertexUpload>(slices, 256);
+        ReturnDirectScratch<DirectVertexUpload>(reads, 256);
+    }
+
     [[nodiscard]] bool Stable(const GuestMemoryMap& map) const noexcept {
         if (mapping != map.MappingGeneration()) return false;
         const auto end = map.RendererWriteSequence();
@@ -101,8 +120,8 @@ struct DirectVertexUpload {
 };
 
 // DB_DEPTH_VIEW.SLICE_START belongs to the attachment. POS1.Z and the
-// ancillary layer input are relative to that view. Check the exact root
-// bytes uploaded to the VS so an out-of-bounds index never wraps to zero.
+// ancillary layer input are relative to that view. Check the exact bytes
+// uploaded to the VS so an out-of-bounds index never wraps to zero.
 inline bool DirectDepthLayer(const direct::air::VertexEntry& entry,
                              std::span<const MetalTessellationBinding> rows,
                              const DirectVertexUpload& upload, MetalDepthSlices view) {
@@ -111,16 +130,19 @@ inline bool DirectDepthLayer(const direct::air::VertexEntry& entry,
     const auto [index, offset] = *entry.layer_load;
     if (index >= entry.fetch_begin || index >= entry.bindings.size() || (offset & 3u)) return false;
     const auto& binding = entry.bindings[index];
-    const auto& root = binding.resource;
-    if (root.kind != direct::ResourceKind::RootMemory || root.dynamic || root.formatted ||
-        root.word_count != 2 || root.min_bytes < std::uint64_t{offset} + 4) return false;
+    const auto& source = binding.resource;
+    const bool root = source.kind == direct::ResourceKind::RootMemory && source.word_count == 2;
+    const bool buffer = source.kind == direct::ResourceKind::Buffer && source.word_count == 4;
+    if ((!root && !buffer) || source.dynamic || source.formatted ||
+        source.min_bytes > DirectBufferUpload::kPerBinding || source.min_bytes < std::uint64_t{offset} + 4)
+        return false;
     bool found = false;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& row = rows[i];
         if (row.descriptor_binding != index) continue;
         const auto [start, length] = upload.slices[i];
         if (found || row.kind != MetalTessellationResourceKind::StorageBuffer ||
-            row.metal_index != binding.slot || length != root.min_bytes ||
+            row.metal_index != binding.slot || length != source.min_bytes ||
             start > upload.bytes.size() || length > upload.bytes.size() - start) return false;
         std::uint32_t packed{};
         std::memcpy(&packed, upload.bytes.data() + start + offset, sizeof(packed));
@@ -135,13 +157,23 @@ inline bool DirectVertexShape(const direct::air::VertexEntry& entry,
     using Kind = MetalTessellationResourceKind;
     using Resource = direct::ResourceKind;
     const auto count = entry.bindings.size();
+    std::size_t metadata = 0;
+    for (std::size_t i=0;i<count;++i) {
+        const auto& b=entry.bindings[i];
+        if (!b.metadata_only) continue;
+        if (!entry.samples || i>=entry.fetch_begin ||
+            (b.resource.kind==Resource::Image ?
+                (!b.image || b.image->inactive!=direct::InactiveImage::EmptyDescriptor) :
+                (b.resource.kind!=Resource::Sampler || b.image))) return false;
+        ++metadata;
+    }
     if (entry.failure != direct::Failure::None || count >= direct::kBufferSlots ||
-        rows.size() != count + unsigned(entry.uses_parameters) || (count && !entry.uses_parameters) ||
+        rows.size() != count-metadata + unsigned(entry.uses_parameters) || (count && !entry.uses_parameters) ||
         entry.fetch_begin > count || entry.buffer_controls.size() > entry.fetch_begin ||
         (entry.fetch ? entry.fetch->bindings.size() != count - entry.fetch_begin
                      : entry.fetch_begin != count)) return false;
 
-    std::array<bool, direct::kBufferSlots> slots{}, seen{}, typed{};
+    std::array<bool, direct::kBufferSlots> slots{}, seen{}, typed{}, textures{}, samplers{};
     for (const auto& c : entry.buffer_controls) {
         if (c.resource >= entry.fetch_begin || typed[c.resource] ||
             (c.required_flags && (!c.explicit_float4 || (c.required_flags & ~3u))) ||
@@ -153,7 +185,19 @@ inline bool DirectVertexShape(const direct::air::VertexEntry& entry,
         const auto slot = row.metal_index;
         const auto index = row.descriptor_binding;
         if (row.descriptor_set || row.count != 1 || row.sampler_index || row.shadgt_aux_data ||
-            row.writable || row.runtime_array_at_zero || slot >= slots.size() || slots[slot]) return false;
+            row.writable || row.runtime_array_at_zero || slot >= slots.size()) return false;
+        if (row.kind == Kind::Texture || row.kind == Kind::Sampler) {
+            const bool texture = row.kind == Kind::Texture;
+            auto& used = texture ? textures : samplers;
+            if (!entry.samples || index >= entry.fetch_begin || seen[index] || typed[index] ||
+                used[slot] || (!texture && slot >= 16)) return false;
+            const auto& b = entry.bindings[index];
+            if (b.slot != slot || b.image.has_value() != texture || b.metadata_only ||
+                b.resource.kind != (texture ? Resource::Image : Resource::Sampler)) return false;
+            seen[index] = used[slot] = true;
+            continue;
+        }
+        if (slots[slot]) return false;
         slots[slot] = true;
         if (index == MetalDirectFragment::kParametersBinding) {
             if (slot || !entry.uses_parameters || row.kind != Kind::UniformBuffer) return false;
@@ -207,13 +251,47 @@ struct DirectVertexPixelEvidence {
     }
 };
 
-template<class Ready>
+struct DirectVertexShapeProof {
+    [[nodiscard]] static DirectVertexShapeProof Build(const direct::air::VertexEntry& entry,
+        std::span<const MetalTessellationBinding> rows) {
+        DirectVertexShapeProof proof;
+        if (!DirectVertexShape(entry, rows)) return proof;
+        proof.entry_ = &entry;
+        proof.rows_ = rows;
+        for (const auto& b : entry.bindings) {
+            for (const auto& w : b.resource.words) {
+                if (w.source != direct::WordSource::RootWord || w.root_sgpr >= proof.root_limits_.size())
+                    continue;
+                auto& n = proof.root_limits_[w.root_sgpr];
+                n = std::max(n, (std::uint64_t{w.value} + 1) * 4);
+            }
+        }
+        return proof;
+    }
+
+    [[nodiscard]] bool Matches(const direct::air::VertexEntry& entry,
+        std::span<const MetalTessellationBinding> rows) const noexcept {
+        return entry_ == &entry && rows_.data() == rows.data() && rows_.size() == rows.size();
+    }
+
+    [[nodiscard]] std::uint64_t RootExtent(std::uint32_t low) const noexcept {
+        return low < root_limits_.size() ? root_limits_[low] : 0;
+    }
+
+private:
+    const direct::air::VertexEntry* entry_ = nullptr;
+    std::span<const MetalTessellationBinding> rows_;
+    std::array<std::uint64_t, 16> root_limits_{};
+};
+
+template<class Ready, class GpuReady = std::nullptr_t>
 std::optional<DirectVertexUpload> CaptureDirectVertex(
     const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& vs,
     const direct::air::VertexEntry& entry, std::span<const MetalTessellationBinding> rows,
     DirectBufferBudget& budget, const Ready& ready, DirectVertexTrace* trace = nullptr,
     bool liverpool_raw_buffers = false, DirectVertexPixelEvidence pixel = {},
-    const DirectReadCache* shared = nullptr, const MetalGuestDraw* draw = nullptr) try {
+    const DirectReadCache* shared = nullptr, const MetalGuestDraw* draw = nullptr,
+    const DirectVertexShapeProof* shape = nullptr, const GpuReady& gpu_ready = nullptr) try {
     using Stats = DirectVertexTrace;
     using Reason = std::uint64_t Stats::*;
     using Error = direct::BindingError;
@@ -235,9 +313,10 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
     using Address = std::uint64_t;
     constexpr auto parameters = MetalDirectFragment::kParametersBinding;
     constexpr auto limit = direct::kBindingAddressLimit;
+    const bool known_shape = shape && shape->Matches(entry, rows);
     const auto users = (vs.Resources2() >> 1) & 31u;
     if (users > vs.UserData().size() || (users && !entry.uses_parameters) ||
-        !DirectVertexShape(entry, rows)) return reject(&Stats::shape);
+        (!known_shape && !DirectVertexShape(entry, rows))) return reject(&Stats::shape);
 
     DirectVertexUpload upload;
     upload.mapping = memory.map.MappingGeneration();
@@ -253,7 +332,7 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
         std::size_t length = sizeof(direct::Parameters);
         if (index != parameters) {
             const auto& r = entry.bindings[index].resource;
-            if (r.kind == Resource::Buffer) continue;
+            if (r.kind == Resource::Buffer || r.kind == Resource::Image || r.kind == Resource::Sampler) continue;
             const auto low = r.words[0].value;
             if (low >= users || roots[low].length) return reject(&Stats::root, index);
             length = r.min_bytes;
@@ -286,7 +365,7 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
     };
     direct::BindingReader reader;
     reader.batch_adjacent_words = shared != nullptr;
-    reader.extent = [&](std::uint32_t index, Resource kind, std::uint32_t low,
+    auto extent_cb = [&](std::uint32_t index, Resource kind, std::uint32_t low,
                         Address base) -> std::optional<Address> {
         if (!upload.Stable(memory.map)) { fail(&Stats::stale); return {}; }
         if (index >= entry.bindings.size() || base >= limit) return {};
@@ -299,11 +378,15 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
                 if (length > size || !copy(base, std::span(upload.bytes).subspan(offset, length))) return {};
                 return length;
             }
-            size = 0;
-            for (const auto& b : entry.bindings) {
-                for (const auto& w : b.resource.words) {
-                    if (w.source == direct::WordSource::RootWord && w.root_sgpr == low)
-                        size = std::max(size, (Address{w.value} + 1) * 4);
+            if (known_shape) {
+                size = shape->RootExtent(low);
+            } else {
+                size = 0;
+                for (const auto& b : entry.bindings) {
+                    for (const auto& w : b.resource.words) {
+                        if (w.source == direct::WordSource::RootWord && w.root_sgpr == low)
+                            size = std::max(size, (Address{w.value} + 1) * 4);
+                    }
                 }
             }
             if (!size || size > Upload::kPerBinding || size > limit - base) return {};
@@ -312,7 +395,7 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
         if (end <= base) { fail(&Stats::mapping); return {}; }
         return end - base;
     };
-    reader.read = [&](auto, std::uint32_t low, Address address,
+    auto read_cb = [&](auto, std::uint32_t low, Address address,
                       std::span<std::uint32_t> words) -> std::size_t {
         if (low >= users || users - low < 2) return 0;
         if (!upload.Stable(memory.map)) { fail(&Stats::stale); return 0; }
@@ -324,14 +407,104 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
         std::memcpy(words.data(), upload.bytes.data() + offset + delta, words.size_bytes());
         return words.size();
     };
+    reader.extent_ctx = &extent_cb;
+    reader.extent_fn = [](void* p, std::uint32_t i, Resource k, std::uint32_t s, Address b) {
+        return (*static_cast<decltype(&extent_cb)>(p))(i, k, s, b);
+    };
+    reader.read_ctx = &read_cb;
+    reader.read_fn = [](void* p, std::uint32_t i, std::uint32_t s, Address a, std::span<std::uint32_t> w) {
+        return (*static_cast<decltype(&read_cb)>(p))(i, s, a, w);
+    };
 
-    auto plan = direct::ResolveBindings(entry.bindings, vs.UserData().first(users), reader,
-                                       {.liverpool_raw_buffers = liverpool_raw_buffers});
+    // A cached program can move. Only its validated, immutable table layout
+    // is shared; every draw resolves and pins the table at the *current* PC.
+    std::span<const direct::Binding> bindings = entry.bindings;
+    std::optional<std::array<direct::Binding, 2>> relocated;
+    std::vector<direct::Binding> relocated_table;
+    if (entry.program_relative && entry.program_table_bytes) {
+        // General constant table: exactly one Buffer binding has four constant
+        // words (displacement, 0, records, control). Rebase it onto the live
+        // program; every other binding resolves as usual.
+        if (!vs.Address() || draw == nullptr) return reject(&Stats::shape);
+        relocated_table.assign(bindings.begin(), bindings.end());
+        const auto constant = [](const direct::ResourceWord& x) { return x.source == direct::WordSource::Constant; };
+        unsigned tables = 0;
+        for (auto& b : relocated_table) {
+            auto& r = b.resource;
+            if (r.kind != Resource::Buffer || r.word_count != 4 ||
+                !std::ranges::all_of(r.words.begin(), r.words.begin() + 4, constant)) continue;
+            auto& w = r.words;
+            if (!w[0].value || (w[0].value & 3) || w[1].value || w[2].value != entry.program_table_bytes ||
+                r.formatted || r.min_bytes > entry.program_table_bytes) return reject(&Stats::descriptor);
+            const auto address = vs.Address() + w[0].value;
+            if (address > limit - entry.program_table_bytes) return reject(&Stats::address);
+            w[0].value = std::uint32_t(address);
+            w[1].value = std::uint32_t(address >> 32);
+            ++tables;
+        }
+        if (tables != 1) return reject(&Stats::descriptor);
+        bindings = relocated_table;
+    } else if (entry.program_relative) {
+        const bool rooted = users == 2;
+        if ((users && !rooted) || bindings.size() != (rooted ? 2 : 1) || !draw ||
+            draw->indices || draw->indirect_args_address || draw->state.primitive != 4 ||
+            draw->state.index_offset || draw->count != 3 || entry.fetch ||
+            entry.fetch_begin != bindings.size() || !vs.Address()) return reject(&Stats::shape);
+        if (rooted) {
+            const auto& root = bindings[1].resource;
+            if (root.kind != Resource::RootMemory || root.word_count != 2 || root.dynamic || root.formatted ||
+                root.words[0] != direct::ResourceWord{direct::WordSource::UserSGPR, 0} ||
+                root.words[1] != direct::ResourceWord{direct::WordSource::UserSGPR, 1})
+                return reject(&Stats::descriptor);
+        }
+        std::ranges::copy(bindings, relocated.emplace().begin());
+        auto& table = (*relocated)[0].resource;
+        auto& w = table.words;
+        const auto constant = [](auto x) { return direct::ResourceWord{direct::WordSource::Constant, x}; };
+        if (table.kind != Resource::Buffer || table.word_count != 4 || table.min_bytes != 16 ||
+            !table.dynamic || table.formatted || w[0].source != direct::WordSource::Constant ||
+            !w[0].value || (w[0].value & 3) || w[1] != constant(0u) || w[2] != constant(48u) ||
+            w[3] != constant(0x2000c004u)) return reject(&Stats::descriptor);
+        const auto address = vs.Address() + w[0].value;
+        if (address > limit - 48) return reject(&Stats::address);
+        w[0].value = std::uint32_t(address);
+        w[1].value = std::uint32_t(address >> 32);
+        bindings = std::span(*relocated).first(bindings.size());
+    }
+    static const bool pad_short = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_PAD_SHORT");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    auto plan = direct::ResolveBindings(bindings, vs.UserData().first(users), reader,
+                                       {.liverpool_raw_buffers = liverpool_raw_buffers,
+                                        .pad_short_buffers = pad_short});
     if (!plan || plan.resources.size() != entry.bindings.size()) {
         Reason reason = &Stats::binding;
         switch (plan.error) {
         case Error::BadBuffer: reason = &Stats::descriptor; break;
-        case Error::ShortRange: reason = &Stats::short_range; break;
+        case Error::ShortRange: {
+            reason = &Stats::short_range;
+            if (trace) {
+                // Shape only: which check, sizes and format, never contents.
+                const auto info = direct::LastShortRange();
+                const auto index = plan.error_resource;
+                const auto& r = index < entry.bindings.size() ? entry.bindings[index].resource
+                                                              : direct::Resource{};
+                const std::array<std::uint32_t, 8> key{vs.Resources1(), index, info.site, info.need, info.have,
+                    info.stride, std::uint32_t(info.formatted) | (std::uint32_t(r.dynamic) << 1),
+                    std::uint32_t(r.kind)};
+                static std::mutex mutex;
+                static std::vector<std::array<std::uint32_t, 8>> seen;
+                std::lock_guard lock(mutex);
+                if (seen.size() < 64 && std::ranges::find(seen, key) == seen.end()) {
+                    seen.push_back(key);
+                    std::fprintf(stderr, "[armgt-direct-vs-short] vs=%x binding=%u site=%u need=%u have=%u "
+                                 "stride=%u formatted=%u dynamic=%u kind=%u words=%u\n", key[0], key[1], key[2],
+                                 key[3], key[4], key[5], key[6] & 1u, key[6] >> 1, key[7], r.word_count);
+                }
+            }
+            break;
+        }
         case Error::BadAddress: case Error::Misaligned: case Error::Overflow:
             reason = &Stats::address;
             if (trace) {
@@ -349,7 +522,7 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
     }
     for (const auto& c : entry.buffer_controls) {
         const auto& live = plan.resources[c.resource];
-        if (c.explicit_float4 ? !direct::air::vertex::MatchesExplicitFloat4(c.control, live)
+        if (c.explicit_float4 ? !direct::air::vertex::MatchesExplicitFloat4(c.control, live, c.explicit_bytes)
                               : !direct::air::vertex::MatchesFormatted(c.control, live))
             return reject(&Stats::typed, c.resource);
         if (c.required_flags) {
@@ -409,9 +582,53 @@ std::optional<DirectVertexUpload> CaptureDirectVertex(
             upload.bytes.resize(total);
             continue;
         }
-        if (!x.buffer || x.dummy || !x.byte_length) return reject(&Stats::dummy, i);
+        if (!x.buffer || ((x.dummy || !x.byte_length) && !x.short_padded)) return reject(&Stats::dummy, i);
         if (x.byte_length != x.buffer->byte_length) return reject(&Stats::clipped, i);
-        if (!safe({x.address, x.byte_length})) return reject(&Stats::pending, i);
+        if (entry.output.layer && entry.layer_load && entry.layer_load->resource == i) {
+            // S_BUFFER_LOAD_DWORD can source POS1.Z from the same V# as
+            // the transform. Pin the statically proven prefix, not a mutable
+            // UMA view or just a second copy of the layer word.
+            const auto& source = entry.bindings[i].resource;
+            const auto row = std::ranges::find_if(rows, [i](const auto& r) { return r.descriptor_binding == i; });
+            const auto bytes = source.min_bytes;
+            total = align(total);
+            if (source.dynamic || source.formatted || source.word_count != 4 || !bytes ||
+                bytes > x.byte_length || bytes > Upload::kPerBinding || total > Upload::kPerDraw - bytes ||
+                row == rows.end() || upload.slices[row - rows.begin()].length)
+                return reject(&Stats::shape, i);
+            upload.bytes.resize(total + bytes);
+            if (!copy(x.address, std::span(upload.bytes).subspan(total, bytes))) return reject(fault, i);
+            upload.slices[row - rows.begin()] = {total, std::size_t(bytes)};
+            total += bytes;
+        } else if (x.short_padded) {
+            // The guest range ends before the shader's proven read prefix.
+            // Reads past it return zero on GCN, so bind an immutable copy
+            // zero-filled to that prefix, never the adjacent guest memory.
+            const auto row = std::ranges::find_if(rows, [i](const auto& r) { return r.descriptor_binding == i; });
+            const std::size_t bytes = (x.provenance.min_bytes + 3u) & ~std::size_t{3};
+            total = align(total);
+            if (row == rows.end() || upload.slices[row - rows.begin()].length || x.byte_length >= bytes ||
+                bytes > Upload::kPerBinding || total > Upload::kPerDraw - bytes)
+                return reject(&Stats::short_range, i);
+            upload.bytes.resize(total + bytes);
+            if (x.byte_length && !copy(x.address, std::span(upload.bytes).subspan(total, x.byte_length)))
+                return reject(fault, i);
+            upload.slices[row - rows.begin()] = {total, bytes};
+            total += bytes;
+            if (trace) ++trace->padded;
+        } else {
+            const GuestMemoryRange vrange{x.address, x.byte_length};
+            if constexpr (!std::is_same_v<GpuReady, std::nullptr_t>) {
+                if (!upload.Stable(memory.map)) return reject(&Stats::stale, i);
+                if (!memory.map.HasUniqueBacking(vrange)) return reject(&Stats::backing, i);
+                if (memory.map.IsSubresourceGpuWritten(vrange.address, vrange.size)) return reject(&Stats::gpu, i);
+                if (!gpu_ready(vrange)) return reject(&Stats::pending, i);
+                upload.reads.push_back(vrange);
+                if (!upload.Stable(memory.map)) return reject(&Stats::stale, i);
+            } else if (!safe(vrange)) {
+                return reject(&Stats::pending, i);
+            }
+        }
     }
     if (entry.requires_selector_guard) {
         // The shader indexes this attribute with the unmodified Metal vertex ID.

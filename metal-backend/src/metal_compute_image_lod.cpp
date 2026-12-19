@@ -98,6 +98,8 @@ bool MetalComputeImageCoverage::Covers(const MetalGuestComputeDispatch& dispatch
     if (dispatch.indirect_args_address || dispatch.workgroup_size != group_size ||
         dispatch.group_start != std::array<std::uint32_t, 3>{} ||
         dispatch.partial_workgroup_size != std::array<std::uint32_t, 3>{}) return false;
+    if (bounded_loop_word && (*bounded_loop_word >= flat.size() || flat[*bounded_loop_word] > 65535u))
+        return false;
     if (single_workgroup_only && dispatch.group_count != std::array<std::uint32_t, 3>{1, 1, 1}) return false;
     if (dimensions == 2 && (extent[2] != 1 || dispatch.group_count[2] != 1)) return false;
     if (z_loop_exclusive_bound && (dimensions != 3 || dispatch.group_count[2] != 1)) return false;

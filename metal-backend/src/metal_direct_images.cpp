@@ -2,12 +2,14 @@
 #include "metal_direct_cube.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 
 namespace armgt {
 namespace {
@@ -71,7 +73,16 @@ bool MatchesInactive(const Resolved& r, Inactive profile) {
     if (r.provenance.kind != R::Image || r.provenance.word_count != 8 || r.word_count != 8 ||
         r.dummy || r.provenance.dynamic || r.provenance.formatted || r.provenance.min_bytes)
         return false;
-    if (profile == Inactive::EmptyDescriptor) return r.words == std::array<U,8>{};
+    // An all-zero T#, any T# whose TYPE lacks bit 3 (types 0-7 are not image
+    // resources), and an image T# with base address 0 or DATA_FORMAT 0
+    // (invalid) all read as zero. shadGT binds its null image in each case.
+    // The live words are still checked again at every draw.
+    if (profile == Inactive::EmptyDescriptor) {
+        const bool typed = r.words[3] & 0x80000000u;
+        const bool no_address = !r.words[0] && !(r.words[1] & 0xffu);
+        const bool no_format = !((r.words[1] >> 20) & 63u);
+        return !typed || no_address || no_format;
+    }
     // NullShaderImage rejects a depth comparison on R8_UNORM. Retain the
     // existing 2D comparison profile. For feedback also require tile 8,
     // min LOD 0 and base/last level 0.
@@ -272,7 +283,7 @@ bool TransparentBorder(const Requirement& req) {
 
 struct Usage {
     bool used{}, comparison{}, ordinary{}, array{}, status{}, lod_warning{};
-    bool integer{}, volume{}, cube{}, sparse_compare{}, live_sampler{}, pixel_array{};
+    bool integer{}, volume{}, cube{}, sparse_compare{}, live_sampler{}, pixel_array{}, pixel_single{};
     const char* pixel_rejection{};
     bool plain_cube_samples{true};
     std::uint16_t sampler_mask{};
@@ -409,6 +420,9 @@ bool ValidSample(const std::array<U, 4>& words, const Usage& usage, bool repeat,
     if (words[0] & (1u << 15)) {
         if (usage.pixel_rejection) return reject(usage.pixel_rejection);
         const U clamp = words[0] & 0xfffu;
+        if (usage.pixel_single && (words[0] != ((1u << 15) | 2u | (2u << 3)) ||
+                                   words[2] != (1u << 24) || words[3]))
+            return reject("pixel-single");
         if (usage.pixel_array) {
             static const bool enabled = [] {
                 const auto* v = std::getenv("ARMGT_DIRECT_PIXEL_ARRAY");
@@ -447,7 +461,7 @@ bool ValidSample(const std::array<U, 4>& words, const Usage& usage, bool repeat,
     return true;
 }
 
-bool Gather(const direct::FragmentInfo& fragment, std::vector<Usage>& usages) {
+bool Gather(const direct::FragmentInfo& fragment, std::span<Usage> usages) {
     const auto& bindings = fragment.bindings;
     for (const auto& use : fragment.images) {
         if (use.resource >= bindings.size()) return false;
@@ -505,6 +519,10 @@ bool Gather(const direct::FragmentInfo& fragment, std::vector<Usage>& usages) {
             i.opcode == 39 && i.dmask == 15 && !i.da && !i.tfe)
             s.pixel_array = true;
         else if (b.image->kind != Kind::D2 || b.image->scalar != Scalar::Float) s.pixel_rejection = "pixel-view";
+        // A D2 T# ignores an encoded layer. Only the single-channel,
+        // nearest pixel tap below has a verified non-array specialization.
+        else if (i.da && !i.tfe && !i.lwe && !i.comparison && !i.offset &&
+                 i.opcode == 32 && i.dmask == 1) s.pixel_single = true;
         else if (i.da || i.tfe) s.pixel_rejection = "pixel-flags";
         else if (i.opcode != 32 && i.opcode != 39 && i.opcode != 48) s.pixel_rejection = "pixel-op";
         s.comparison |= i.comparison;
@@ -551,10 +569,11 @@ bool MetalDirectPixelRepeatEligible(const direct::FragmentInfo& info) noexcept {
 
 bool MetalDirectPixelRepeat(const direct::FragmentInfo& info, std::span<const U> users) noexcept {
     if (!MetalDirectPixelRepeatEligible(info) || users.size() < 12) return false;
-    // A one-level 2D RG11B10 view. The image plan separately verifies the
+    // Repeat works in texel coordinates before the format swizzle, including
+    // single-channel R32F reductions. The image plan separately verifies the
     // complete descriptor including dimensions, backing, swizzle and layout.
     const auto format = (users[1] >> 20) & 63u;
-    if ((format != 6 && format != 7) || ((users[1] >> 26) & 15u) != 7 ||
+    if ((format != 4 && format != 6 && format != 7) || ((users[1] >> 26) & 15u) != 7 ||
         (users[3] >> 28) != 9 || ((users[3] >> 12) & 15u) != ((users[3] >> 16) & 15u)) return false;
     return users[8] == (1u << 15) && !(users[9] & 0xfffu) &&
            users[10] == (1u << 24) && !users[11];
@@ -591,7 +610,7 @@ const char* MetalDirectImageRequirement::ColorPrtRejection() const noexcept {
         return "prt-format";
     if ((words[3] >> 28) != 9 || ((words[3] >> 20) & 31) != 16) return "prt-tile";
     const U base_level = (words[3] >> 12) & 15;
-    if ((base_level != 0 && base_level != 2) || ((words[1] >> 8) & 4095) ||
+    if (base_level > 2 || ((words[1] >> 8) & 4095) ||
         (words[4] & 8191) || (words[5] & 0x03ffffffu)) return "prt-base";
     // Re-derive the precise compressed tile and all tail-mip extents. No
     // callback or guest memory lookup while borrowing the decoder result.
@@ -602,7 +621,7 @@ const char* MetalDirectImageRequirement::ColorPrtRejection() const noexcept {
         image->layers != 1 || image->guest_first_layer || image->sample_count != 1 ||
         image->min_lod_fixed || image->swizzle != native.swizzle || image->mips.size() != native.levels ||
         image->mips.front().width != native.width || image->mips.front().height != native.height) return "prt-decode";
-    // Mip-2 BC7 views keep offsets relative to the parent T#. Staging
+    // Mip-1 and mip-2 BC7 views keep offsets relative to the parent T#. Staging
     // still proves the entire backing; only the selected tail is sampled.
     std::uint64_t bytes = image->mips.front().guest_offset;
     if (bytes >= guest_bytes || (base_level == 0) != (bytes == 0)) return "prt-tail";
@@ -667,15 +686,25 @@ std::optional<MetalDirectImagePlan> MakeMetalDirectImagePlan(
     const auto n = fragment.bindings.size();
     if (fragment.failure != direct::Failure::None || !bound || n > direct::kMaxBindingResources ||
         n != bound.resources.size() || bound.flat_words.size() != direct::BindingDwords(n)) return reject("plan");
-    std::vector<Usage> usages(n);
+    std::array<Usage, direct::kMaxBindingResources> usage_buf{};
+    std::span<Usage> usages(usage_buf.data(), n);
     if (!Gather(fragment, usages)) return reject("usage");
     if (fragment.repeat_pixels && !MetalDirectPixelRepeat(fragment, bound.flat_words))
         return reject("pixel-repeat-state");
     std::bitset<128> textures;
     std::bitset<16> samplers;
-    std::uint16_t pixel_borders{}, pixel_arrays{};
+    std::uint16_t pixel_borders{}, pixel_arrays{}, pixel_singles{};
     MetalDirectImagePlan plan;
     plan.resource_count = static_cast<U>(n);
+    const auto img_n = fragment.images.size();
+    plan.resources.reserve(n);
+    plan.provenance.reserve(n);
+    plan.images.reserve(img_n);
+    plan.requirements.reserve(img_n);
+    plan.paired_samplers.reserve(img_n);
+    const auto smp_cap = std::min<std::size_t>(n, 8);
+    plan.samplers.reserve(smp_cap);
+    plan.sampler_words.reserve(smp_cap);
     for (U idx = 0; idx < n; ++idx) {
         const auto& b = fragment.bindings[idx];
         const auto& source = b.resource;
@@ -711,7 +740,8 @@ std::optional<MetalDirectImagePlan> MakeMetalDirectImagePlan(
                 if (rejection) TraceMismatch(b, resolved, usage);
                 return reject(req->native.kind != b.image->kind ? "kind" : "scalar");
             }
-            if (fragment.repeat_pixels && (req->native.format != Format::Rg11b10Float ||
+            if (fragment.repeat_pixels && ((req->native.format != Format::Rg11b10Float &&
+                req->native.format != Format::R32Float) ||
                 req->native.levels != 1 || req->native.layers != 1 || req->prt))
                 return reject("pixel-repeat-view");
             if (req->native.kind == Kind::CubeArray && !usage.array && !usage.plain_cube_samples)
@@ -752,6 +782,8 @@ std::optional<MetalDirectImagePlan> MakeMetalDirectImagePlan(
                 if (rejection) TraceSamplerPair(fragment, bound, idx, issue);
                 return reject("sampler-shape");
             }
+            if (usage.pixel_single && (words[0] & (1u << 15)))
+                pixel_singles |= static_cast<std::uint16_t>(1u << b.slot);
             if (usage.pixel_array && (words[0] & (1u << 15)))
                 pixel_arrays |= static_cast<std::uint16_t>(1u << b.slot);
             if ((words[0] & (1u << 15)) && (words[0] & 7u) == 6)
@@ -770,9 +802,13 @@ std::optional<MetalDirectImagePlan> MakeMetalDirectImagePlan(
                                   0, idx, b.slot, std::nullopt, 1});
         plan.provenance.push_back(source);
     }
-    if (pixel_borders || pixel_arrays) {
+    if (pixel_borders || pixel_arrays || pixel_singles) {
         for (std::size_t i=0; i<plan.requirements.size(); ++i) {
             const auto& view = plan.requirements[i].native;
+            if ((plan.paired_samplers[i] & pixel_singles) &&
+                (view.kind != Kind::D2 || view.format != Format::R32Float ||
+                 view.layers != 1 || view.levels != 1 || view.samples != 1))
+                return reject("pixel-single-view");
             if ((plan.paired_samplers[i] & pixel_arrays) && view.kind == Kind::D2Array &&
                 (view.format != Format::Rg11b10Float || view.levels != 1 || view.layers > 6))
                 return reject("pixel-array-view");
@@ -812,6 +848,38 @@ bool MetalDirectImagePlan::Matches(const direct::BindingPlan& bound, const Metal
             if (sampler >= sampler_words.size()) return false;
             const auto& expected = sampler_words[sampler++];
             if (!std::equal(expected.begin(), expected.end(), words.begin())) return false;
+        } else return false;
+    }
+    return image == requirements.size() && sampler == sampler_words.size();
+}
+
+bool MetalDirectImagePlan::MatchesCached(const direct::BindingPlan& bound, const MetalDirectStatusProof& proof) const {
+    if (!bound || bound.resources.size() != resource_count ||
+        bound.flat_words.size() != direct::BindingDwords(resource_count) ||
+        resources.size() != provenance.size() || images.size() != requirements.size() ||
+        samplers.size() != sampler_words.size()) return false;
+    std::size_t image = 0, sampler = 0;
+    for (const auto& item : omitted) {
+        if (item.index >= bound.resources.size()) return false;
+        const auto& r = bound.resources[item.index];
+        if (r.dummy || r.slot != item.slot || r.words != item.words ||
+            (item.source.kind == R::Image && !MatchesInactive(r, item.inactive))) return false;
+    }
+    for (std::size_t n = 0; n < resources.size(); ++n) {
+        const auto& row = resources[n];
+        if (row.descriptor_binding >= bound.resources.size()) return false;
+        const auto& r = bound.resources[row.descriptor_binding];
+        if (r.dummy || r.slot != row.metal_index) return false;
+        const auto& words = r.words;
+        if (row.kind == BindingKind::Texture) {
+            if (image >= requirements.size()) return false;
+            const auto& req = requirements[image++];
+            if (std::memcmp(words.data(), req.words.data(), sizeof(req.words)) != 0 ||
+                ((req.status || req.prt) && !Prove(req, proof))) return false;
+        } else if (row.kind == BindingKind::Sampler) {
+            if (sampler >= sampler_words.size()) return false;
+            const auto& expected = sampler_words[sampler++];
+            if (std::memcmp(expected.data(), words.data(), sizeof(expected)) != 0) return false;
         } else return false;
     }
     return image == requirements.size() && sampler == sampler_words.size();

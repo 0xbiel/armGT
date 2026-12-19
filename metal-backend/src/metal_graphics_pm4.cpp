@@ -29,6 +29,7 @@ constexpr std::uint32_t kBlendAlpha = 0xa108;
 constexpr std::uint32_t kDepthShaderControl = 0xa203;
 constexpr std::uint32_t kClipperControl = 0xa204;
 constexpr std::uint32_t kVsOutputControl = 0xa207;
+constexpr std::uint32_t kUserClipPlaneData = 0x285bc / sizeof(std::uint32_t);
 constexpr std::uint32_t kInstanceStepRate0 = 0xa2a8;
 constexpr std::uint32_t kInstanceStepRate1 = 0xa2a9;
 constexpr std::uint32_t kAaConfig = 0xa2f8;
@@ -227,6 +228,12 @@ void SetRegister(MetalGraphicsState& state, std::array<std::uint32_t, 0x50>& com
         return;
     }
 
+    if (address >= kUserClipPlaneData && address - kUserClipPlaneData < state.user_clip_plane_words.size()) {
+        const auto offset = address - kUserClipPlaneData;
+        state.user_clip_plane_words[offset] = value;
+        state.user_clip_plane_written |= 1u << offset;
+        return;
+    }
     if (address >= kViewportXScale && address < kViewportXScale + 6) state.viewport.programmed = true;
     auto& shaders = state.shaders;
     if (address >= kPsInputs && address < kPsInputs + shaders.ps_inputs.size()) {

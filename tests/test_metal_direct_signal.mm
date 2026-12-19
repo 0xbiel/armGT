@@ -100,11 +100,12 @@ void Test(id<MTLDevice> device) {
 
     auto group = dispatch_group_create();
     const auto sample = [&](id<MTLTexture> t, unsigned frame, unsigned total, unsigned active, unsigned lit,
-                            unsigned nonfinite = 0, unsigned varied = 0) {
+                            unsigned nonfinite = 0, unsigned varied = 0, unsigned bright = 0, unsigned cyan = 0) {
         dispatch_group_enter(group);
         const bool scheduled = signal.Encode(cmd, t, frame, ^(DirectSignalCounts result) {
             ARMGT_CHECK(result.samples == total && result.nonblack == active && result.lit == lit);
             ARMGT_CHECK(result.nonfinite == nonfinite && result.varied == varied);
+            ARMGT_CHECK(result.bright == bright && result.cyan == cyan);
             dispatch_group_leave(group);
         });
         ARMGT_CHECK(scheduled);
@@ -146,6 +147,10 @@ void Test(id<MTLDevice> device) {
     Clear(cmd, hdr, MTLClearColorMake(0.125, 0, 0, 1));
     sample(hdr, 600, grid, grid, grid);
 
+    Clear(cmd, hdr, MTLClearColorMake(1, 16, 4, 1));
+    sample(hdr, 720, grid, grid, grid, 0, 0, grid, grid);
+    Clear(cmd, hdr, MTLClearColorMake(2, 16, 4, 1));
+    sample(hdr, 840, grid, grid, grid, 0, 0, grid, 0);
     auto control = Texture(device, 1, 1, MTLPixelFormatR8Unorm);
     Clear(cmd, control, MTLClearColorMake(1, 0, 0, 1));
     sample(control, 1, 1, 1, 1);

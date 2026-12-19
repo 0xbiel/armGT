@@ -345,7 +345,8 @@ Words Fetch(Builder& out, const Texture& t, const Coordinate& c, const ImageInst
             else call.Add(offsetType, "zeroinitializer");
         }
         const bool explicitLevel = !Is1D(k) &&
-            (i.opcode == SampleL || i.opcode == SampleLZ || i.opcode == SampleCLZ);
+            (i.opcode == SampleL || i.opcode == SampleLZ || i.opcode == SampleCLZ ||
+             SparseDepthStatus(i,t.binding));
         call.Add("i1", explicitLevel ? "true" : "false");
         if (i.opcode == SampleL) call.Add("float", AsFloat(out, a.back()));
         else call.Add("float", kZero);

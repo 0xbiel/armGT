@@ -131,6 +131,32 @@ void Validate(const Code& c, const FragmentState& s, bool expected, int line, bo
     CHECK(a.ir.find("threadgroup_barrier") == std::string::npos);
 }
 
+void repeated_alpha() {
+    // First reject uncovered quads, store two private values, and then
+    // refine the same alpha mask. Only surviving quads can read them.
+    constexpr U update = 0x80000000u | (21u << 23) | (2u << 16) | 126u;
+    constexpr U next = 0x80000000u | (21u << 23) | (2u << 16) | 2u;
+    constexpr U whole = 0xbefe0a02u, clear = 0xbefe0480u, kill = 0xbf840000u;
+    auto c = sample();
+    c.insert(c.begin() + R1, {next, kill, whole, high, high_src, low, scale});
+    c.insert(c.begin() + Hi, {update, kill, whole});
+    const auto exit = c.size();
+    for (U i = 0; i < exit; ++i)
+        if (c[i] == kill) c[i] |= U(exit - i - 1);
+    c.insert(c.end(), {clear, 0xf8001800u, 0u, end});
+    for (bool deferred : {false, true}) {
+        auto s = state();
+        s.deferred_merges = deferred;
+        Validate(c, s, true, __LINE__);
+        auto bad = c;
+        bad[W0 + 3] |= 256u;
+        Validate(bad, s, false, __LINE__); // row zero was never initialized
+        bad = c;
+        bad[R1 + 3] = update;
+        Validate(bad, s, false, __LINE__); // re-enable a rejected quad
+    }
+}
+
 void masked_quad_broadcast() {
     const tests::MaskedQuadFixture base;
     for (bool deferred : {false,true}) {
@@ -330,6 +356,12 @@ void interpolated_broadcast() {
         }
     };
     check(f,true,__LINE__);
+    {
+        auto gap=f;
+        gap.pixel[f.first-1]+=1;
+        gap.pixel.insert(gap.pixel.begin()+f.first, nop);
+        check(gap,true,__LINE__);                // Straight-line instruction between guard and first broadcast.
+    }
     const auto reject=[&](U at, U word, int line) {
         auto bad=f;
         CHECK(bad.pixel[at]!=word);
@@ -571,10 +603,67 @@ void mutations() {
     overwrite[R0args] = addr | (addr << 24);
     overwrite[UseZero] = move(19, 256 + addr);
     Validate(overwrite, s, true, __LINE__);
+    // A second unscaled lane counter may be entirely dead. Reject
+    // either a leaking read before overwrite or read-modify-write.
+    auto dead = c;
+    constexpr U temp = 15;
+    dead.insert(dead.begin() + BeforeStores, {
+        high ^ addr ^ temp, high_src, low ^ ((addr ^ temp) * ((1u<<17) | (1u<<9))),
+        nop, move(temp, 128)});
+    Validate(dead, s, true, __LINE__);
+    auto leak = dead;
+    leak[BeforeStores + 3] = move(12, 256 + temp);
+    Validate(leak, s, false, __LINE__);
+    dead[BeforeStores + 4] = move(temp, 256 + temp);
+    Validate(dead, s, false, __LINE__);
     auto cross = c;
     cross.insert(cross.begin() + R1, {pair(126, 193), high, high_src, low, scale});
     cross.insert(cross.begin() + Hi, pair(126, 128));
     Validate(cross, s, false, __LINE__);
+}
+
+void wait_under_restored_coverage() {
+    // R1 issues only inside the restricted arm. The following R0 still
+    // retires R1 at LGKM=1 because it issues under the parent mask.
+    auto c=sample();
+    c.insert(c.begin()+R0,{pair(126,2),high,high_src,low,scale});
+    c.insert(c.begin()+R1,{0xbe822400u,branch(8,6),high,high_src,low,scale});
+    Validate(c,state(),true,__LINE__);
+    auto bad=c;
+    bad[R0+6]=pair(126,4);
+    Validate(bad,state(),false,__LINE__);
+    bad=c;
+    bad.insert(bad.begin()+R0+6,0xbe820380u);
+    Validate(bad,state(),false,__LINE__);
+    bad=c;
+    bad[WaitOne+11]=wait(2);
+    Validate(bad,state(),false,__LINE__);
+
+    // This back edge is reached only after all previous LDS reads have
+    // retired. Its presence cannot invalidate the earlier saved mask.
+    auto loop=c;
+    loop.insert(loop.begin()+Export+11,branch(5,Entry-(Export+12)));
+    Validate(loop,state(),true,__LINE__);
+}
+
+void reused_address_in_one_arm() {
+    // Outer inactive lanes retain the first address, inner true lanes
+    // replace a live value with a second private address. Only the inner
+    // false lanes may read the live value in the complementary arm.
+    constexpr U cmpx = 0x7c000000u | (20u << 17) | (12u << 9) | 242u;
+    constexpr U save = 0xbe822400u;
+    constexpr U other = 0x80000000u | (21u << 23) | (126u << 16) | (126u << 8) | 2u;
+    auto c=sample();
+    c.insert(c.begin()+Export, {
+        cmpx, move(addr,242), save, branch(8,6), high, high_src, low, scale,
+        store, addr | (12u << 8), other, branch(8,1), move(19,256 + addr),
+        pair(126,2), wait(0)});
+    Validate(c,state(),true,__LINE__,true);
+    for (auto k : {1u,10u}) {
+        auto bad=c;
+        bad[Export+k]=nop;
+        Validate(bad,state(),false,__LINE__,true);
+    }
 }
 
 void complementary_writes() {
@@ -666,6 +755,63 @@ void coverage() {
     Validate(after, s, true, __LINE__, true);
 }
 
+void array_compare_layer() {
+    auto s = state();
+    s.user_sgprs = 12;
+    s.resolve_image = [](const Resource&, bool cmp, bool array) -> std::optional<ImageView> {
+        if (!cmp || !array) return std::nullopt;
+        return ImageView{ImageKind::D2Array, ImageScalar::Depth};
+    };
+    constexpr U cmpx = 0x7c000000u | (20u << 17) | (12u << 9) | 242u;
+    constexpr U args = (2u << 21) | (8u << 8);
+    auto c = sample();
+    c[Output] = (result & 0xffffffu) | (8u << 24);
+    c.insert(c.begin() + Export, {move(11,242), move(15,242), move(16,242), cmpx, move(addr,128),
+                                  0xf0a04101u, args | (addr-3), 0xbf8c0000u});
+    // Inactive helper lanes retain an old address in the discrete layer.
+    const auto m = CompileFragment(c,s);
+    CHECK(m && air::Build(c,s) && !m.approximate);
+    CHECK(m.msl.find(".sample_compare(") != std::string::npos);
+    CHECK(m.msl.find("level(0.0f)") == std::string::npos);
+    for (U coord : {1u,2u}) {
+        auto bad = c;
+        bad[Export+6] = args | (addr-coord); // continuous X or Y still matters
+        Validate(bad,s,false,__LINE__,true);
+    }
+    c[Export+4] = nop; // the active lane must write its layer
+    Validate(c,s,false,__LINE__,true);
+}
+
+void fixed_sparse_compare() {
+    // The inactive lane retains a private LDS address in the x coordinate.
+    // A normalized, non-mipped comparison must preserve TFE/LWE residency.
+    auto s = state();
+    s.user_sgprs = 12;
+    s.resolve_image = [](const Resource&, bool cmp, bool array) -> std::optional<ImageView> {
+        if (!cmp || array) return std::nullopt;
+        return ImageView{ImageKind::D2, ImageScalar::Depth, false, true};
+    };
+    constexpr auto literal = [](U d) { return 0xbe8003ffu | (d << 16); };
+    constexpr U cmpx = 0x7c000000u | (20u << 17) | (12u << 9) | 242u;
+    auto c = sample();
+    c[Output] = 8u | (9u << 8) | (18u << 16) | (19u << 24);
+    c.insert(c.begin() + Export, {
+        literal(8), 0x3036u, literal(9), 0xfff000u, literal(10), 0x02500000u, literal(11), 0x80000000u,
+        move(15, 242), cmpx, move(addr,242), move(6,128),
+        0xf0a30101u, (2u<<21) | (5u<<8) | 13u, 0xbf8c0000u,
+        (27u<<25) | (7u<<17) | (6u<<9) | 129u,
+        0x7c000000u | (197u<<17) | (7u<<9) | 128u,
+        0xd0000000u | (256u<<17) | 8u, 261u | (240u<<9) | (106u<<18),
+        0xd0000000u | (256u<<17) | 9u, 128u | (242u<<9) | (106u<<18)});
+    Validate(c,s,true,__LINE__,true);
+    for (U index : {1u,3u,5u,7u,10u}) {
+        auto bad = c;
+        if (index == 10) bad[Export+index] = nop;
+        else bad[Export+index] ^= 1u;
+        Validate(bad,s,false,__LINE__,true);
+    }
+}
+
 void fixed_array_sample() {
     // A per-pixel CMPX overwrites X or Y only in participating lanes.
     // Inactive lanes retain the erased LDS address. They cannot contribute
@@ -738,7 +884,38 @@ void fixed_array_sample() {
         other.resolve_image = [](const Resource&, bool, bool) {
             return ImageView{ImageKind::D2, ImageScalar::Float};
         };
-        reject(c, other);
+        reject(c, other); // Border addressing is not proven for the D2 profile.
+        auto plain = c, plain_ref = ref;
+        constexpr U edge = 2u | (2u << 3);
+        plain[Export + 1] = plain_ref[Export + 1] = edge;
+        const auto pm = CompileFragment(plain, other);
+        const auto pa = air::Build(plain, other);
+        CHECK(pm && pa && !pm.approximate && !pa.entries.front().approximate);
+        CHECK(pm.images[0].instruction.da && pm.images[0].instruction.opcode == 32);
+        CHECK(pm.msl == CompileFragment(plain_ref, other).msl && pa.ir == air::Build(plain_ref, other).ir);
+        for (auto [at, bit] : {std::pair{1u, 9u}, {3u, 0u}, {5u, 26u}, {5u, 20u}, {11u, 0u}}) {
+            auto invalid = plain;
+            invalid[Export + at] ^= 1u << bit;
+            reject(invalid, other);
+        }
+        auto cube = s;
+        cube.resolve_image = [](const Resource&, bool, bool) {
+            return ImageView{ImageKind::CubeArray, ImageScalar::Float};
+        };
+        const auto cm = CompileFragment(plain, cube);
+        const auto ca = air::Build(plain, cube);
+        CHECK(cm && ca && !cm.approximate && !ca.entries.front().approximate);
+        CHECK(cm.msl == CompileFragment(plain_ref, cube).msl && ca.ir == air::Build(plain_ref, cube).ir);
+        CHECK(ca.ir.find("@armgt_image_direction") != std::string::npos);
+        reject(c, cube); // border addressing
+        for (auto [at, bit] : {std::pair{1u, 9u}, {3u, 0u}, {5u, 26u}, {5u, 20u}, {11u, 0u}}) {
+            auto invalid = plain;
+            invalid[Export + at] ^= 1u << bit;
+            reject(invalid, cube);
+        }
+        plain[Export + 10] = nop;
+        reject(plain, other);
+        reject(plain, cube);
     }
 }
 
@@ -785,11 +962,16 @@ void wave_equivalence() {
 
 int main() {
     quad_broadcast();
+    repeated_alpha();
     masked_quad_broadcast();
     interpolated_broadcast();
     mutations();
     complementary_writes();
+    reused_address_in_one_arm();
+    wait_under_restored_coverage();
     coverage();
+    array_compare_layer();
+    fixed_sparse_compare();
     fixed_array_sample();
     wave_equivalence();
     std::puts("Lane spill safety checks and 229376 synthetic row comparisons passed");

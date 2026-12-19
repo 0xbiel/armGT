@@ -30,19 +30,22 @@ struct DirectPipelineKey {
     std::uintptr_t device{};
     MetalRasterColorLayout colors{};
     MTLPixelFormat depth{};
+    MTLPrimitiveTopologyClass topology{MTLPrimitiveTopologyClassTriangle};
     bool stencil{}, flip{}, air{}, layer{}, vertex_air{}, rg_zero_alpha{};
     std::uint32_t varyings{}, outputs{}, raster_samples{1};
     auto operator<=>(const DirectPipelineKey&) const = default;
 
     static std::optional<DirectPipelineKey> Make(std::span<const std::uint32_t> vs,
         const MetalDirectFragment& ps, const MetalRasterColorLayout& colors,
-        MTLPixelFormat depth, bool stencil, bool flip, const MetalDirectAir* native_vertex = nullptr) {
+        MTLPixelFormat depth, bool stencil, bool flip, const MetalDirectAir* native_vertex = nullptr,
+        MTLPrimitiveTopologyClass topology = MTLPrimitiveTopologyClassTriangle) {
         if (vs.empty() != bool(native_vertex) || vs.size_bytes() > UINT32_MAX ||
-            !ps.Valid() || !ps.link ||
+            !ps.Valid() || !ps.link || (!native_vertex && ps.link->io.first_vertex_param) ||
             (native_vertex && !DirectVertexMatches(*native_vertex,ps,flip))) return {};
         DirectPipelineKey key;
         key.colors = colors;
         key.depth = depth;
+        key.topology = topology;
         key.stencil = stencil;
         key.flip = flip;
         key.vertex_air = native_vertex != nullptr;
@@ -89,10 +92,9 @@ struct DirectPipelineKey {
 class DirectPipelineCache {
     using Clock = std::chrono::steady_clock;
     using Pool = direct::BuildCache<DirectPipelineKey, MetalRasterPipeline>;
-    // Keep the 256 MiB input cap across both stores. Each successful native
-    // VS pays once. Distinct PSOs always pay the full fragment input, even
-    // when an identical vertex function is already available.
-    static constexpr std::size_t kVertexBytes = 32u << 20;
+    // Keep a 512 MiB input cap across both stores so camera switches do not
+    // evict compiled scene pipelines. Each successful native VS pays once.
+    static constexpr std::size_t kVertexBytes = 64u << 20;
     const bool cache_vertices_ = [] {
         const auto* flag = std::getenv("ARMGT_DIRECT_VERTEX_CACHE");
         return flag && std::strcmp(flag, "1") == 0;
@@ -110,11 +112,11 @@ class DirectPipelineCache {
         return flag && std::strcmp(flag, "1") == 0;
     }();
     using VertexPool = DirectVertexLoad::Pool;
-    VertexPool vertices_{192, kVertexBytes,
+    VertexPool vertices_{512, kVertexBytes,
         recycle_ ? VertexPool::Policy::RecycleIdle : VertexPool::Policy::Reject};
     // A verified draw owns its copy of the pipeline and its Metal objects.
     // Eviction releases only the cache reference, never a live draw or job.
-    Pool pipelines_{768, (256u << 20) - (cache_vertices_ ? kVertexBytes : 0),
+    Pool pipelines_{2048, (512u << 20) - (cache_vertices_ ? kVertexBytes : 0),
         recycle_pipelines_ ? Pool::Policy::RecycleIdle : Pool::Policy::Reject};
     MetalFunctionCache functions_;
     std::atomic_size_t declined_{};
@@ -136,9 +138,10 @@ public:
     // in-flight key just because its cost would exceed the unused budget.
     bool CanQueue(id<MTLDevice> device, std::span<const std::uint32_t> vertex, bool flip,
                   const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors,
-                  MTLPixelFormat depth, bool stencil, const MetalDirectAir* native) {
+                  MTLPixelFormat depth, bool stencil, const MetalDirectAir* native,
+                  MTLPrimitiveTopologyClass topology = MTLPrimitiveTopologyClassTriangle) {
         if ((!recycle_ && !recycle_pipelines_) || pipelines_.CanAdmit(Charge(vertex, fragment, native))) return true;
-        auto key = DirectPipelineKey::Make(vertex, fragment, colors, depth, stencil, flip, native);
+        auto key = DirectPipelineKey::Make(vertex, fragment, colors, depth, stencil, flip, native, topology);
         if (key && device) {
             key->device = reinterpret_cast<std::uintptr_t>((__bridge void*)device);
             if (pipelines_.Contains(*key)) return true;
@@ -149,8 +152,9 @@ public:
 
     Pool::Result Get(id<MTLDevice> device, std::span<const std::uint32_t> vertex, bool flip,
                      MetalDirectFragment fragment, const MetalRasterColorLayout& colors,
-                     MTLPixelFormat depth, bool stencil, const MetalDirectAir* native_vertex = nullptr) {
-        auto key = DirectPipelineKey::Make(vertex, fragment, colors, depth, stencil, flip, native_vertex);
+                     MTLPixelFormat depth, bool stencil, const MetalDirectAir* native_vertex = nullptr,
+                     MTLPrimitiveTopologyClass topology = MTLPrimitiveTopologyClassTriangle) {
+        auto key = DirectPipelineKey::Make(vertex, fragment, colors, depth, stencil, flip, native_vertex, topology);
         if (!key || !device) return {};
         key->device = reinterpret_cast<std::uintptr_t>((__bridge void*)device);
         const bool share_vertex = native_vertex && cache_vertices_;
@@ -163,7 +167,8 @@ public:
             const DirectVertexLoad load(vertices_, key->device, key->vertex, native_vertex, fragment_key);
             auto pipeline = MetalRasterPipeline::CreateDirect(device, vertex, flip, std::move(fragment),
                                                                colors, depth, stencil, functions_, error,
-                                                               native_vertex, share_vertex ? &load : nullptr);
+                                                               native_vertex, share_vertex ? &load : nullptr,
+                                                               topology);
             if (TraceDirect()) {
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
                 std::fprintf(stderr, "[armgt-direct-build] ns=%llu us=%lld bytes=%zu ready=%u reason=%.96s\n",
@@ -173,17 +178,29 @@ public:
             }
             return pipeline ? std::make_shared<MetalRasterPipeline>(std::move(*pipeline)) : nullptr;
         });
-        if (!result) return {};
+        // Report each silent rejection once per reason (bounded), so a draw
+        // that stays missing without a decline line can be attributed.
+        const auto silent = [](const char* why, const std::string& detail = {}) -> Pool::Result {
+            if (TraceDirect()) {
+                static std::atomic<unsigned> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 256)
+                    std::fprintf(stderr, "[armgt-direct-silent] reason=%s detail=%.120s\n", why, detail.c_str());
+            }
+            return {};
+        };
+        if (!result) return silent("pipeline");
         // Identical native argument slots do not imply the same SGPR origins.
         // Validate the new plan on every hit, including concurrent joins.
         const auto rows = result->FragmentBindings();
-        if (info ? !DirectBufferShape(*info, rows) : !rows.empty()) return {};
+        if (info ? !DirectBufferShape(*info, rows) : !rows.empty()) return silent("fragment-buffer-shape");
         if (native_vertex) {
             MetalTessellationMslStage expected{};
             std::string error;
-            if (!PrepareMetalDirectVertexStage(*native_vertex, expected, error) ||
-                !DirectVertexShape(expected) ||
-                !SameDirectVertexBindings(result->VertexBindings(),expected.resources)) return {};
+            if (!PrepareMetalDirectVertexStage(*native_vertex, expected, error))
+                return silent("vertex-prepare", error);
+            if (!DirectVertexShape(expected)) return silent("vertex-shape");
+            if (!SameDirectVertexBindings(result->VertexBindings(),expected.resources))
+                return silent("vertex-bindings");
         }
         return result;
     }

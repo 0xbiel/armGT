@@ -34,6 +34,10 @@ struct VertexFetchPlan {
     bool adjust{};
 };
 
+// Bit N means a proved four-word fetch from s[2:3] + 16*N bytes.
+// Does not resolve addresses or permit a draw. Zero on invalid code.
+[[nodiscard]] std::uint64_t FetchDescriptorSlots(std::span<const std::uint32_t> words);
+
 [[nodiscard]] std::optional<VertexFetchPlan> PlanFetch(const VertexFetchState& state, unsigned users,
     unsigned vgprs, unsigned sgprs, unsigned first_slot, std::string& error);
 
@@ -46,7 +50,8 @@ struct VertexFetchPlan {
 [[nodiscard]] constexpr bool ExplicitFloat4Control(std::uint32_t control) noexcept {
     return (control & 0xc7f80fffu) == 0xfacu;
 }
-[[nodiscard]] bool MatchesExplicitFloat4(std::uint32_t control, const ResolvedResource& resource) noexcept;
+[[nodiscard]] bool MatchesExplicitFloat4(std::uint32_t control, const ResolvedResource& resource,
+                                         std::uint32_t width = 16) noexcept;
 [[nodiscard]] bool EmptyFetch(const ResolvedResource& resource) noexcept;
 [[nodiscard]] bool MatchesFetchControl(const VertexAttribute& attribute,
                                        const ResolvedResource& resource) noexcept;

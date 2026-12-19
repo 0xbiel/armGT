@@ -92,7 +92,7 @@ private:
     std::map<Key, Row> rows, early_rows, late_rows;
     std::size_t early_bytes{}, late_bytes{};
     static constexpr std::size_t early_limit = 192u << 10;
-    static constexpr std::size_t late_limit = 256u << 10;
+    static constexpr std::size_t late_limit = 1024u << 10;
 public:
 
     void Capture(const MetalGuestDraw& draw, const MetalGuestShader* vs, const MetalGuestShader* ps,
@@ -119,7 +119,7 @@ public:
         auto& table = late ? late_rows : early ? early_rows : rows;
         auto& used = late ? late_bytes : early ? early_bytes : bytes;
         const auto cap = late ? late_limit : early ? early_limit : limit;
-        if (table.size() >= (early || late ? 16u : 384u) || used >= cap) return;
+        if (table.size() >= (late ? 64u : early ? 16u : 384u) || used >= cap) return;
         if (late && (ps->code.size() + vs->code.size()) > (cap - used) / sizeof(std::uint32_t)) return;
         const auto [it, inserted] = table.try_emplace(key);
         if (!inserted) return;

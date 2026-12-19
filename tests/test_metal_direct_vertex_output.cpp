@@ -127,6 +127,19 @@ int main() {
     s.shaders.vs_output_control=0x1240000;
     const auto ready=DirectVertexOutput(s);
     CHECK(ready && !ready->flip_y && ready->viewport_control==0x43fu);
+    {
+        // R420 Blue Moon Bay reflection cube faces: 256x256, Y-flipped,
+        // far plane 1+1.5e-5 from float rounding. ResolveViewport clamps.
+        auto cube=s;
+        cube.viewport={.control=0x43f,.xscale=128,.xoffset=128,.yscale=-128,.yoffset=128,
+                       .zscale=0x1.fffcbap-1f,.zoffset=0x1.a370dep-16f,.programmed=true};
+        const auto face=DirectVertexOutput(cube);
+        CHECK(face && !face->flip_y);
+        auto far=cube;far.viewport.zoffset=0.01f;
+        CHECK(!DirectVertexOutput(far));
+        auto near=cube;near.shaders.clipper_control=0;near.viewport.zoffset=0;
+        CHECK(!DirectVertexOutput(near));
+    }
     auto other=s;
     other.viewport.yoffset=219;
     other.viewport.xscale=384;

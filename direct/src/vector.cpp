@@ -16,15 +16,16 @@ enum Op : U {
     Mul = 264, Mul24 = 267,
     Min = 271, Max, MinI, MaxI, MinU, MaxU,
     Lshr = 277, LshrRev, Ashr, AshrRev, Lshl, LshlRev, And, Or, Xor,
-    Mac = 287, MadMK, MadAK, Bcnt, MbcntLo, MbcntHi, AddI,
-    AddC = 296, Ldexp = 299, PackRtz = 303,
-    Mad = 321, CubeId = 324, CubeS, CubeT, CubeMa, Bfe, BfeI, Bfi, Fma,
-    Min3 = 337, Max3 = 340, Med3 = 343, Med3I, Sad = 349, MulLoI = 363,
+    Mac = 287, MadMK, MadAK, Bcnt, MbcntLo, MbcntHi, AddI, SubI, SubRevI,
+    AddC = 296, Ldexp = 299, PackRtz = 303, PackU16,
+    Mad = 321, MadU24 = 323, CubeId = 324, CubeS, CubeT, CubeMa, Bfe, BfeI, Bfi, Fma,
+    Min3 = 337, Min3U = 339, Max3 = 340, Max3U = 342, Med3 = 343, Med3I, Sad = 349,
+    PackByte, MulLoU = 361, MulHiU, MulLoI,
     Mov = 385, ReadFirstLane, F32I32 = 389, F32U32, U32F32, I32F32,
-    F32F16 = 395, Offset4 = 398,
+    F16F32 = 394, F32F16, Offset4 = 398,
     Byte0 = 401, Byte1, Byte2, Byte3,
     Fract = 416, Trunc, Ceil, Rndne, Floor, Exp, Log = 423, Rcp = 426, Rsq = 430,
-    Sqrt = 435, Sin = 437, Cos, Not, Reverse, FirstLow = 442, MovRelS = 451,
+    Sqrt = 435, Sin = 437, Cos, Not, Reverse, FirstHigh, FirstLow, MovRelS = 451,
 };
 
 constexpr U Opcode(const Instruction& ins) {
@@ -73,7 +74,7 @@ constexpr bool ValidMods(U op, Modifiers m) {
         allowed = 3;
     } else {
         switch (op) {
-        case Mov: case I32F32: case U32F32:
+        case Mov: case I32F32: case U32F32: case F16F32: case PackByte:
             allowed = 1;
             break;
         case Fract: case Trunc: case Ceil: case Rndne: case Floor:
@@ -180,11 +181,11 @@ std::optional<VectorOp> DecodeVector(const Instruction& ins) {
     out.count = 1;
     if (op >= 384) {
         switch (op) {
-        case Mov: case F32I32: case F32U32: case U32F32: case I32F32: case F32F16:
+        case Mov: case F32I32: case F32U32: case U32F32: case I32F32: case F16F32: case F32F16:
         case Offset4: case Byte0: case Byte1: case Byte2: case Byte3:
         case Fract: case Trunc: case Ceil: case Rndne: case Floor:
         case Exp: case Log: case Rcp: case Rsq: case Sqrt: case Sin: case Cos:
-        case Not: case Reverse: case FirstLow:
+        case Not: case Reverse: case FirstHigh: case FirstLow:
             break;
         case ReadFirstLane:
             if (a < kVgpr || (dst >= 104 && dst != kVcc && dst != kVcc + 1)) return std::nullopt;
@@ -235,17 +236,18 @@ std::optional<VectorOp> DecodeVector(const Instruction& ins) {
     case AddC:
         out.mask_src = kVcc;
         [[fallthrough]];
-    case AddI:
+    case AddI: case SubI: case SubRevI:
         if (wide) return std::nullopt; // VOP3b uses a different scalar-destination field.
         out.mask_dst = kVcc;
         break;
     case Add: case Sub: case SubRev: case Mul: case Mul24:
     case Min: case Max: case MinI: case MaxI: case MinU: case MaxU:
     case Lshr: case LshrRev: case Ashr: case AshrRev: case Lshl: case LshlRev:
-    case And: case Or: case Xor: case Bcnt: case Ldexp: case PackRtz: case MulLoI:
+    case And: case Or: case Xor: case Bcnt: case Ldexp: case PackRtz: case PackU16:
+    case MulLoU: case MulHiU: case MulLoI:
         break;
     case Mad: case CubeId: case CubeS: case CubeT: case CubeMa: case Bfe: case BfeI:
-    case Bfi: case Fma: case Min3: case Max3: case Med3: case Med3I: case Sad:
+    case Bfi: case Fma: case MadU24: case Min3: case Min3U: case Max3: case Max3U: case Med3: case Med3I: case Sad: case PackByte:
         if (!Source(c, false)) return std::nullopt;
         out.src[2] = c;
         out.count = 3;
@@ -318,8 +320,16 @@ VectorExpr EmitVector(const Instruction& ins, const std::array<Text, 3>& src,
         return {"(" + a + "+" + b + "+uint(" + mask + "))",
                 "(" + a + ">~" + b + "||((" + mask + ")&&" + a + "==~" + b + "))"};
     case AddI: return {"(" + a + "+" + b + ")", "(" + a + ">~" + b + ")"};
-    case MulLoI: return raw("(" + a + "*" + b + ")");
+    case MulHiU: return raw("dvMulHi(" + a + "," + b + ")");
+    case MulLoU: case MulLoI: return raw("(" + a + "*" + b + ")");
     case Mul24: return raw("((" + a + "&0xffffffu)*(" + b + "&0xffffffu))");
+    case MadU24: return raw("((" + a + "&0xffffffu)*(" + b + "&0xffffffu)+" + c + ")");
+    case Max3U: return raw("max(max(" + a + "," + b + ")," + c + ")");
+    case SubI: return {"(" + a + "-" + b + ")", "(" + a + "<" + b + ")"};
+    case SubRevI: return {"(" + b + "-" + a + ")", "(" + b + "<" + a + ")"};
+    case PackU16: return raw("(min(" + a + ",65535u)|(min(" + b + ",65535u)<<16u))");
+    case FirstHigh: return raw("(" + a + "!=0u?clz(" + a + "):0xffffffffu)");
+    case Min3U: return raw("min(min(" + a + "," + b + ")," + c + ")");
     case Med3I:
         // Select the middle signed dword without overflowing at INT_MIN or INT_MAX.
         return raw("as_type<uint>(max(min(dvI(" + a + "),dvI(" + b + ")),min(max(dvI(" +
@@ -359,6 +369,8 @@ VectorExpr EmitVector(const Instruction& ins, const std::array<Text, 3>& src,
 
     const Text x = SignedFloat(a, 0, mods);
     switch (op) {
+    case F16F32: return raw("uint(as_type<ushort>(half(" + x + ")))");
+    case PackByte: return raw("dvPackByte(" + x + "," + b + "," + c + ")");
     case U32F32: return raw("dvUint(" + x + ")");
     case I32F32: return raw("dvInt(" + x + ")");
     case Fract: return fp("dvFract(" + x + ")");
@@ -423,6 +435,15 @@ inline uint dvUint(float x){
     if(!(x>0.0f)) return 0u;
     if(x>=4294967296.0f) return 0xffffffffu;
     return uint(x);
+}
+inline uint dvPackByte(float x,uint lane,uint previous){
+    uint shift=(lane&3u)*8u;
+    return (previous&~(255u<<shift))|(min(255u,dvUint(rint(x)))<<shift);
+}
+inline uint dvMulHi(uint x,uint y){
+    uint a=x&65535u,b=x>>16u,c=y&65535u,d=y>>16u;
+    uint carry=b*c+((a*c)>>16u);
+    return b*d+(carry>>16u)+(((carry&65535u)+a*d)>>16u);
 }
 inline bool dvClass(uint x,uint classes){
     uint m=x&0x7fffffffu;

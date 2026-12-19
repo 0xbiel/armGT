@@ -114,6 +114,9 @@ struct MetalDirectImagePlan {
     // Re-check current provenance, descriptor words and any residency proofs.
     // A miss requires a fresh plan or ordinary compilation before encoding.
     [[nodiscard]] bool Matches(const direct::BindingPlan&, const MetalDirectStatusProof& = {}) const;
+    // Fast path when caller already proved this plan was built from the same
+    // immutable FragmentInfo and bound was produced by ResolveBindings on it.
+    [[nodiscard]] bool MatchesCached(const direct::BindingPlan&, const MetalDirectStatusProof& = {}) const;
 };
 
 // Optional rejection is a static diagnostic label. It never contains guest data.

@@ -797,6 +797,8 @@ void RendererBridge::RunLoop(std::atomic<bool>& stop_flag) {
     // Sleeps that ended by timeout (no wake), and how many of those were followed by a poll that
     // made progress: work that only a timeout found (e.g. a queue wait on guest-written memory).
     std::uint64_t loop_sleeps = 0, loop_timeouts = 0, loop_timeout_progress = 0;
+    std::uint64_t loop_idle_sub_idle = 0, loop_idle_sub_busy = 0, loop_idle_blocked = 0;
+    std::array<std::uint64_t, 14> loop_idle_bits{};
     bool woke_by_timeout = false;
     std::array<std::uint64_t, 32> op_ns{};
     std::array<std::uint64_t, 32> op_cnt{};
@@ -910,6 +912,18 @@ void RendererBridge::RunLoop(std::atomic<bool>& stop_flag) {
                 CpuRelax();
             } else {
                 const bool gpu_busy = target_ && target_->HasInFlightWork();
+                if (trace_loop && target_) {
+                    if (target_->SubmissionIdle()) {
+                        ++loop_idle_sub_idle;
+                        if (gpu_busy) ++loop_idle_sub_busy;
+                    } else {
+                        ++loop_idle_blocked;
+                    }
+                    const auto rmask = target_->IdleWaitReasonMask();
+                    for (std::size_t b = 0; b < loop_idle_bits.size(); ++b) {
+                        if (rmask & (1u << b)) ++loop_idle_bits[b];
+                    }
+                }
                 const auto seq0 = target_ ? polled_wake_seq :
                     session_->daemon_wake_seq.load(std::memory_order_acquire);
                 WaitDaemonWake(session_, 1000ull * (gpu_busy ? armgt_bridge_idle_busy_us : armgt_bridge_idle_us), seq0);
@@ -949,6 +963,28 @@ void RendererBridge::RunLoop(std::atomic<bool>& stop_flag) {
                              static_cast<unsigned long long>(loop_timeouts),
                              static_cast<unsigned long long>(loop_timeout_progress));
                 loop_sleeps = loop_timeouts = loop_timeout_progress = 0;
+                if (loop_idle_sub_idle || loop_idle_blocked) {
+                    std::fprintf(stderr,
+                                 " idle_why(sub=%llu[busy=%llu]/blk=%llu gw=%llu gf=%llu wb=%llu df=%llu vo=%llu rw=%llu ar=%llu aw=%llu ad=%llu gfn=%llu cfn=%llu pr=%llu cs=%llu)",
+                                 static_cast<unsigned long long>(loop_idle_sub_idle),
+                                 static_cast<unsigned long long>(loop_idle_sub_busy),
+                                 static_cast<unsigned long long>(loop_idle_blocked),
+                                 static_cast<unsigned long long>(loop_idle_bits[0]),
+                                 static_cast<unsigned long long>(loop_idle_bits[1]),
+                                 static_cast<unsigned long long>(loop_idle_bits[2]),
+                                 static_cast<unsigned long long>(loop_idle_bits[3]),
+                                 static_cast<unsigned long long>(loop_idle_bits[5]),
+                                 static_cast<unsigned long long>(loop_idle_bits[6]),
+                                 static_cast<unsigned long long>(loop_idle_bits[7]),
+                                 static_cast<unsigned long long>(loop_idle_bits[8]),
+                                 static_cast<unsigned long long>(loop_idle_bits[9]),
+                                 static_cast<unsigned long long>(loop_idle_bits[10]),
+                                 static_cast<unsigned long long>(loop_idle_bits[11]),
+                                 static_cast<unsigned long long>(loop_idle_bits[12]),
+                                 static_cast<unsigned long long>(loop_idle_bits[13]));
+                    loop_idle_sub_idle = loop_idle_sub_busy = loop_idle_blocked = 0;
+                    loop_idle_bits.fill(0);
+                }
                 for (std::size_t i = 0; i < op_ns.size(); ++i) {
                     if (op_ns[i] >= 50'000'000ull) {
                         std::fprintf(stderr, " op%zu=%.1f%%(%llu)", i,

@@ -92,6 +92,10 @@ struct MetalComputeImageCoverage {
     std::optional<std::uint32_t> z_loop_exclusive_bound;
     std::array<std::uint32_t, 2> required_image_bits{};
     bool single_workgroup_only = false;
+    // The generic wave interpreter has a finite block budget. Even a
+    // completely covered output needs its seed if the loop could exhaust it.
+    std::optional<std::uint32_t> bounded_loop_word;
+
 
     bool Covers(const MetalGuestComputeDispatch& dispatch, std::array<std::uint32_t, 3> extent,
                 std::span<const std::uint32_t> flat, const MetalShadGtAuxData& aux,

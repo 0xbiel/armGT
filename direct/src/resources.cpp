@@ -1,6 +1,8 @@
-#include <armgt/direct/resources.hpp>
+#include "resource_lane.hpp"
 
+#include <armgt/direct/vector.hpp>
 #include <algorithm>
+#include <bitset>
 #include <bit>
 #include <cstddef>
 #include <deque>
@@ -315,6 +317,76 @@ ResourcePlan Failure(Error e, U pc) {
 } // namespace
 
 ResourcePlan AnalyzeResources(std::span<const U> code, std::span<const Instruction> ins, unsigned users) {
+    return detail::AnalyzeLaneResources(code, ins, users, {});
+}
+
+ResourcePlan detail::AnalyzeFragmentPrefixLaneResources(std::span<const U> code,
+                                                       std::span<const Instruction> ins, unsigned users) {
+    if (users > 16 || code.empty() || code.size() > kMaxWords || ins.empty() || ins.size() > code.size())
+        return Failure(Error::BadInput, 0);
+    State scalar{};
+    for (U i = 0; i < users; ++i) scalar[i] = {Origin::User, i};
+    std::array<RestoredWord, 64> saves{};
+    std::bitset<64> written;
+    std::vector<RestoredWord> restores(ins.size());
+    U bank = kNoResource, last_save = 0;
+    bool prefix = true, recovered = false;
+    for (std::size_t n = 0; n < ins.size(); ++n) {
+        const auto& i = ins[n];
+        if (Branch(i) || Stop(i)) prefix = false;
+        if (Branch(i) && bank != kNoResource && Target(i) <= last_save)
+            return Failure(Error::Unresolved, i.pc);
+        if (i.format == Format::Vop2 && (i.opcode == 1 || i.opcode == 2)) {
+            const auto v = DecodeVector(i);
+            if (!v || i.words != 1) return Failure(Error::Unresolved, i.pc);
+            const bool write = i.opcode == 2;
+            const U lane = v->src[1] - 128u;
+            const U reg = write ? v->dst : v->src[0];
+            const U sgpr = write ? v->src[0] : v->dst;
+            if (lane >= saves.size() || reg < 256 || sgpr >= kRegisters ||
+                (write ? v->form != VectorForm::WriteLane : v->form != VectorForm::ReadLane))
+                return Failure(Error::Unresolved, i.pc);
+            if (write) {
+                if (!prefix || (bank != kNoResource && bank != reg))
+                    return Failure(Error::Unresolved, i.pc);
+                written.set(lane);
+                bank = reg;
+                last_save = i.pc;
+                const auto& src = scalar[sgpr];
+                saves[lane] = src.origin == Origin::Root ? RestoredWord{src.root, src.bits} : RestoredWord{};
+                continue;
+            }
+            if (reg != bank || !written[lane]) return Failure(Error::Unresolved, i.pc);
+            if (saves[lane].root != kNoSgpr) {
+                restores[n] = saves[lane];
+                recovered = true;
+                if (prefix) scalar[sgpr] = Value{Origin::Root, saves[lane].offset, saves[lane].root};
+                continue;
+            }
+        }
+        if (!prefix) continue;
+        ResourceUse ignored;
+        const auto error = i.format == Format::Smrd ? Read(scalar, i, nullptr, ignored) : Update(scalar, i);
+        if (error != Error::None) return Failure(error, i.pc);
+    }
+    if (!recovered) return Failure(Error::Unresolved, 0);
+    return AnalyzeLaneResources(code, ins, users, restores);
+}
+
+ResourcePlan detail::AnalyzeLaneResources(std::span<const U> code, std::span<const Instruction> ins,
+                                          unsigned users, std::span<const RestoredWord> restores, bool packed_quad_stores) {
+    if (!restores.empty() && restores.size() != ins.size()) return Failure(Error::BadInput, 0);
+    const auto update = [&](State& state, U index) {
+        const auto& i = ins[index];
+        if (restores.empty() || restores[index].root == kNoSgpr) return Update(state, i);
+        const auto [root, offset] = restores[index];
+        const U dst = (i.lo >> 17) & 255;
+        if (i.format != Format::Vop2 || i.opcode != 1 || i.words != 1 || !(i.lo & 256) ||
+            ((i.lo >> 9) & 255) - 128u >= 64u || dst >= kRegisters ||
+            root >= users || (root & 1) || root + 1 >= users || offset >= 0x40000000u)
+            return Error::BadInput;
+        return Set(state, dst, Value{Origin::Root, offset, root});
+    };
     if (users > 16 || code.empty() || code.size() > kMaxWords || ins.empty() || ins.size() > code.size())
         return Failure(Error::BadInput, 0);
     std::vector<U> at(code.size(), kNoResource);
@@ -393,7 +465,7 @@ ResourcePlan AnalyzeResources(std::span<const U> code, std::span<const Instructi
             const auto& i = ins[j];
             if (++steps > 16 * kMaxWords) return Failure(Error::Complexity, i.pc);
             ResourceUse dummy;
-            const auto e = i.format == Format::Smrd ? Read(s, i, nullptr, dummy) : Update(s, i);
+            const auto e = i.format == Format::Smrd ? Read(s, i, nullptr, dummy) : update(s, j);
             if (e != Error::None) return Failure(e, i.pc);
         }
         if (b.target != kNoResource) distribute(b.target, s);
@@ -418,8 +490,12 @@ ResourcePlan AnalyzeResources(std::span<const U> code, std::span<const Instructi
             u.reachable = true;
             Error e;
             if (i.format == Format::Smrd) e = Read(s, i, &plan, u);
+            // The dedicated quad writer has already proved both stores and
+            // maps them to a private per-patch Metal buffer, never a guest V#.
+            else if (packed_quad_stores && i.format==Format::Mubuf && (i.opcode==29 || i.opcode==30))
+                e = update(s, j);
             else if (i.format == Format::Mimg || i.format == Format::Mubuf) e = VectorRead(s, i, plan, u);
-            else e = Update(s, i);
+            else e = update(s, j);
             if (e != Error::None) return Failure(e, i.pc);
         }
     }

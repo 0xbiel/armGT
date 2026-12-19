@@ -40,11 +40,16 @@ std::optional<Layout> Describe(U control, U count) {
     default: return {};
     }
     const U selectors = control & 0xfffu;
-    // Sea Islands table 8.5. Only the observed identity integer layouts
-    // and ordinary floating-point X001, XY01 and XYZ1 tails are admitted.
-    const bool byte_integer = fmt == 10 && (number == 4 || number == 5) && selectors == 0xfac;
-    const bool padded = (fmt == 1 && number == 2 && selectors == 0x204) ||
-                        (fmt == 5 && number == 2 && selectors == 0x22c) ||
+    // Sea Islands table 8.5. Narrow integer fields use X000, X001, or
+    // XY01; the constant one has integer bits, unlike the scaled forms.
+    const bool byte_tail = (number == 4 || number == 5) &&
+                           ((fmt == 1 && (selectors == 0x204 || selectors == 0x004)) ||
+                            (fmt == 3 && selectors == 0x22c));
+    const bool byte_integer = byte_tail || (fmt == 10 && (number == 4 || number == 5) && selectors == 0xfac);
+    const bool padded = byte_tail || (fmt == 1 && (number == 0 || number == 2) && selectors == 0x204) ||
+                        (fmt == 4 && number == 7 && selectors == 0x204) ||
+                        (fmt == 5 && (number == 2 || number == 7) && selectors == 0x22c) ||
+                        (fmt == 6 && number == 7 && selectors == 0x3ac) ||
                         (fmt == 11 && number == 7 && selectors == 0x22c) ||
                         (fmt == 13 && number == 7 && selectors == 0x3ac);
     if (fmt == 6 || t.bits[0] == 32) {
@@ -185,13 +190,50 @@ bool Load(Builder& b, U slot, U control, U dst, U count, U address, Registers& r
         if (!selector) regs[vg+dst+i] = "0";
         else if (selector == 1) {
             // An out-of-bounds buffer load yields zero on all channels.
-            regs[vg+dst+i] = b.Assign("select i1 "+ok+", i32 1065353216, i32 0");
+            const U one = (t->number == 4 || t->number == 5) ? 1u : 0x3f800000u;
+            regs[vg+dst+i] = b.Assign("select i1 "+ok+", i32 "+Num(one)+", i32 0");
         } else regs[vg+dst+i] = Component(b,*t,selector-4,words);
     }
     return true;
 }
 
+struct ParsedFetch {
+    std::vector<Instruction> code;
+    triangle::detail::Registers checked{};
+    bool adjust{}, interleaved{};
+};
+
+const char* ParseFetch(std::span<const U> words, ParsedFetch& parsed) {
+    if (words.size()<6 || words.size()>80) return "Invalid vertex fetch state";
+    constexpr std::array<U,2> adjust{(37u<<25)|8u,(37u<<25)|(3u<<17)|(3u<<9)|9u};
+    if (std::equal(adjust.begin(),adjust.end(),words.begin())) {
+        parsed.adjust=true;
+        words=words.subspan(2);
+    }
+    auto& code = parsed.code;
+    for (U pc=0;pc<words.size();) {
+        const auto ins=Decode(words,pc);
+        if (!ins || !ins->words) return "Malformed vertex fetch";
+        code.push_back(*ins);
+        pc+=ins->words;
+    }
+    auto& checked = parsed.checked;
+    parsed.interleaved = !parsed.adjust && triangle::detail::InterleavedFetch(code,checked,3);
+    if (!parsed.interleaved && !triangle::detail::Fetch(code,checked))
+        return "Unverified vertex fetch instruction sequence";
+    return nullptr;
+}
+
 } // namespace
+
+std::uint64_t FetchDescriptorSlots(std::span<const U> words) {
+    ParsedFetch parsed;
+    if (ParseFetch(words,parsed)) return 0;
+    std::uint64_t slots{};
+    for (const auto& reg : parsed.checked)
+        if (reg.form == triangle::detail::Form::Fetched) slots |= std::uint64_t{1} << (reg.offset / 4);
+    return slots;
+}
 
 std::optional<VertexFetchPlan> PlanFetch(const VertexFetchState& state, unsigned users,
     unsigned vgprs, unsigned sgprs, unsigned first_slot, std::string& error) {
@@ -200,24 +242,12 @@ std::optional<VertexFetchPlan> PlanFetch(const VertexFetchState& state, unsigned
     if (!state.control || words.size()<6 || words.size()>80 || users<4 || users>16 ||
         users>sgprs || sgprs>104 || !vgprs || vgprs>vg || !first_slot || first_slot>=kBufferSlots)
         return reject("Invalid vertex fetch state");
+    ParsedFetch parsed;
+    if (const auto* reason = ParseFetch(words,parsed)) return reject(reason);
+    if (parsed.adjust && (users<10 || vgprs<4)) return reject("Missing vertex base inputs");
     VertexFetchPlan plan;
-    constexpr std::array<U,2> adjust{(37u<<25)|8u,(37u<<25)|(3u<<17)|(3u<<9)|9u};
-    if (std::equal(adjust.begin(),adjust.end(),words.begin())) {
-        if (users<10 || vgprs<4) return reject("Missing vertex base inputs");
-        plan.adjust=true;
-        words=words.subspan(2);
-    }
-    std::vector<Instruction> code;
-    for (U pc=0;pc<words.size();) {
-        const auto ins=Decode(words,pc);
-        if (!ins || !ins->words) return reject("Malformed vertex fetch");
-        code.push_back(*ins);
-        pc+=ins->words;
-    }
-    triangle::detail::Registers checked{};
-    const bool interleaved = !plan.adjust && triangle::detail::InterleavedFetch(code,checked,3);
-    if (!interleaved && !triangle::detail::Fetch(code,checked))
-        return reject("Unverified vertex fetch instruction sequence");
+    plan.adjust=parsed.adjust;
+    const auto& [code,checked,adjust,interleaved] = parsed;
     const U count = static_cast<U>(interleaved ? (code.size()-2)/3 : (code.size()-3)/2);
     if (count > kBufferSlots-first_slot) return reject("Too many vertex fetch bindings");
     for (U i=0;i<count;++i) {
@@ -270,8 +300,8 @@ bool MatchesFormatted(U control,const ResolvedResource& x) noexcept {
     return layout && MatchesBuffer(control,x,layout->words*4);
 }
 
-bool MatchesExplicitFloat4(U control,const ResolvedResource& x) noexcept {
-    return ExplicitFloat4Control(control) && MatchesBuffer(control,x,16);
+bool MatchesExplicitFloat4(U control,const ResolvedResource& x,U width) noexcept {
+    return ExplicitFloat4Control(control) && width && width<=16 && MatchesBuffer(control,x,width);
 }
 
 bool EmptyFetch(const ResolvedResource& x) noexcept {

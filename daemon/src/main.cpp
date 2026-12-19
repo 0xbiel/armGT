@@ -185,6 +185,7 @@ public:
     void SubmitDone() override { metal_.SubmitDone(); }
     bool SubmissionIdle() const override { return metal_.SubmissionIdle(); }
     bool HasInFlightWork() const override { return metal_.HasInFlightWork(); }
+    std::uint32_t IdleWaitReasonMask() const override { return metal_.IdleWaitReasonMask(); }
     void SetCompletionWakeCallback(std::function<void()> cb) override {
         metal_.SetCompletionWakeCallback(std::move(cb));
     }

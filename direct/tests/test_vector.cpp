@@ -106,6 +106,16 @@ void CheckEncoding() {
     CHECK(!DecodeVector(Binary(2, 257, 129)));
     CHECK(!DecodeVector(Wide(256, 257, 258, 5)));  // Unaligned mask.
     CHECK(!DecodeVector(Wide(1, 257, 258, 0, 255)));
+    CHECK(DecodeVector(Wide(339)) && DecodeVector(Wide(339))->count == 3);
+    CHECK(EmitVector(Wide(339), abc, "").value == "min(min(a,b),c)");
+    // V_SUBREV_I32: VOP2 only, src1 - src0 with the unsigned borrow in VCC.
+    const auto subrev = DecodeVector(Binary(39));
+    CHECK(subrev && subrev->mask_dst == 106 && subrev->mask_src == 0xffff && subrev->count == 2);
+    const auto reversed = EmitVector(Binary(39), abc, "");
+    CHECK(reversed.value == "(b-a)" && reversed.mask == "(b<a)");
+    CHECK(!DecodeVector(Wide(295)));
+    CHECK(!DecodeVector(Wide(339, 257, 258, 259, 4, 1)));
+    CHECK(!DecodeVector(Wide(339, 257, 258, 259, 4, 0, 1)));
     CHECK(DecodeVector(Wide(344)) && DecodeVector(Wide(344))->count == 3);
     CHECK(!DecodeVector(Wide(344, 257, 258, 259, 4, 1)));
     CHECK(!DecodeVector(Wide(344, 257, 258, 259, 4, 0, 4)));
@@ -197,6 +207,7 @@ using half = _Float16;
 template <class T, class V> T as_type(V v) { return bit_cast<T>(v); }
 struct float4 { float x,y,z,w; };
 uint popcount(uint x) { return uint(std::popcount(x)); }
+uint clz(uint x) { return uint(std::countl_zero(x)); }
 uint ctz(uint x) { return uint(std::countr_zero(x)); }
 uint reverse_bits(uint x) { return __builtin_bitreverse32(x); }
 float rsqrt(float x) { return 1.0f/sqrt(x); }
@@ -307,10 +318,21 @@ int main(){
     REQUIRE(run(303,0x7f7fffffu,0xff7fffffu).v==0xfbff7bffu);
     REQUIRE(run(303,0x7fc00000u,0xffc00000u).v==0xfe007e00u);
     REQUIRE(run(303,0x33800000u,0x80000000u).v==0x80000001u);
+    REQUIRE(run(350,bits(2.5f),4,0xaabbccddu).v==0xaabbcc02u);
+    REQUIRE(run(350,bits(3.5f),1,0xaabbccddu).v==0xaabb04ddu);
+    REQUIRE(run(350,bits(INFINITY),2,0xaabbccddu).v==0xaaffccddu);
+    REQUIRE(run(350,bits(NAN),3,0xaabbccddu).v==0x00bbccddu);
+    REQUIRE(run(350,bits(-1.f),3,0xaabbccddu).v==0x00bbccddu);
+    REQUIRE(run(362,0xffffffffu,0xffffffffu).v==0xfffffffeu);
+    REQUIRE(run(441,0).v==0xffffffffu && run(441,32).v==26u);
+    REQUIRE(run(342,1,0x80000000u,0x7fffffffu).v==0x80000000u);
+    REQUIRE(run(304,4,0x10000u).v==0xffff0004u && run(304,0x10003u,2).v==0x0002ffffu);
+    REQUIRE(run(294,3,7).v==0xfffffffcu && run(294,3,7).m && !run(294,7,3).m);
     REQUIRE(run(442,0).v==0xffffffffu && run(442,32).v==5u);
     for(uint i=0;i<65536u;++i){
         const auto h=bit_cast<half>(ushort(i));
         if(!isnan(float(h))){
+            REQUIRE(run(394,bits(float(h))).v==i);
             REQUIRE(run(395,i).v==bits(float(h)));
             REQUIRE((run(303,bits(float(h))).v&65535u)==i);
         }
@@ -368,7 +390,10 @@ int main(){
             REQUIRE(v.v==uint(sum) && v.m==bool(sum>>32u));
         }
         REQUIRE(run(267,a,b).v==uint(uint64_t(a&0xffffffu)*(b&0xffffffu)));
+        REQUIRE(run(361,a,b).v==a*b);
+        REQUIRE(run(362,a,b).v==uint((uint64_t(a)*b)>>32u));
         REQUIRE(run(363,a,b).v==a*b);
+        REQUIRE(run(323,a,b,c).v==(a&0xffffffu)*(b&0xffffffu)+c);
         REQUIRE(run(278,a,b).v==(b>>(a%32u)) && run(282,a,b).v==(b<<(a%32u)));
         REQUIRE(run(290,a,b).v==uint(std::popcount(a))+b);
         REQUIRE(run(330,a,b,c).v==(c^((b^c)&a)));

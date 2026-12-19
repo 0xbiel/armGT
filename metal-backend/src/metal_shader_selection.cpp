@@ -257,6 +257,7 @@ struct MetalGraphicsProgramIndex::Impl {
     const MetalVerifiedRasterPrograms* raster_data = nullptr;
     std::size_t indexed_raster = 0;
     std::unordered_map<RasterKey, RasterCandidates, RasterKeyHash> raster_buckets;
+    std::vector<std::size_t> direct_line_indices, direct_quad_indices;
     // Shader reads may publish GPU writes and invalidate the index during a match.
     std::unordered_map<SimpleRasterKey, std::shared_ptr<SimpleRasterHit>, SimpleRasterKeyHash> simple_raster_hits;
     std::uint64_t code_generation = 0;
@@ -370,6 +371,8 @@ struct MetalGraphicsProgramIndex::Impl {
         raster_data = nullptr;
         indexed_raster = 0;
         raster_buckets.clear();
+        direct_line_indices.clear();
+        direct_quad_indices.clear();
         simple_raster_hits.clear();
         ClearMatchHints();
         tess_data = nullptr;
@@ -414,6 +417,8 @@ struct MetalGraphicsProgramIndex::Impl {
         if (raster.size() < indexed_raster ||
             (indexed_raster > 0 && raster.data() != raster_data)) {
             raster_buckets.clear();
+            direct_line_indices.clear();
+            direct_quad_indices.clear();
             simple_raster_hits.clear();
             indexed_raster = 0;
         }
@@ -433,7 +438,13 @@ struct MetalGraphicsProgramIndex::Impl {
             }
             auto& bucket = raster_buckets[key];
             bucket.indices.push_back(i);
-            if (p.direct) bucket.direct.push_back(i);
+            if (p.direct) {
+                bucket.direct.push_back(i);
+                if (p.fragment && p.matches_context) {
+                    if (p.direct_geometry && p.direct_geometry->plan) direct_line_indices.push_back(i);
+                    if (p.direct_quad && p.direct_quad->programs) direct_quad_indices.push_back(i);
+                }
+            }
             NoteBucketGrowth(g_raster_bucket_stats, bucket.indices.size());
             dirty_keys.push_back(key);
         }
@@ -550,10 +561,11 @@ struct GraphicsProgramCache {
 };
 
 template <typename Profile, typename Match>
-Selection FindProgram(std::span<const Profile> profiles, const Match& matches) {
+Selection FindProgram(std::span<const Profile> profiles, const Match& matches, bool stop_on_first = false) {
     Selection selected = ProgramMatch::Missing;
     for (std::size_t i = 0; i < profiles.size(); ++i) {
         if (!matches(profiles[i])) continue;
+        if (stop_on_first) return i;
         if (std::holds_alternative<std::size_t>(selected)) return ProgramMatch::Ambiguous;
         selected = i;
     }
@@ -1061,6 +1073,33 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
     std::uint64_t prev_chosen_mapping = 0;
     std::array<std::uint32_t, 16> prev_vs_ud{};
     std::array<std::uint32_t, 16> prev_ps_ud{};
+    struct DirectStageCacheSlot {
+        const SimpleRasterHit* hit = nullptr;
+        std::size_t index = 0;
+        std::uint64_t reuse_epoch = 0;
+        std::uint64_t wr_seq = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t code_gen = 0;
+        bool has_ps = false;
+        std::uint8_t vs_ud_count = 0;
+        std::uint8_t ps_ud_count = 0;
+        std::array<std::uint32_t, 16> vs_ud{};
+        std::array<std::uint32_t, 16> ps_ud{};
+    };
+    static constexpr std::size_t kDirectStageCacheSlots = 8192;
+    static thread_local std::array<DirectStageCacheSlot, kDirectStageCacheSlots> direct_stage_cache{};
+    struct DirectSingleStageCacheSlot {
+        const void* stage_ptr = nullptr;
+        std::uint64_t reuse_epoch = 0;
+        std::uint64_t wr_seq = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t code_gen = 0;
+        bool matched = false;
+        std::uint8_t ud_count = 0;
+        std::array<std::uint32_t, 16> ud{};
+    };
+    static thread_local std::array<DirectSingleStageCacheSlot, kDirectStageCacheSlots> direct_ps_stage_cache{};
+    static thread_local std::array<DirectSingleStageCacheSlot, kDirectStageCacheSlots> direct_vs_stage_cache{};
     ActiveColorRanges batch_active_colors{};
     bool batch_active_colors_valid = false;
     struct FeedbackEpoch {
@@ -1100,10 +1139,11 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
         const bool depth_only = direct_z || (state.color_target_mask == 0 && state.color_export == 0) ||
                                 (color_mode <= 1 && no_fragment);
         const bool direct_line = direct_only && metal::DirectLineCandidate(draw);
-        const auto kind = direct_line ? Kind::Raster : IsMetalGeometryLineDraw(draw) ? Kind::Geometry :
+        const bool direct_quad = direct_only && metal::DirectQuadCandidate(draw);
+        const auto kind = direct_line || direct_quad ? Kind::Raster : IsMetalGeometryLineDraw(draw) ? Kind::Geometry :
                           IsMetalPatchDraw(draw) ? Kind::Tessellation :
                           depth_only ? Kind::DepthOnly : Kind::Raster;
-        if (direct_only && !direct_line && ((kind != Kind::Raster && !(direct_z && kind == Kind::DepthOnly)) ||
+        if (direct_only && !direct_line && !direct_quad && ((kind != Kind::Raster && !(direct_z && kind == Kind::DepthOnly)) ||
                                             state.stage_enable)) {
             if (defer_miss) (*defer_miss)(draw_index);
             continue;
@@ -1142,10 +1182,19 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
             return index;
         };
         Selection selected = ProgramMatch::Missing;
-        if (direct_line) {
+        if (direct_line || direct_quad) {
             // The normal raster hit cache covers VS and PS only. Validate all
             // four guest stages before using a generated triangle mesh.
-            const auto exact_line = [&](const MetalVerifiedRasterPrograms& profile) {
+            const auto exact_stages = [&](const MetalVerifiedRasterPrograms& profile) {
+                if (direct_quad) {
+                    const auto& stages = profile.direct_quad;
+                    return profile.direct && stages && stages->programs && profile.fragment &&
+                        profile.matches_context && profile.matches_context(state) &&
+                        matches(state.Program(Stage::Ls), stages->ls, true) &&
+                        matches(state.Program(Stage::Hs), stages->hs, true) &&
+                        matches(state.Program(Stage::Vs), profile.vertex.program, true) &&
+                        matches(state.Program(Stage::Ps), profile.fragment->program, true);
+                }
                 const auto& stages = profile.direct_geometry;
                 return profile.direct && stages && stages->plan && profile.fragment && profile.matches_context &&
                     profile.matches_context(state) &&
@@ -1156,7 +1205,33 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
             };
             for (unsigned attempt = 0; attempt < 2; ++attempt) {
                 const auto revision = idx ? idx->code_generation : 0;
-                selected = FindProgram(raster, exact_line);
+                // All active inputs and the live context are checked for each of
+                // the four stages. As with ordinary raster selection, equivalent
+                // captures must not turn a verified draw into an ambiguous miss.
+                static const bool indexed_multistage = [] {
+                    const auto* flag = std::getenv("ARMGT_DIRECT_MULTI_STAGE_INDEX");
+                    return !flag || std::strcmp(flag, "0") != 0;
+                }();
+                // Verified profiles are append-only. Keep their original order
+                // and keep full live context, LS/HS or ES/GS, VS and PS checks.
+                // The structural index skips entries that could never match.
+                selected = idx && indexed_multistage
+                    ? FindProgramInBucket(raster, direct_quad ? idx->direct_quad_indices : idx->direct_line_indices,
+                                          exact_stages, /*stop_on_first=*/true)
+                    : FindProgram(raster, exact_stages, /*stop_on_first=*/true);
+                static const bool probe_surface = std::getenv("ARMGT_DIRECT_PROBE_SURFACE") != nullptr;
+                if (direct_line && probe_surface &&
+                    std::holds_alternative<std::size_t>(selected)) {
+                    static thread_local std::map<std::uint64_t, unsigned> seen;
+                    const auto hint = metal::DirectPassDemand(draw);
+                    unsigned n = seen.size()<1024 ? ++seen[hint] : 0;
+                    if (n && !(n&(n-1))) {
+                        const auto all = FindProgram(raster, exact_stages);
+                        std::fprintf(stderr, "[line118] hint=%016llx n=%u index=%zu duplicate=%d\n",
+                            (unsigned long long)hint, n, std::get<std::size_t>(selected),
+                            int(all==Selection{ProgramMatch::Ambiguous}));
+                    }
+                }
                 if (!idx || revision == idx->code_generation) break;
                 selected = ProgramMatch::Missing;
             }
@@ -1320,29 +1395,33 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
                     hit_ptr = prev_simple_hit.get();
                 } else {
                     const auto it = idx->simple_raster_hits.find(fast_key);
-                    auto hit = it != idx->simple_raster_hits.end() ? it->second : nullptr;
+                    auto* hit = it != idx->simple_raster_hits.end() ? it->second.get() : nullptr;
+                    std::shared_ptr<SimpleRasterHit> pinned;
                     const auto generation = idx->code_generation;
                     if (hit && hit->validated_epoch != idx->epoch) {
                         if (hit->write_watched) {
                             hit->validated_epoch = idx->epoch;
                         } else {
+                            // Pin the entry across get_snapshot in case idx->simple_raster_hits mutates.
+                            pinned = it->second;
                             const auto* vs_snap = get_snapshot(vs_prog.Address());
                             const bool has_ps = ps_prog.Address() != 0;
                             const auto* ps_snap = has_ps ? get_snapshot(ps_prog.Address()) : nullptr;
                             if (idx->code_generation == snapshot_generation && vs_snap &&
-                                (!has_ps || ps_snap) && vs_snap->revision == hit->vs_snapshot &&
-                                (has_ps ? ps_snap->revision : 0ull) == hit->ps_snapshot) {
-                                hit->validated_epoch = idx->epoch;
+                                (!has_ps || ps_snap) && vs_snap->revision == pinned->vs_snapshot &&
+                                (has_ps ? ps_snap->revision : 0ull) == pinned->ps_snapshot) {
+                                pinned->validated_epoch = idx->epoch;
                                 if (vs_snap->write_watched && (!has_ps || ps_snap->write_watched)) {
-                                    hit->write_watched = true;
+                                    pinned->write_watched = true;
                                 }
                             }
+                            hit = pinned.get();
                         }
                     }
                     if (hit && generation == idx->code_generation && hit->validated_epoch == idx->epoch) {
-                        hit_ptr = hit.get();
+                        hit_ptr = hit;
                         prev_fast_key = fast_key;
-                        prev_simple_hit = std::move(hit);
+                        if (prev_simple_hit.get() != hit) prev_simple_hit = pinned ? std::move(pinned) : it->second;
                         prev_code_generation = generation;
                         prev_raster_size = raster.size();
                         prev_chosen = std::numeric_limits<std::size_t>::max();
@@ -1353,22 +1432,144 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
                     // the paired pipeline. Its last-hit hint must never mask
                     // a Direct match when the draw changes back.
                     if (!hit_ptr->direct.empty()) {
-                        StageMatcher check{memory, false};
+                        const bool has_ps_direct = ps_prog.Address() != 0;
+                        const bool can_cache_direct = s_hints && cache.has_value() && memory.reuse_epoch != 0;
+                        const std::uint64_t d_wr_seq = can_cache_direct ? memory.map.RendererWriteSequence() : 0;
+                        const std::uint64_t d_mapping = can_cache_direct ? memory.map.MappingGeneration() : 0;
+                        const auto vud = vs_prog.UserData();
+                        const auto pud = ps_prog.UserData();
+                        const unsigned raw_vc = std::min<unsigned>((vs_prog.Resources2() >> 1) & 31u, 16u);
+                        const unsigned raw_pc = has_ps_direct ? std::min<unsigned>((ps_prog.Resources2() >> 1) & 31u, 16u) : 0u;
+                        const unsigned vc = raw_vc ? raw_vc : 16u;
+                        const unsigned pc = has_ps_direct ? (raw_pc ? raw_pc : 16u) : 0u;
+                        std::uint64_t vs_ud_hash = 0xcbf29ce484222325ull;
+                        std::uint64_t ps_ud_hash = 0xcbf29ce484222325ull;
+                        std::size_t direct_slot_idx = 0;
+                        if (can_cache_direct) {
+                            for (unsigned i = 0; i < vc; ++i) vs_ud_hash = (vs_ud_hash ^ vud[i]) * 0x100000001b3ull;
+                            for (unsigned i = 0; i < pc; ++i) ps_ud_hash = (ps_ud_hash ^ pud[i]) * 0x100000001b3ull;
+                            const std::uint64_t h = (reinterpret_cast<std::uintptr_t>(hit_ptr) >> 4) ^ vs_ud_hash ^ (ps_ud_hash * 0x9e3779b97f4a7c15ull);
+                            direct_slot_idx = static_cast<std::size_t>(h ^ (h >> 11) ^ (h >> 22)) & (kDirectStageCacheSlots - 1u);
+                            const auto& slot = direct_stage_cache[direct_slot_idx];
+                            if (slot.reuse_epoch == memory.reuse_epoch && slot.hit == hit_ptr &&
+                                slot.wr_seq == d_wr_seq && slot.mapping == d_mapping &&
+                                slot.code_gen == snapshot_generation && slot.has_ps == has_ps_direct &&
+                                slot.vs_ud_count == vc && slot.ps_ud_count == pc &&
+                                slot.index < raster.size() &&
+                                std::equal(vud.begin(), vud.begin() + vc, slot.vs_ud.begin()) &&
+                                (!has_ps_direct || std::equal(pud.begin(), pud.begin() + pc, slot.ps_ud.begin()))) {
+                                const auto& prof = raster[slot.index];
+                                if (!prof.matches_context || prof.matches_context(state)) {
+                                    selected = slot.index;
+                                    prev_chosen = std::numeric_limits<std::size_t>::max();
+                                    break;
+                                }
+                            }
+                        }
+                        StageMatcher check{memory, hit_ptr->direct.size() > 1};
+                        const auto check_ps_cached = [&](const MetalVerifiedShaderStage& frag) -> bool {
+                            if (!can_cache_direct || !frag.program.matches_specialization)
+                                return check.Check(ps_prog, frag);
+                            const void* key_ptr = &frag;
+                            const std::uint64_t h = (reinterpret_cast<std::uintptr_t>(key_ptr) >> 4) ^ ps_ud_hash;
+                            auto& slot = direct_ps_stage_cache[static_cast<std::size_t>(h ^ (h >> 11) ^ (h >> 22)) & (kDirectStageCacheSlots - 1u)];
+                            if (slot.reuse_epoch == memory.reuse_epoch && slot.stage_ptr == key_ptr &&
+                                slot.wr_seq == d_wr_seq && slot.mapping == d_mapping &&
+                                slot.code_gen == snapshot_generation && slot.ud_count == pc &&
+                                std::equal(pud.begin(), pud.begin() + pc, slot.ud.begin())) {
+                                return slot.matched;
+                            }
+                            const bool ok = check.Check(ps_prog, frag);
+                            if (memory.map.RendererWriteSequence() == d_wr_seq &&
+                                memory.map.MappingGeneration() == d_mapping &&
+                                idx->code_generation == snapshot_generation) {
+                                slot.stage_ptr = key_ptr;
+                                slot.reuse_epoch = memory.reuse_epoch;
+                                slot.wr_seq = d_wr_seq;
+                                slot.mapping = d_mapping;
+                                slot.code_gen = snapshot_generation;
+                                slot.matched = ok;
+                                slot.ud_count = static_cast<std::uint8_t>(pc);
+                                std::copy_n(pud.begin(), pc, slot.ud.begin());
+                            }
+                            return ok;
+                        };
+                        const auto check_vs_cached = [&](const MetalVerifiedShaderStage& vert) -> bool {
+                            if (!can_cache_direct || !vert.program.matches_specialization)
+                                return check.Check(vs_prog, vert);
+                            const void* key_ptr = &vert;
+                            const std::uint64_t h = (reinterpret_cast<std::uintptr_t>(key_ptr) >> 4) ^ vs_ud_hash;
+                            auto& slot = direct_vs_stage_cache[static_cast<std::size_t>(h ^ (h >> 11) ^ (h >> 22)) & (kDirectStageCacheSlots - 1u)];
+                            if (slot.reuse_epoch == memory.reuse_epoch && slot.stage_ptr == key_ptr &&
+                                slot.wr_seq == d_wr_seq && slot.mapping == d_mapping &&
+                                slot.code_gen == snapshot_generation && slot.ud_count == vc &&
+                                std::equal(vud.begin(), vud.begin() + vc, slot.ud.begin())) {
+                                return slot.matched;
+                            }
+                            const bool ok = check.Check(vs_prog, vert);
+                            if (memory.map.RendererWriteSequence() == d_wr_seq &&
+                                memory.map.MappingGeneration() == d_mapping &&
+                                idx->code_generation == snapshot_generation) {
+                                slot.stage_ptr = key_ptr;
+                                slot.reuse_epoch = memory.reuse_epoch;
+                                slot.wr_seq = d_wr_seq;
+                                slot.mapping = d_mapping;
+                                slot.code_gen = snapshot_generation;
+                                slot.matched = ok;
+                                slot.ud_count = static_cast<std::uint8_t>(vc);
+                                std::copy_n(vud.begin(), vc, slot.ud.begin());
+                            }
+                            return ok;
+                        };
                         const auto exact = [&](const MetalVerifiedRasterPrograms& p) {
                             if (p.matches_context && !p.matches_context(state))
                                 return probe && blocked.Reject(p, blocked.context);
-                            if (p.fragment && !check.Check(ps_prog, *p.fragment))
+                            if (p.fragment && !check_ps_cached(*p.fragment))
                                 return probe && blocked.Reject(p, blocked.pixel);
-                            return check.Check(vs_prog, p.vertex) || (probe && blocked.Reject(p, blocked.vertex));
+                            return check_vs_cached(p.vertex) || (probe && blocked.Reject(p, blocked.vertex));
                         };
-                        selected = hinted_scan(raster, hit_ptr->direct, exact, 0);
+                        std::uint64_t direct_key = 0xcbf29ce484222325ull;
+                        if (hit_ptr->direct.size() > 1) {
+                            const auto mix = [&](std::uint64_t v) noexcept {
+                                direct_key ^= v;
+                                direct_key *= 0x100000001b3ull;
+                            };
+                            mix(state.color.info);
+                            mix(state.color_target_mask);
+                            mix(state.depth.control);
+                            mix(state.depth.z_info);
+                            mix(state.primitive);
+                            mix(state.shaders.ps_input_ena);
+                            mix(state.shaders.blend_control[0]);
+                            const unsigned vc = std::min<unsigned>((vs_prog.Resources2() >> 1) & 31u, 16u);
+                            const unsigned pc = std::min<unsigned>((ps_prog.Resources2() >> 1) & 31u, 16u);
+                            for (unsigned i = 0; i < vc; ++i) mix(vud[i]);
+                            for (unsigned i = 0; i < pc; ++i) mix(pud[i]);
+                        }
+                        selected = hinted_scan(raster, hit_ptr->direct, exact, direct_key);
                         if (idx->code_generation != snapshot_generation) {
                             selected = ProgramMatch::Missing;
                             prev_simple_hit.reset();
                             prev_chosen = std::numeric_limits<std::size_t>::max();
                             continue;
                         }
-                        if (std::holds_alternative<std::size_t>(selected)) {
+                        if (const auto* chosen_direct = std::get_if<std::size_t>(&selected)) {
+                            if (can_cache_direct &&
+                                memory.map.RendererWriteSequence() == d_wr_seq &&
+                                memory.map.MappingGeneration() == d_mapping) {
+                                auto& slot = direct_stage_cache[direct_slot_idx];
+                                slot.hit = hit_ptr;
+                                slot.index = *chosen_direct;
+                                slot.reuse_epoch = memory.reuse_epoch;
+                                slot.wr_seq = d_wr_seq;
+                                slot.mapping = d_mapping;
+                                slot.code_gen = snapshot_generation;
+                                slot.has_ps = has_ps_direct;
+                                slot.vs_ud_count = static_cast<std::uint8_t>(vc);
+                                slot.ps_ud_count = static_cast<std::uint8_t>(pc);
+                                std::copy_n(vud.begin(), vc, slot.vs_ud.begin());
+                                if (has_ps_direct) std::copy_n(pud.begin(), pc, slot.ps_ud.begin());
+                            }
                             prev_chosen = std::numeric_limits<std::size_t>::max();
                             break;
                         }
@@ -1741,7 +1942,8 @@ struct BuiltPrograms {
 
 // Read live guest descriptors before the game reuses its resource table.
 BuiltPrograms BuildProgramsOffThread(const MetalGraphicsProgramCompilers::Parallel& parallel,
-                                     const MetalGuestDraw& draw, int kind, bool try_direct = false) {
+                                     const MetalGuestDraw& draw, int kind, bool try_direct = false,
+                                     const metal::DirectImageShapes* shapes = nullptr) {
     BuiltPrograms out;
     std::string error;
     try {
@@ -1749,7 +1951,7 @@ BuiltPrograms BuildProgramsOffThread(const MetalGraphicsProgramCompilers::Parall
         CompileProfileScope scope{prof.front_ns, prof.front_n};
         if (try_direct && kind == 0 && parallel.capture_direct) {
             try {
-                metal::DirectImageFailureScope capture(parallel.raster ? nullptr : &out.image_failure);
+                metal::DirectImageFailureScope capture(parallel.raster ? nullptr : &out.image_failure, shapes);
                 out.direct_build = parallel.capture_direct(*parallel.memory, draw, out.direct_bytes);
                 if (out.direct_build) return out;
             } catch (...) {
@@ -1876,9 +2078,21 @@ struct MetalAsyncProgramCompiler::Impl {
     static constexpr std::size_t kReaderReserve = 16;
     static constexpr std::size_t kWarmLimit = kMaxQueued - kReaderReserve;
     static constexpr std::size_t kDemandReserve = 4;
+    // Leave room for a temporal resolve and its final display pass even
+    // when the scene's early materials repeatedly fill the demand reserve.
+    static constexpr std::size_t kResolveReserve = 2;
+    static_assert(kResolveReserve < kDemandReserve);
     static constexpr unsigned kRepeatedDraws = 4;
-    static constexpr std::size_t kMaxConcurrentPerBase = 6;
+    static constexpr unsigned kRefusedDisplace = 4;
+    static constexpr std::size_t kMaxConcurrentPerBase = 10;
     static constexpr auto kMaxQueueAge = std::chrono::milliseconds(60);
+    // A saturated queue can read each job after GT7 has reused its SRT
+    // ring, so every build specializes on another draw's descriptors. Once
+    // the queue drains, give a failed strict Direct key fresh reads again,
+    // at most once per kReviveBase << min(revivals, kReviveSteps).
+    static constexpr std::size_t kReviveOutstanding = 16;
+    static constexpr auto kReviveBase = std::chrono::milliseconds(2000);
+    static constexpr unsigned kReviveSteps = 6;
     using Traffic = metal::RecentDraws;
     static constexpr auto kDemandWindow = Traffic::kWindow;
 
@@ -1894,6 +2108,19 @@ struct MetalAsyncProgramCompiler::Impl {
         std::chrono::steady_clock::time_point first_miss{};
         std::chrono::steady_clock::time_point retry_after{};
         std::chrono::steady_clock::time_point failure_backoff{};
+        // Strict Direct only: when a failed key may be read again.
+        std::chrono::steady_clock::time_point revive_at{};
+        unsigned revivals = 0;
+        // Strict Direct only: reads of this key dropped (expired, evicted or
+        // refused under warm pressure) since its last build. A draw issued
+        // once per frame never reaches the repeated-draw score on its own, so
+        // a saturated queue could drop it indefinitely (R488-R491 Home water).
+        unsigned starved = 0;
+        // Strict Direct only: consecutive refusals at a full read queue.
+        // Free slots go to whichever draw asks first in the frame, so a draw
+        // late in the frame could be refused indefinitely (R495 Home foam,
+        // 256 refusals in a row while compiling fine).
+        unsigned refused = 0;
         metal::DirectImageFailure image_failure{};
 
         unsigned DemandAt(std::chrono::steady_clock::time_point now) {
@@ -1928,6 +2155,9 @@ struct MetalAsyncProgramCompiler::Impl {
         unsigned draws = 0; // render thread only, lifetime total for prewarm
         const std::chrono::steady_clock::time_point submitted;
         Traffic direct;
+        bool resolve = false; // immutable once handed to the workers
+        bool surface = false;
+        unsigned starved = 0; // immutable once handed to the workers
         std::unique_ptr<metal::PipelineDemandTrace> trace;
         const Traffic* blocked = nullptr; // family node lives through the final merge
         std::chrono::steady_clock::time_point refresh_at = submitted + kMaxQueueAge / 2; // render thread
@@ -1944,7 +2174,15 @@ struct MetalAsyncProgramCompiler::Impl {
             // Rotating SRT pointers can hit the variant cap without ever
             // refreshing an exact key. Boost the family to open a slot, but
             // never substitute a different material or refresh its pointers.
-            return std::max(direct.Score(now), blocked->Score(now) / 2);
+            const auto exact = direct.Score(now);
+            // Do not inflate real draw counts, or keep stale passes boosted.
+            if (resolve && exact) return std::max(256u, exact);
+            if (surface && exact) return std::max(128u, exact);
+            // Age a live key by its dropped reads: one drop reaches the
+            // repeated-draw threshold, later drops outrank busier keys.
+            // Only while still requested; capped below surface demand.
+            if (starved && exact) return std::max(exact, kRepeatedDraws * std::min(starved, 31u));
+            return std::max(exact, blocked->Score(now) / 2);
         }
     };
     struct Job {
@@ -1955,6 +2193,7 @@ struct MetalAsyncProgramCompiler::Impl {
         MetalGuestDraw draw;
         Demand* demand;
         bool skip_direct = false;
+        metal::DirectImageShapes shapes;
     };
     struct Done {
         MissKey base;
@@ -2041,6 +2280,12 @@ struct MetalAsyncProgramCompiler::Impl {
         return bytes;
     }
     std::vector<Done> done;
+    std::condition_variable published;
+    // Only called under mutex. The owner merges after it stops waiting.
+    void Complete(Done item) {
+        done.push_back(std::move(item));
+        published.notify_one();
+    }
     bool stopping = false;
     std::vector<std::thread> workers;
 
@@ -2168,6 +2413,9 @@ struct MetalAsyncProgramCompiler::Impl {
                 std::ranges::equal(ps.UserData().first(count),
                                    it->draw.state.Program(Stage::Ps).UserData().first(count))) return;
         }
+        // Never pair a new draw's users with a previous draw's captured ABI.
+        // Leave immutable retry jobs on their original, bounded lifetime.
+        if (!it->shapes.empty()) return;
         it->draw = draw;
         it->enqueued_at = now;
         demand.refresh_at = now + kMaxQueueAge / 2;
@@ -2200,7 +2448,7 @@ struct MetalAsyncProgramCompiler::Impl {
                 }
             }
         }
-        done.push_back(std::move(completed));
+        Complete(std::move(completed));
         if (candidates.empty()) return;
         const auto count = candidates.size();
         checking_ready += count;
@@ -2219,7 +2467,7 @@ struct MetalAsyncProgramCompiler::Impl {
         checking_ready -= count;
         for (auto& result : ready) {
             if (result.retained_bytes) --retained_queued;
-            done.push_back(std::move(result));
+            Complete(std::move(result));
         }
         if (candidates.empty() || stopping) return;
         warm_queue.splice(warm_queue.begin(), candidates);
@@ -2353,12 +2601,12 @@ struct MetalAsyncProgramCompiler::Impl {
             if (expired) {
                 CompileProfile().expired.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
-                done.push_back({job.base, std::move(job.key), {}, true});
+                Complete({job.base, std::move(job.key), {}, true});
                 continue;
             }
             auto* trace = job.demand->trace.get();
             if (trace) trace->read_start = CompileProfileNowNs();
-            auto built = BuildProgramsOffThread(compilers, job.draw, job.kind, !job.skip_direct);
+            auto built = BuildProgramsOffThread(compilers, job.draw, job.kind, !job.skip_direct, &job.shapes);
             if (trace) trace->read_finish = CompileProfileNowNs();
             bool warm = separate_warm && built.Built();
             const bool can_check = warm && built.raster && compilers.warm_raster && compilers.raster_prepared;
@@ -2393,7 +2641,7 @@ struct MetalAsyncProgramCompiler::Impl {
                         }
                         lock.lock();
                         if (stopping) return;
-                        done.push_back({.base = job.base, .key = std::move(job.key), .built = std::move(built),
+                        Complete({.base = job.base, .key = std::move(job.key), .built = std::move(built),
                                         .live_candidate = true, .unconfirmed_images = suspect});
                         continue;
                     }
@@ -2422,20 +2670,38 @@ struct MetalAsyncProgramCompiler::Impl {
                     // unprepared layout or retain its guest pointers for retry.
                     const auto now = read_clock();
                     auto stale = warm_queue.end();
-                    if (job.demand->Score(now) >= kRepeatedDraws) {
+                    const auto score = job.demand->Score(now);
+                    const auto replaceable = [](const auto& item) {
+                        return !item.result.retained_bytes &&
+                               (item.result.built.raster || item.result.built.direct_build);
+                    };
+                    if (score >= kRepeatedDraws) {
                         stale = std::find_if(warm_queue.begin(), warm_queue.end(), [&](const auto& item) {
-                            return !item.result.retained_bytes &&
-                                   (item.result.built.raster || item.result.built.direct_build) &&
-                                   now - item.demand->submitted > kDemandWindow &&
+                            return replaceable(item) && now - item.demand->submitted > kDemandWindow &&
                                    !item.demand->Score(now);
                         });
                     }
+                    if (stale == warm_queue.end() && job.demand->starved && score >= kRepeatedDraws) {
+                        // A starved strict Direct read may also take the place
+                        // of the weakest unstarved waiting build scoring at
+                        // most half as much. That build only loses its queue
+                        // slot: its own drop ages it in turn.
+                        unsigned weakest = score / 2 + 1;
+                        for (auto it = warm_queue.begin(); it != warm_queue.end(); ++it) {
+                            if (!replaceable(*it) || it->demand->starved) continue;
+                            const auto other = it->demand->Score(now);
+                            if (other < weakest) {
+                                stale = it;
+                                weakest = other;
+                            }
+                        }
+                    }
                     if (stale == warm_queue.end()) {
-                        done.push_back({.base = job.base, .key = std::move(job.key), .expired = true,
+                        Complete({.base = job.base, .key = std::move(job.key), .expired = true,
                                         .retry_later = true});
                         continue;
                     }
-                    done.push_back({.base = stale->result.base, .key = std::move(stale->result.key),
+                    Complete({.base = stale->result.base, .key = std::move(stale->result.key),
                                     .expired = true, .retry_later = true, .displaced = true});
                     warm_queue.erase(stale);
                 }
@@ -2450,7 +2716,7 @@ struct MetalAsyncProgramCompiler::Impl {
                         retained_bytes += charge;
                     }
                 } else {
-                    done.push_back({job.base, std::move(job.key), std::move(built), false, failed_inputs,
+                    Complete({job.base, std::move(job.key), std::move(built), false, failed_inputs,
                                     false, pressure});
                 }
             }
@@ -2554,6 +2820,26 @@ void MetalAsyncProgramCompiler::Merge(std::vector<MetalVerifiedRasterPrograms>& 
         if (item.key.size() == item.base.size()) impl.warming_first.erase(item.base);
         const auto pending = impl.pending.find(item.key);
         if (pending != impl.pending.end()) {
+            if (!item.key.empty() && pending->second.surface &&
+                std::getenv("ARMGT_DIRECT_COMPACT_PROBE")) {
+                static thread_local unsigned replies{};
+                if (++replies <= 2048)
+                    std::fprintf(stderr, "[armgt-direct-patch-job] hint=%016llx ready=%d exp=%d retry=%d draws=%zu age_us=%lld\n",
+                                 (unsigned long long)item.key.back(), int(item.built.Built()), int(item.expired),
+                                 int(item.retry_later), static_cast<std::size_t>(pending->second.draws),
+                                 (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                                     impl.read_clock()-pending->second.submitted).count());
+            }
+            if (item.base[2+3*static_cast<std::size_t>(Stage::Es)]==0x32c0043u &&
+                item.base[2+3*static_cast<std::size_t>(Stage::Vs)]==0x32c0084u &&
+                !item.key.empty() && std::getenv("ARMGT_DIRECT_PROBE_SURFACE")) {
+                static thread_local unsigned n{};
+                if (++n<=500) std::fprintf(stderr,"[ret117] hint=%016llx ready=%d exp=%d retry=%d count=%zu age=%lld\n",
+                    (unsigned long long)item.key.back(),int(item.built.Built()),int(item.expired),
+                    int(item.retry_later),static_cast<std::size_t>(pending->second.draws),
+                    (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                        impl.read_clock()-pending->second.submitted).count());
+            }
             if (const auto& t = pending->second.trace) {
                 const auto& built = item.built;
                 const auto vertex = built.raster ? built.raster->vertex.program.spirv.Hash() :
@@ -2592,10 +2878,13 @@ void MetalAsyncProgramCompiler::Merge(std::vector<MetalVerifiedRasterPrograms>& 
             continue;
         }
         if (item.expired) {
-            if (const auto ait = impl.attempts.find(item.key); ait != impl.attempts.end() && ait->second.tries > 0) {
-                --ait->second.tries;
-                if (item.retry_later) {
-                    ait->second.retry_after = impl.read_clock() + Impl::kDemandWindow / 2;
+            if (const auto ait = impl.attempts.find(item.key); ait != impl.attempts.end()) {
+                ait->second.starved += ait->second.starved < 255;
+                if (ait->second.tries > 0) {
+                    --ait->second.tries;
+                    if (item.retry_later) {
+                        ait->second.retry_after = impl.read_clock() + Impl::kDemandWindow / 2;
+                    }
                 }
             }
             impl.stats.pressure_retries += item.retry_later;
@@ -2609,6 +2898,7 @@ void MetalAsyncProgramCompiler::Merge(std::vector<MetalVerifiedRasterPrograms>& 
             impl.stats.ready_siblings += item.ready_sibling;
             impl.stats.pressure_hits += item.pressure_hit;
             if (!impl.failures.empty()) impl.failures.erase(item.key);
+            if (const auto ait = impl.attempts.find(item.key); ait != impl.attempts.end()) ait->second.starved = 0;
             Impl::GatherRegisters(impl.learned[item.base], item.built);
             AppendBuilt(std::move(item.built), raster, tessellation, geometry);
         } else {
@@ -2616,7 +2906,7 @@ void MetalAsyncProgramCompiler::Merge(std::vector<MetalVerifiedRasterPrograms>& 
             // One fresh capture at most. Repeating the same inputs, failing a
             // second time or throwing in the Metal warmup goes straight to sync.
             const auto attempt = impl.attempts.find(item.key);
-            if (attempt != impl.attempts.end()) attempt->second.image_failure = item.built.image_failure;
+            if (attempt != impl.attempts.end()) attempt->second.image_failure = std::move(item.built.image_failure);
             if (attempt == impl.attempts.end() || attempt->second.tries != 1) item.failed_inputs.reset();
             if (impl.failures.size() >= 8192) impl.failures.clear();
             impl.failures.insert_or_assign(std::move(item.key), item.failed_inputs);
@@ -2635,52 +2925,161 @@ bool MetalAsyncProgramCompiler::DeferOrdinaryRaster(const MetalGuestDraw& draw) 
 
 bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geometry_cache, bool ordinary_only) {
     auto& impl = *impl_;
+    const auto note56 = [&](unsigned site, bool ok) {
+        const auto& s=draw.state;
+        if (!ordinary_only && s.primitive == 9 && draw.count >= 40000 && (s.color.extent & 65535u) == 1920 &&
+            std::getenv("ARMGT_DIRECT_COMPACT_PROBE")) {
+            static thread_local unsigned misses{};
+            if (++misses <= 4096)
+                std::fprintf(stderr, "[armgt-direct-large-demand] n=%u hint=%016llx site=%u busy=%zu vs=%x ps=%x hs=%x\n",
+                             draw.count, (unsigned long long)metal::DirectPassDemand(draw), site,
+                             static_cast<std::size_t>(impl.outstanding), s.Program(Stage::Vs).Resources1(),
+                             s.Program(Stage::Ps).Resources1(), s.Program(Stage::Hs).Resources1());
+        }
+        if (!ordinary_only && s.stage_enable == 0xb0 && s.primitive == 2 &&
+            std::getenv("ARMGT_DIRECT_PROBE_SURFACE")) {
+            static thread_local std::map<std::pair<std::uint64_t, unsigned>, unsigned> seen;
+            const auto hint=metal::DirectPassDemand(draw);
+            unsigned n=seen.size()<4096 ? ++seen[{hint,site}] : 0;
+            if (n && !(n&(n-1)))
+                std::fprintf(stderr,"[ln117] hint=%016llx site=%u count=%u mask=%x db=%x busy=%zu ps=%x vs=%x\n",
+                             (unsigned long long)hint,site,n,s.color_target_mask,s.depth.control,
+                             static_cast<std::size_t>(impl.outstanding),s.Program(Stage::Ps).Resources1(),
+                             s.Program(Stage::Vs).Resources1());
+        }
+        static const bool miss_sites = [] {
+            const auto* flag = std::getenv("ARMGT_DIRECT_MISS_SITES");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (miss_sites && !ordinary_only && ((s.color.extent & 65535u) >= 1024 || !s.color_target_mask)) {
+            // One line per (stage registers, target format, exit site) at
+            // power-of-two counts: where a persistently missing draw stops.
+            static std::mutex sites_mutex;
+            static std::map<std::array<std::uint32_t, 6>, unsigned> sites;
+            const std::array<std::uint32_t, 6> k{s.Program(Stage::Vs).Resources1(), s.Program(Stage::Ps).Resources1(),
+                s.Program(Stage::Ps).Resources2(), s.color.info, s.primitive, site};
+            unsigned n = 0;
+            {
+                std::lock_guard lock(sites_mutex);
+                if (sites.size() < 2048 || sites.contains(k)) n = ++sites[k];
+            }
+            if (n && !(n & (n - 1)))
+                std::fprintf(stderr, "[armgt-direct-miss-site] vs=%x ps=%x/%x cb=%x prim=%u site=%u ok=%u n=%u "
+                             "size=%ux%u busy=%zu\n", k[0], k[1], k[2], k[3], k[4], site, unsigned(ok), n,
+                             s.color.extent & 65535u, s.color.extent >> 16, static_cast<std::size_t>(impl.outstanding));
+        }
+        if(!ordinary_only && s.shaders.ps_input_addr==2 && (s.color.extent&65535u)==1920 && (s.color.info==0x41730 || s.color.info==0x8824) && s.primitive==5 && std::getenv("ARMGT_DIRECT_PROBE_SURFACE")) {
+            static thread_local unsigned cnt56=0;
+            if(++cnt56<1000)std::fprintf(stderr,"[queue56] c=%x p=%x site=%u n=%u busy=%zu res=%d\n",s.color.info,s.Program(MetalGuestGraphicsStage::Ps).Resources1(),site,cnt56,static_cast<std::size_t>(impl.outstanding),int(metal::DirectResolveDemand(draw)));
+        }
+        return ok;
+    };
     auto base = ProgramMissKey(draw);
+    if (!ordinary_only && !draw.state.color_target_mask && !draw.state.color_export &&
+        draw.state.Program(MetalGuestGraphicsStage::Ps).Address()) {
+        // Diagnostics: colorless pixel passes reaching the queue (R499).
+        static std::atomic<unsigned> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 64)
+            std::fprintf(stderr, "[armgt-direct-colorless-queue] ps=%x kind=%u prim=%u\n",
+                         draw.state.Program(MetalGuestGraphicsStage::Ps).Resources1(), unsigned(base[0]),
+                         draw.state.primitive);
+    }
     // Keep all four stages in the key. The Direct pipeline builder compiles
     // the final raster pair and stores the validated ES/GS execution plan.
     if (base[0] == 2 && !ordinary_only && impl.compilers.capture_direct && !impl.compilers.raster &&
         !impl.compilers.geometry && metal::DirectLineCandidate(draw)) base[0] = 0;
+    if (base[0] == 1 && !ordinary_only && impl.compilers.capture_direct && !impl.compilers.raster &&
+        !impl.compilers.patch && metal::DirectQuadCandidate(draw)) base[0] = 0;
     const int kind = static_cast<int>(base[0]);
     if (!HasCompiler(impl.compilers, kind, has_geometry_cache)) {
         ++impl.stats.serial_no_compiler;
-        return false;
+        return note56(21, false);
     }
     auto key = impl.KeyFor(base, draw);
     const bool native_only = !kind && impl.compilers.capture_direct && !impl.compilers.raster;
     if (native_only) {
-        if (ordinary_only) return false;
+        if (ordinary_only) return note56(26, false);
         key.push_back(metal::DirectPassDemand(draw));
     }
     // Masked register words are 32-bit (or UINT64_MAX for an invalid
     // register). Do not join a Direct request already in flight.
     constexpr auto ordinary_tag = 1ull << 32;
     if (ordinary_only) key.push_back(ordinary_tag);
+    metal::DirectImageShapes shapes;
+    const auto capture_fetch = [&](const metal::DirectImageFailure& hint) {
+        const auto& vs = draw.state.Program(Stage::Vs);
+        const auto count = (vs.Resources2() >> 1) & 31u;
+        if (hint.fetch_slots && count <= vs.UserData().size())
+            shapes.formats = metal::CaptureFetchFormats(*impl.compilers.memory, vs.UserData().first(count),
+                                                        hint.fetch_slots);
+    };
     if (const auto it = impl.failures.find(key); !ordinary_only && it != impl.failures.end() &&
         (!it->second || *it->second == Impl::InputHash(draw))) {
         // Strict Direct has no serial fallback. Probe only the exact failed
-        // image header, on demand, no more than once per half queue window.
+        // descriptor slots on demand at most once per half queue window.
         // Valid changes still require a fresh reader and the normal guards.
         bool changed = false;
         if (native_only) {
             const auto failed = impl.attempts.find(key);
             if (failed != impl.attempts.end() && failed->second.tries < Impl::kMaxAttempts &&
-                failed->second.image_failure.root != 0xff) {
+                (failed->second.image_failure.root != 0xff || failed->second.image_failure.fetch_slots)) {
                 auto& retry = failed->second;
                 const auto now = impl.read_clock();
                 if (now >= retry.failure_backoff) {
                     retry.failure_backoff = now + Impl::kMaxQueueAge / 2;
-                    const auto& ps = draw.state.Program(MetalGuestGraphicsStage::Ps);
-                    const auto count = (ps.Resources2() >> 1) & 31u;
-                    changed = count <= ps.UserData().size() && retry.image_failure.Changed(
-                        impl.compilers.memory->map,ps.UserData().first(count));
+                    if (retry.image_failure.root == 0xff) {
+                        // A wrapped fetch ring may have rejected the vertex stage
+                        // before any image was read. Require a complete, stable
+                        // set of live format controls, not just a changed pointer.
+                        capture_fetch(retry.image_failure);
+                        changed = !shapes.formats.empty();
+                    } else {
+                        const auto& ps = draw.state.Program(MetalGuestGraphicsStage::Ps);
+                        const auto count = (ps.Resources2() >> 1) & 31u;
+                        changed = count <= ps.UserData().size() && retry.image_failure.Changed(
+                            impl.compilers.memory->map, ps.UserData().first(count));
+                    }
+                }
+            }
+        }
+        bool revived = false;
+        if (!changed && native_only && impl.outstanding < Impl::kReviveOutstanding) {
+            const auto now = impl.read_clock();
+            auto& revive = impl.attempts[key];
+            const auto interval = [&] {
+                return Impl::kReviveBase * (1u << std::min(revive.revivals, Impl::kReviveSteps));
+            };
+            if (revive.revive_at == std::chrono::steady_clock::time_point{}) {
+                revive.revive_at = now + interval();
+            } else if (now >= revive.revive_at) {
+                ++revive.revivals;
+                revive.revive_at = now + interval();
+                revive.tries = 0;
+                changed = revived = true;
+                static const bool trace = [] {
+                    const auto* flag = std::getenv("ARMGT_DIRECT_MISS_SITES");
+                    return flag && std::strcmp(flag, "1") == 0;
+                }();
+                static unsigned logged = 0;
+                if (trace && logged < 4096) {
+                    ++logged;
+                    const auto& s = draw.state;
+                    std::fprintf(stderr, "[armgt-direct-revive] vs=%x ps=%x/%x cb=%x round=%u busy=%zu\n",
+                                 s.Program(Stage::Vs).Resources1(), s.Program(Stage::Ps).Resources1(),
+                                 s.Program(Stage::Ps).Resources2(), s.color.info, revive.revivals,
+                                 static_cast<std::size_t>(impl.outstanding));
                 }
             }
         }
         if (!changed) {
             ++impl.stats.serial_failed;
-            return false;
+            return note56(56, false);
         }
         impl.failures.erase(it);
+        // A fresh descriptor retry restarts the revival clock at its next failure.
+        if (!revived)
+            if (const auto a = impl.attempts.find(key); a != impl.attempts.end())
+                a->second.revive_at = {};
     }
     auto existing = impl.pending.find(key);
     const auto existing_family = existing == impl.pending.end()
@@ -2700,7 +3099,7 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         impl.RequestAgain(existing->second, draw);
         ++impl.stats.pending_misses;
         ++impl.stats.skipped_draws;
-        return true;
+        return note56(78, true);
     }
     // During discovery allow one additional material, even if a rotating
     // descriptor ring supplies many different pointers for the same object.
@@ -2712,7 +3111,7 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         existing_family->second.blocked.Record(impl.read_clock());
         ++impl.stats.base_limit_misses;
         ++impl.stats.skipped_draws;
-        return true;
+        return note56(90, true);
     }
     if (impl.attempts.size() >= 8192) impl.attempts.clear();
     auto& attempts = impl.attempts[key];
@@ -2727,7 +3126,7 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         // Pressure-only retries use the live warm-slot check below.
         if (now < attempts.failure_backoff) {
             ++impl.stats.skipped_draws;
-            return true;
+            return note56(105, true);
         }
     }
     if (attempts.tries >= Impl::kMaxAttempts) {
@@ -2735,7 +3134,21 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         if (impl.failures.size() >= 8192) impl.failures.clear();
         impl.failures.insert_or_assign(key, std::nullopt);
         ++impl.stats.serial_attempts;
-        return false;
+        return note56(113, false);
+    }
+    if (native_only && !attempts.image_failure.table.empty()) {
+        // This is the draw that triggered a retry, not the rejected draw.
+        // Only freeze its validated image types, before the ring is reused.
+        // Keep guest reads outside the queue lock.
+        const auto& ps = draw.state.Program(MetalGuestGraphicsStage::Ps);
+        const auto count = (ps.Resources2() >> 1) & 31u;
+        if (count <= ps.UserData().size())
+            shapes = attempts.image_failure.Capture(impl.compilers.memory->map,ps.UserData().first(count));
+        if (!shapes.empty()) capture_fetch(attempts.image_failure);
+    } else if (native_only && shapes.empty() && attempts.image_failure.root == 0xff &&
+               attempts.image_failure.fetch_slots) {
+        // A new SGPR hash also invalidates the failed specialization.
+        capture_fetch(attempts.image_failure);
     }
     std::optional<std::pair<MissKey, Impl::SpecKey>> evicted;
     bool wake_burst = false;
@@ -2747,7 +3160,12 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         // A full warm queue can block every new reader. Leave a few slots
         // within the same limit for shaders needed by several live draws.
         const auto reserve = impl.warm_queue.size() >= 24 ? Impl::kReaderReserve : Impl::kDemandReserve;
-        const auto limit = draws >= Impl::kRepeatedDraws ? Impl::kMaxQueued : Impl::kMaxQueued - reserve;
+        const bool resolve = native_only && (metal::DirectResolveDemand(draw) || metal::DirectUiMaskDemand(draw));
+        const bool surface = native_only && metal::DirectSurfaceDemand(draw);
+        const auto repeated_reserve = native_only ? Impl::kResolveReserve : 0u;
+        const unsigned starved = native_only ? attempts.starved : 0u;
+        const auto held = (surface || starved || draws >= Impl::kRepeatedDraws) ? repeated_reserve : reserve;
+        const auto limit = resolve ? Impl::kMaxQueued : Impl::kMaxQueued - held;
         const bool cooling = now < attempts.retry_after &&
                              impl.WarmSlots() >= Impl::kWarmLimit;
         unsigned family_weight = 0;
@@ -2768,17 +3186,39 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
                 }
             }
         }
-        if ((queued >= limit && !family_weight) || cooling) {
+        // After kRefusedDisplace refusals in a row, a strict Direct read may
+        // take the place of the newest unread job that has neither waited
+        // as long nor carries a priority of its own. The displaced key ages
+        // in turn, so a saturated queue rotates instead of starving a draw.
+        auto refused_victim = impl.queue.end();
+        if (native_only && !cooling && queued >= limit && !family_weight &&
+            attempts.refused >= Impl::kRefusedDisplace) {
+            for (auto it = impl.queue.end(); it != impl.queue.begin();) {
+                --it;
+                const auto* d = it->demand;
+                if (!d || d->starved || d->resolve || d->surface || it->skip_direct) continue;
+                const auto vit = impl.attempts.find(it->key);
+                if (vit != impl.attempts.end() && vit->second.refused) continue;
+                refused_victim = it;
+                break;
+            }
+        }
+        if (refused_victim != impl.queue.end()) {
+            evicted.emplace(refused_victim->base, std::move(refused_victim->key));
+            impl.queue.erase(refused_victim);
+            ++impl.stats.refused_displaced;
+        } else if ((queued >= limit && !family_weight) || cooling) {
             // Keep fresh jobs eligible for compilation. Otherwise a single large
             // draw list can evict the entire queue repeatedly between worker pops.
             if (cooling || impl.queue.empty() || now - impl.queue.front().enqueued_at <= Impl::kMaxQueueAge) {
+                if (native_only && !cooling) attempts.refused += attempts.refused < 255;
                 if (const auto family = impl.pending_per_base.find(base); family != impl.pending_per_base.end()) {
                     family->second.blocked.Record(now);
                 }
                 impl.stats.repeated_full += draws >= Impl::kRepeatedDraws;
                 ++impl.stats.queue_limit_misses;
                 ++impl.stats.skipped_draws;
-                return true;
+                return note56(171, true);
             }
             evicted.emplace(impl.queue.front().base, std::move(impl.queue.front().key));
             impl.queue.pop_front();
@@ -2795,11 +3235,16 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         ++family.pending;
         if (family_weight) family.blocked.Record(now, family_weight);
         demand.blocked = &family.blocked;
+        demand.resolve = resolve;
+        demand.surface = surface;
+        demand.starved = std::max(starved, attempts.refused >= Impl::kRefusedDisplace ? 1u : 0u);
+        attempts.refused = 0;
         demand.direct.Record(now, draws);
         demand.draws = draws;
         demand.trace = metal::PipelineDemandTrace::Create(draws);
         attempts.waiting = 0;
-        impl.queue.push_back({base, std::move(key), kind, now, draw, &demand, ordinary_only || attempts.skip_direct});
+        impl.queue.push_back({base, std::move(key), kind, now, draw, &demand, ordinary_only || attempts.skip_direct,
+                              std::move(shapes)});
         wake_burst = impl.use_burst && impl.queue.size() >= Impl::kBurstThreshold;
     }
     if (evicted) {
@@ -2807,8 +3252,9 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
         if (const auto pit = impl.pending_per_base.find(evicted->first); pit != impl.pending_per_base.end()) {
             if (--pit->second.pending == 0) impl.pending_per_base.erase(pit);
         }
-        if (const auto ait = impl.attempts.find(evicted->second); ait != impl.attempts.end() && ait->second.tries > 0) {
-            --ait->second.tries;
+        if (const auto ait = impl.attempts.find(evicted->second); ait != impl.attempts.end()) {
+            ait->second.starved += ait->second.starved < 255;
+            if (ait->second.tries > 0) --ait->second.tries;
         }
         --impl.outstanding;
     }
@@ -2820,7 +3266,16 @@ bool MetalAsyncProgramCompiler::Queue(const MetalGuestDraw& draw, bool has_geome
     ++impl.outstanding;
     ++impl.stats.enqueued;
     ++impl.stats.skipped_draws;
-    return true;
+    return note56(214, true);
+}
+
+bool MetalAsyncProgramCompiler::WaitDirectUntil(std::chrono::steady_clock::time_point deadline) {
+    auto& impl = *impl_;
+    if (!impl.compilers.capture_direct || impl.compilers.raster) return false;
+    std::unique_lock lock(impl.mutex);
+    return impl.published.wait_until(lock, deadline, [&] {
+        return impl.done.size() == impl.outstanding || impl.stopping;
+    }) && !impl.stopping;
 }
 
 bool MetalAsyncProgramCompiler::Busy() const {
@@ -2911,15 +3366,60 @@ std::optional<std::vector<MetalGraphicsBatch>> ResolveMetalGraphicsBatches(
         compilers.async->Merge(raster, tessellation, geometry);
         if (compilers.direct_only) {
             // No synchronous translation, precompiled fallback or ordinary
-            // retry is permitted, even for full-screen or initializing draws.
-            const std::function<bool(std::size_t)> preview = [&](std::size_t index) {
-                if (!compilers.async_can_defer || compilers.async_can_defer(index))
-                    return compilers.async->Defer(draws[index], false);
-                return true;
+            // retry is permitted. Even the optional cold-load check waits
+            // only for bounded worker jobs, then matches the full live draw.
+            using Clock = MetalDirectFirstUse::Clock;
+            auto* window = compilers.direct_first_use;
+            const bool warm = window && window->remaining > Clock::duration::zero();
+            std::vector<std::size_t> missed;
+            bool requested = false;
+            bool queue = true;
+            const std::function<bool(std::size_t)> preview = [&](std::size_t i) {
+                if (warm) missed.push_back(i);
+                else if (compilers.direct_missing) compilers.direct_missing(i);
+                if (!queue || (compilers.async_can_defer && !compilers.async_can_defer(i))) return true;
+                const bool deferred = compilers.async->Defer(draws[i], false);
+                requested |= deferred;
+                return deferred;
             };
-            return SelectBatches(memory, draws, raster, tessellation, error, profiles(), depth_strides,
-                                 GraphicsProgramCache{raster, tessellation, geometry, compilers}, index,
-                                 validation_epoch, &preview);
+            const auto select = [&] {
+                return SelectBatches(memory, draws, raster, tessellation, error, profiles(), depth_strides,
+                                     GraphicsProgramCache{raster, tessellation, geometry, compilers}, index,
+                                     validation_epoch, &preview);
+            };
+            auto selected = select();
+            if (!warm || !selected || missed.empty()) return selected;
+            const auto before = missed.size();
+            // More unique materials can be visible than fit in one queue.
+            // Never spin on an unsupported program or an empty queue.
+            for (unsigned wave = 0; wave < 4 && requested && compilers.async->Busy(); ++wave) {
+                const auto start = Clock::now();
+                const bool drained = compilers.async->WaitDirectUntil(start + window->remaining);
+                const auto elapsed = Clock::now() - start;
+                window->waited += elapsed;
+                window->remaining -= std::min(elapsed, window->remaining);
+                ++window->waits;
+                window->timed_out += !drained;
+                const auto previous = raster.size();
+                compilers.async->Merge(raster, tessellation, geometry);
+                // Unwatched guest code may have changed during the wait.
+                // Refresh code snapshots without throwing away page watches,
+                // compiled programs or the incremental lookup buckets.
+                if (index && index->Raw()) {
+                    for (auto& [address, entry] : index->Raw()->code_cache) entry.validated_epoch = 0;
+                }
+                queue = drained && wave < 3 && raster.size() > previous &&
+                        window->remaining > Clock::duration::zero();
+                requested = false;
+                missed.clear();
+                selected = select();
+                if (!selected || !queue || missed.empty()) break;
+            }
+            window->attempted += before;
+            if (selected && before > missed.size()) window->recovered += before - missed.size();
+            if (compilers.direct_missing)
+                for (auto i : missed) compilers.direct_missing(i);
+            return selected;
         }
         if (compilers.async_can_defer && compilers.parallel) {
             std::vector<std::size_t> sync_misses;

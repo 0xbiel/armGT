@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,6 +24,9 @@ struct VertexState {
     // Optional resolution of control bits for typed V# loads in the VS body.
     // The callback sees only verified descriptor provenance.
     std::function<std::optional<std::uint32_t>(const Resource&)> buffer_control{};
+    // The same GCN sample can read a 2D coordinate or a packed cube face.
+    // The caller must specialize on and revalidate the resolved shape.
+    std::function<std::optional<ImageView>(const Resource&, bool comparison)> image_view{};
     unsigned vgpr_comp_count{3}; // SPI_SHADER_PGM_RSRC1_VS[25:24]
     bool guarded_parameters{}; // requires per-draw immutable byte validation
     // Optional, exact paired fragment side. Read only during compilation.
@@ -30,6 +34,8 @@ struct VertexState {
     const IoState* pixel_io{};
     unsigned pixel_users{};
     bool allow_selector_guard{}; // caller enforces VertexEntry::requires_selector_guard
+    bool allow_plain_array_address{}; // An actual 2D descriptor ignores the DA coordinate.
+    bool allow_empty_image{}; // Caller verifies every word again before binding.
 };
 
 // Exact PS buffer descriptor. A table load uses a root SGPR pair plus
@@ -62,6 +68,8 @@ struct VertexControl {
     // When a matched PS reads an optional varying only under the same
     // flag, its immutable draw snapshot can rule out a missing VS value.
     std::uint32_t pixel_flags{kNoSgpr}, pixel_table_word{kNoSgpr};
+    // Widest explicit typed load (bytes) the live V# must cover.
+    std::uint32_t explicit_bytes{16};
     [[nodiscard]] PixelFlagSource PixelSource() const { return {pixel_flags,pixel_table_word}; }
     bool operator==(const VertexControl&) const = default;
 };
@@ -86,13 +94,23 @@ struct VertexEntry {
     std::vector<VertexControl> buffer_controls;
     std::uint32_t instruction_count{};
     VertexSections sections;
-    // When POS1.Z is exactly an immutable scalar root load, the encoder
-    // can verify its view-relative array index from the same upload.
+    // A scalar root or static unformatted buffer load copied to POS1.Z.
+    // Validate the view-relative index from the very bytes the VS reads.
     struct LayerLoad { std::uint32_t resource{}, offset_bytes{}; };
     std::optional<LayerLoad> layer_load;
     // Validate fetch attribute 2 (zero-based), decoded Y in (-1,3),
     // for every vertex against the actual immutable upload on each draw.
     bool requires_selector_guard{};
+    // The sole raw V# holds a byte displacement from SPI_SHADER_PGM_LO_VS.
+    // Rebase at capture, never when creating a cacheable shader.
+    bool program_relative{};
+    // Nonzero: a general in-program constant table of this many bytes
+    // (see LowerProgramConstants); zero for the fixed triangle table.
+    std::uint32_t program_table_bytes{};
+    // Immutable descriptor indices and instructions for the shared sampler
+    // planner. Only present for shaders that read a texture.
+    std::shared_ptr<const FragmentInfo> samples;
+    bool quad_domain{}; // post-tessellation vertex signature, not vertex_id
 };
 
 struct VertexModule {

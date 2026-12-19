@@ -54,7 +54,7 @@ std::optional<ColorReinterpretLayout> SliceLayout(const MetalGuestTexture& image
         layout.tiling = ReinterpretThin2D;
         layout.bank_xor = (7u * (image.guest_first_layer + layer)) & 15u;
         tile_width = 128;
-        tile_height = 64 * (4 / bytes);
+        tile_height = 64 * std::max(1u, 4u / bytes);
         break;
     default:
         return {};
@@ -179,9 +179,11 @@ id<MTLTexture> EncodeMetalColorReinterpret(
         error = "Metal color reinterpret requires an uncommitted command buffer with retained references";
         return nil;
     }
-    if (target.format != MetalGuestTextureFormat::Rg11b10Float || target.type != MetalGuestTextureType::Texture2D ||
+    const bool rgba16 = target.format == MetalGuestTextureFormat::Rgba16Float && !target.repack_11_11_10;
+    if ((!rgba16 && target.format != MetalGuestTextureFormat::Rg11b10Float) ||
+        target.type != MetalGuestTextureType::Texture2D || target.sample_count != 1 ||
         target.layers != 1 || target.mips.size() != 1 || sources.empty()) {
-        error = "Metal color reinterpret requires a single RG11B10Float 2D mip and at least one producer";
+        error = "Metal color reinterpret requires a single RG11B10Float or RGBA16Float 2D mip and at least one producer";
         return nil;
     }
     const auto& mip = target.mips.front();
@@ -193,7 +195,7 @@ id<MTLTexture> EncodeMetalColorReinterpret(
         return nil;
     }
 
-    const auto row_bytes = Align(4u * mip.width, kBlitAlignment);
+    const auto row_bytes = Align(target.BytesPerBlock() * mip.width, kBlitAlignment);
     const auto output_bytes = row_bytes * mip.height;
     auto linear_bytes = output_bytes;
     std::vector<SourceCopy> copies;
@@ -222,7 +224,8 @@ id<MTLTexture> EncodeMetalColorReinterpret(
     }
     if (!PreparePipelines(device, pipelines, error)) return nil;
 
-    auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+    const auto pixel_format = rgba16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float;
+    auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel_format
                                                                           width:mip.width height:mip.height mipmapped:NO];
     descriptor.storageMode = MTLStorageModePrivate;
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
@@ -266,7 +269,7 @@ id<MTLTexture> EncodeMetalColorReinterpret(
     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     const auto extent = MTLSizeMake(mip.width, mip.height, 1);
-    const ColorReinterpretDetile detile{*layout, static_cast<std::uint32_t>(row_bytes / 4), target.repack_11_11_10};
+    const ColorReinterpretDetile detile{*layout, static_cast<std::uint32_t>(row_bytes / 4), target.repack_11_11_10, rgba16};
     [compute setComputePipelineState:pipelines.detile];
     [compute setBuffer:guest offset:0 atIndex:0];
     [compute setBuffer:linear offset:0 atIndex:1];

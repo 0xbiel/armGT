@@ -109,6 +109,16 @@ void MixedBarycentricModes() {
     accepts();
     state.io.assembly=TriangleAssembly::Strip;
     rejects();
+    // The backedge cannot make perspective I live if every lane replaces
+    // v0 after the loop. A branch bypassing that write still needs raw I.
+    {
+        const auto original=words;
+        words.insert(words.begin()+4,{0xbe940382u,0x81148114u,0xbf85fffeu,0x7e00030cu});
+        CHECK(accepts().find("air.barycentric_coord")==S::npos);
+        words.insert(words.begin()+7,0xbf880001u);
+        rejects();
+        words=original;
+    }
     words[5]=f.code[4].hi;
     CHECK(accepts().find("air.barycentric_coord")==S::npos);
     state.io.assembly=TriangleAssembly::Fan;
@@ -187,7 +197,31 @@ void PredicatedBarycentricReuse() {
     // A then-arm jumps over the vote producer straight to SCC0.
     check({cmp,0xbf840002u,0xbf800000u,0xbf820001u,update,kill,whole},Failure::Scalar);
     check({update,kill,whole,next,kill,whole},Failure::None,true);
+    constexpr U set_m0 = 0xbefc0380u, move_scc = 0xbefc03fdu;
+    check({update,set_m0,kill,whole,next,kill,whole},Failure::None,true);
+    check({update,set_m0,kill,whole,next,set_m0,kill,whole},Failure::None,true);
+    check({update,clobber_high,kill,whole,next,kill,whole},Failure::Scalar);
+    check({update,move_scc,kill,whole,next,kill,whole},Failure::Scalar);
+    check({cmp,skip,update,set_m0,kill,whole,next,kill,whole},Failure::Scalar);
     check({update,kill,whole,cmp,next,kill,whole,next,kill,whole},Failure::None,true);
+    // A scalar fetch may separate the common exit branch from its WQM.
+    // The following material temporarily selects a subset of lanes.
+    constexpr U fetch=0xc0020100u, save4=0xbe842400u, restore4=0xbefe0404u;
+    constexpr U skip_empty=0xbf880001u, nop=0xbf800000u;
+    check({update,kill,fetch,whole,next,kill,whole},Failure::None,true);
+    // The first alpha test keeps whole-quad EXEC and only refines coverage.
+    constexpr U save_pixels=0xbe82047eu, enter=0xbefe0a7eu;
+    check({save_pixels,enter,next,kill,nop,next,kill,fetch,whole},Failure::None,true);
+    check({save_pixels,enter,next,kill,save4,skip_empty,nop,restore4,next,kill,whole},Failure::None,true);
+    check({save_pixels,next,kill,nop,next,kill,whole},Failure::Scalar);
+    check({save_pixels,enter,next,kill,clobber_high,next,kill,whole},Failure::Scalar);
+    check({save_pixels,enter,next,kill,restored,next,kill,whole},Failure::Scalar);
+    check({save_pixels,enter,cmp,skip,next,kill,nop,next,kill,whole},Failure::Scalar);
+    check({save_pixels,enter,next,kill,skip,nop,next,kill,whole},Failure::Scalar);
+    check({update,kill,whole,save4,skip_empty,nop,restore4,next,kill,whole},Failure::None,true);
+    check({update,kill,whole,save4,skip_empty,nop,next,kill,whole},Failure::Scalar);
+    check({update,kill,whole,save4,skip_empty,clobber_low,restore4,next,kill,whole},Failure::Scalar);
+    check({update,kill,whole,save4,skip_empty,restore4,next,kill,whole},Failure::Scalar);
     check({update,kill,whole,clobber_low,next,kill,whole},Failure::Scalar);
     check({update,kill,whole,clobber_high,next,kill,whole},Failure::Scalar);
     check({update,kill,whole,restored,next,kill,whole},Failure::Scalar);
@@ -274,6 +308,7 @@ void Validation() {
     CHECK(io->arguments[0].name=="%p7" && io->arguments[1].name=="%p8");
     CHECK(!io->values[0].empty() && io->values[1].empty() && !io->values[2].empty());
     CHECK(io->initial[0]==io->initial[2] && io->initial[1]==io->initial[3]);
+    CHECK(!io->initial[7].empty() && b.Body().find("fdiv float 1.000000e+00, ")!=S::npos);
     CHECK(io->initial[9]=="%direct_coverage" && io->initial[10].empty());
     CHECK(b.Body().find("-1082130432")!=S::npos);
     f.s.baryc=0x1100000u;

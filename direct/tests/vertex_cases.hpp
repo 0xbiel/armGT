@@ -29,6 +29,7 @@ enum class Case {
     Exec,
     Cmpx,
     Vcc,
+    SignedBytes,
     PackedFetch,
     PackedBody,
     GuardedFetch,
@@ -46,7 +47,7 @@ struct Fixture {
     bool Branch() const {
         return kind == Case::Scc || kind == Case::Exec || kind == Case::Cmpx || kind == Case::Vcc;
     }
-    bool Packed() const { return kind == Case::PackedFetch || kind == Case::PackedBody; }
+    bool Packed() const { return kind == Case::PackedFetch || kind == Case::PackedBody || kind == Case::SignedBytes; }
     bool Paired() const { return kind == Case::GuardedPair || kind == Case::GuardedTable; }
     bool Guarded() const {
         return kind == Case::GuardedFetch || kind == Case::GuardedEmpty || Paired();

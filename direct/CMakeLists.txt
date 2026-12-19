@@ -24,6 +24,7 @@ add_library(armgt_direct STATIC
     src/bindings.cpp
     src/compiler.cpp
     src/sky.cpp
+    src/reflection.cpp
     src/air_buffer.cpp
     src/air_image.cpp
     src/air_scalar.cpp
@@ -35,6 +36,7 @@ add_library(armgt_direct STATIC
     src/air_vertex_io.cpp
     src/air_vertex_fetch.cpp
     src/air_local.cpp
+    src/quad.cpp
     src/tools.cpp
 )
 target_include_directories(armgt_direct PUBLIC include)
@@ -44,7 +46,7 @@ set_target_properties(armgt_direct PROPERTIES CXX_EXTENSIONS OFF)
 if(ARMGT_BUILD_TESTS)
     foreach(component IN ITEMS decode flow vector resources lower buffer image sparse_status null_depth relative spills root_bound bind bind_pipeline build_cache
                                io integer triangle sky air_buffer air_image air_scalar air_vector air_io air_deferred
-                               air_vertex air_vertex_io air_vertex_fetch patch)
+                               air_vertex air_vertex_io air_vertex_fetch patch quad)
         add_executable(test_direct_${component} tests/test_${component}.cpp)
         target_link_libraries(test_direct_${component} PRIVATE armgt_direct)
         target_compile_options(test_direct_${component} PRIVATE

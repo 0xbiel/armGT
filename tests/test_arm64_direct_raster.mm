@@ -3,6 +3,7 @@
 #include "armgt/direct/compiler.hpp"
 #include "../direct/tests/triangle_fixture.hpp"
 #include "../metal-backend/src/metal_direct_link.h"
+#include "../metal-backend/src/metal_direct_image_snapshot.h"
 #include "../metal-backend/src/metal_direct_mip.h"
 #include "../metal-backend/src/metal_direct_readonly_depth.h"
 #include "../metal-backend/src/metal_direct_volume.h"
@@ -903,20 +904,24 @@ void RunDirectComputeCube(bool ace = false, bool publish = false) {
                   : "[PASS] Direct compute cube, mixed and complete levels, partial tail rejection");
 }
 
-void RunDirectComputeSkyCube(bool atlas = false) {
+void RunDirectComputeSkyCube(bool atlas = false, Word side = 64, bool prefix = false,
+                             Word base = 0, bool single = false) {
+    const Word levels = std::bit_width(side);
+    const Word count = atlas ? (side == 128 ? 137u : 205u) : 1u;
+    const Word guest_mib = atlas ? (side == 128 ? 128u : 64u) : 16u;
     GuestMemoryMap memory;
-    InitializeGuest(memory, false, (atlas ? 64u : 16u) << 20);
+    InitializeGuest(memory, false, guest_mib << 20);
     constexpr auto kernel = kGuestBase + 0x400, table = kGuestBase + 0x900;
-    const auto destination = kGuestBase + (1ull << 20), source = kGuestBase + ((atlas ? 56ull : 2ull) << 20);
+    const auto destination = kGuestBase + (1ull << 20), source = kGuestBase + ((guest_mib - 8ull) << 20);
     cube_test::Fixture cube;
-    cube.SkyCopy();
+    cube.SkyCopy(side);
     cube.table[0] = Word(destination >> 8);
     cube.table[8] = Word(source >> 8);
     if (atlas) {
-        cube.table[4] |= 204;
-        cube.table[5] = 1229u << 13;
+        cube.table[4] |= count - 1;
+        cube.table[5] = (6 * count - 1) << 13;
     }
-    cube.table[16] = atlas ? 204 : 0;
+    cube.table[16] = prefix ? base : count - 1;
     const Word first = cube.table[16] * 6;
     WriteGuestGcn(memory, kernel, cube.guest.code);
     const auto decode = [&](unsigned index) {
@@ -924,15 +929,16 @@ void RunDirectComputeSkyCube(bool atlas = false) {
             MetalGuestTextureFormat::Rg11b10Float, MetalGuestTextureType::Texture2DArray);
     };
     const auto from = decode(8), to = decode(0);
-    ARMGT_CHECK(from && to && from->mips.size() == 7 && to->mips.size() == 7);
-    ARMGT_CHECK(from->repack_11_11_10 && to->repack_11_11_10 && from->layers == 6 && to->layers == (atlas ? 1230 : 6));
-    // DA=1 samples the 64x64 7-mip BGR1 sky cube array at cube 0 or 204, face 2, explicit mip 4.
+    ARMGT_CHECK(from && to && from->mips.size() == levels && to->mips.size() == levels);
+    ARMGT_CHECK(from->repack_11_11_10 && to->repack_11_11_10 && from->layers == 6 && to->layers == 6 * count);
+    // DA=1 samples the last logical cube; DA=0 samples the first. Both read face 2, mip 4.
     Word sample[]{
         0xbeeb03ff, 0, 0x7e0002ff, 0x3fc00000, 0x7e0202ff, 0x3fc00000,
         0x7e0402ff, 0x40000000, 0x7e0602ff, 0x40800000,
         0xf0904f00, 0x00400400, 0xbf8c0000, 0xf800180f, 0x07060504, 0xbf810000,
     };
-    sample[7] = std::bit_cast<Word>(float(8 * cube.table[16] + 2));
+    if (prefix) sample[10] &= ~(1u << 14);
+    sample[7] = std::bit_cast<Word>(float(8 * (cube.table[16] - base) + 2));
     WriteGuestGcn(memory, kFragmentAddress, sample);
     Probe probe{Scenario::Air};
     active = &probe;
@@ -949,6 +955,10 @@ void RunDirectComputeSkyCube(bool atlas = false) {
     const auto fragment = std::ranges::find(draw, 0xc0107600u);
     ARMGT_CHECK(fragment != draw.end());
     std::copy_n(cube.table.begin(), 8, fragment + 6);
+    // Only the sample view starts inside the physical atlas. Keep the
+    // producer unchanged to catch incorrect rebasing of either mip or layer.
+    fragment[11] |= base * 6;
+    if (single) fragment[11] = (base * 6) | ((base * 6 + 5) << 13);
     fragment[16] = 1u << 26;
     DrawCommandsUntilReady(backend, memory, 0xff000000u, draw);
     const std::vector<Word> seed(draw.begin(), fragment);
@@ -975,9 +985,9 @@ void RunDirectComputeSkyCube(bool atlas = false) {
         0xc0027602u, 0x212u, cube.dispatch.pgm_rsrc1, cube.dispatch.pgm_rsrc2,
         0xc0037602u, 0x207u, 8u, 8u, 1u,
         0xc0027602u, 0x240u, Word(table), Word(table >> 32),
-        0xc0031502u, 4u, 4u, 6u, 1u};
-    for (Word i = 0; i < 7; ++i) {
-        const auto level = (i + 4) % 7;
+        0xc0031502u, side / 16, side / 16, 6u, 1u};
+    for (Word i = 0; i < levels; ++i) {
+        const auto level = (i + 4) % levels;
         cube.table[17] = cube.table[19] = level;
         const auto& mip = from->mips[level];
         const auto stride = from->GuestLayerBytes(mip);
@@ -992,10 +1002,10 @@ void RunDirectComputeSkyCube(bool atlas = false) {
         ARMGT_CHECK(memory.WriteDirect(src, pixels.data(), 6 * stride));
         backend.SubmitAsc(1, dispatch.data(), dispatch.size());
         ARMGT_CHECK(memory.IsRangeFullyGpuWritten(destination + to->mips[level].guest_offset + first * stride, 6 * stride));
-        if (i == 0) check(true); // Mixed GPU mip 4 + 6 CPU mips.
+        if (i == 0) check(true); // Mixed GPU mip 4 and CPU mips.
     }
-    check(true); // All 7 GPU mips.
-    const auto tail = destination + to->mips[6].guest_offset + first * to->GuestLayerBytes(to->mips[6]);
+    check(true); // All mips of the sampled cube now have GPU owners.
+    const auto tail = destination + to->mips.back().guest_offset + first * to->GuestLayerBytes(to->mips.back());
     backend.NotifyGuestWrite(tail, 256);
     std::array<Word, 64> replacement{};
     ARMGT_CHECK(memory.WriteDirect(tail, replacement.data(), sizeof(replacement)));
@@ -1007,8 +1017,8 @@ void RunDirectComputeSkyCube(bool atlas = false) {
     backend.UnmapComputeQueue(1);
     backend.Shutdown();
     active = nullptr;
-    std::puts(atlas ? "[PASS] Direct mixed 205-cube atlas, last cube and partial invalidation" :
-              "[PASS] Direct 64x64 7-mip BGR1 DA=1 sky cube on ACE");
+    std::printf("[PASS] Direct %ux%u BGR1 cube array on ACE, %u cube(s), %s cube and partial invalidation\n",
+                side, side, count, single ? "single" : base ? "offset" : prefix ? "first" : "last");
 }
 
 void RunDirectTwoCubes() {
@@ -1541,8 +1551,10 @@ void RunDirectHtile() {
         0x7e0202ffu, 0x3e800000u,
         0x7e0402ffu, 0x3e800000u,
         0x7e06020du,
-        0xf0000100u | (1u << 14) | (40u << 18), (2u << 21) | (4u << 8),
-        0xbf8c0000u, 0xf800180fu, 0x04040404u, 0xbf810000u,
+        0xf0000101u | (1u << 14) | (40u << 18), (2u << 21) | (4u << 8),
+        // Add an independent live parameter. This keeps the PS argument
+        // table present even when the comparison itself is inactive.
+        0xbf8c0000u, 0x0608080eu, 0xf800180fu, 0x04040404u, 0xbf810000u,
     };
     WriteGuestGcn(memory, kFragmentAddress, image);
     Probe probe{Scenario::Air};
@@ -1566,9 +1578,9 @@ void RunDirectHtile() {
     seed.erase(std::ranges::find(seed, 0xc0107600u), seed.end());
     // s12 and s13 follow the eight-word image and four-word sampler.
     const auto at = static_cast<std::size_t>(frag - sample.begin());
-    *frag = 0xc0127600u;
-    frag[5] = 28;
-    sample.insert(frag + 18, {0x3e000000u, 0x3f800000u});
+    *frag = 0xc0137600u;
+    frag[5] = 30;
+    sample.insert(frag + 18, {0x3e000000u, 0x3f800000u, 0u});
     const auto seeded = DrawCommandsUntilReady(backend, memory, 0xffff00bfu, seed);
     const auto handle = backend.VideoOutOpen();
     ARMGT_CHECK(handle == 1);
@@ -1656,6 +1668,20 @@ void RunDirectHtile() {
         auto warm = commands;
         warm.insert(warm.end(), sample.begin(), sample.end());
         DrawCommandsUntilReady(backend, memory, drawn, warm);
+        // Keep the program and color target fixed. A disabled shadow map
+        // changes only the T# and has no depth producer. Rejecting that
+        // backing must still allow the inactive variant to become current.
+        const auto* null_depth = std::getenv("ARMGT_DIRECT_NULL_DEPTH");
+        if (!one && null_depth && !std::strcmp(null_depth, "1")) {
+            auto inactive = sample;
+            constexpr std::array<Word,8> empty_image{
+                Word(kImage >> 8), 1u << 20, 0u, 0x90800facu, 255u << 13, 0u, 0u, 0u};
+            std::ranges::copy(empty_image, inactive.begin() + at + 6);
+            const auto black = DrawCommandsUntilReady(backend, memory, 0u, inactive);
+            for (std::size_t i = 0; i < black.size(); ++i)
+                ARMGT_CHECK(black[i] == (seeded[i] == 0xffff00bfu ? 0u : seeded[i]));
+            DrawCommandsUntilReady(backend, memory, drawn, warm);
+        }
         for (bool retain : {false, true}) {
             for (auto mode : {Mode::OneSlice, Mode::All, Mode::LastWord, Mode::Opposite, Mode::Gpu}) {
                 seed_depth(commands, retain);
@@ -1682,6 +1708,140 @@ void RunDirectHtile() {
     backend.Shutdown();
     active = nullptr;
     std::puts("[PASS] Direct uniform D32 array metadata and stale-clear controls");
+}
+
+void RunDirectCroppedDepthComparison() {
+    GuestMemoryMap memory;
+    InitializeGuest(memory);
+    constexpr auto depth = kGuestBase + (2u << 20);
+    constexpr Word stride = 256u * 128u * sizeof(float);
+    constexpr auto color = depth + stride;
+    char path[] = "/tmp/armgt_direct_crop_depth_XXXXXX";
+    const auto fd = ::mkstemp(path);
+    const auto bytes = color + stride - depth;
+    ARMGT_CHECK(fd >= 0 && !::ftruncate(fd, bytes));
+    ARMGT_CHECK(memory.MapRegion(1, depth, bytes, 0, 3, path, false) == Status::Ok);
+    ::close(fd);
+    ::unlink(path);
+
+    // 2D non-array GFX7 depth comparison from a cropped 192x96 view of a 256x128 D32 target.
+    constexpr std::array image{
+        0xbeeb03ffu, 0u,
+        0x7e00020cu,
+        0x7e0202ffu, 0x3e800000u,
+        0x7e0402ffu, 0x3e800000u,
+        0xf0000101u | (40u << 18), (2u << 21) | (4u << 8),
+        0xbf8c0000u, 0xf800180fu, 0x04040404u, 0xbf810000u,
+    };
+    WriteGuestGcn(memory, kFragmentAddress, image);
+    Probe probe{Scenario::Air};
+    active = &probe;
+    auto config = Configuration(probe);
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster = {};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+
+    auto sample = Commands(0, Input::Sample);
+    auto frag = std::ranges::find(sample, 0xc0107600u);
+    ARMGT_CHECK(frag != sample.end());
+    frag[6] = Word(depth >> 8);
+    frag[7] = 0x1c400000u;
+    frag[8] = 191u | (95u << 14);
+    frag[9] = 0x90000facu;
+    frag[10] = 255u << 13;
+    frag[11] = 0u;
+    auto seed = sample;
+    seed.erase(std::ranges::find(seed, 0xc0107600u), seed.end());
+    const auto at = static_cast<std::size_t>(frag - sample.begin());
+    *frag = 0xc0117600u;
+    frag[5] = 26;
+    sample.insert(frag + 18, 0x3f000000u);
+    const auto seeded = DrawCommandsUntilReady(backend, memory, 0xffff00bfu, seed);
+    const auto handle = backend.VideoOutOpen();
+    ARMGT_CHECK(handle == 1);
+    ARMGT_CHECK(backend.VideoOutRegisterBuffers(handle, 0, &kOtherImage, 1,
+                                                kExtent, kExtent, kExtent, 0x80000000u, 1) == 0);
+
+    const auto clear_depth = [&](Word z_bits) {
+        auto d = seed;
+        auto target = std::ranges::find(d, 0x318u);
+        ARMGT_CHECK(target != d.end());
+        target[1] = Word(color >> 8);
+        target[2] = 31u;
+        target[3] = 511u;
+        auto draw = std::ranges::find(d, 0xc0033500u);
+        ARMGT_CHECK(draw != d.end());
+        d.insert(draw, {
+            0xc0086900u, 0x10u, 3u, 0u, Word(depth >> 8), 0u, Word(depth >> 8), 0u,
+            31u | (15u << 11), 511u,
+            0xc0016900u, 0x00bu, z_bits,
+            0xc0016900u, 0x000u, 1u,
+            0xc0016900u, 0x200u, 0x72u,
+        });
+        d.insert(d.end(), {
+            0xc0086900u, 0x10u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0xc0016900u, 0x000u, 0u,
+            0xc0016900u, 0x200u, 0u,
+        });
+        return d;
+    };
+    const auto sample_with_ref = [&](Word ref_bits) {
+        auto s = sample;
+        s[at + 18] = ref_bits;
+        return s;
+    };
+    const auto verify = [&](const std::vector<Word>& commands, Word expected) {
+        backend.SubmitGfx(commands.data(), commands.size(), nullptr, 0);
+        constexpr std::array dma{
+            0xc0055000u, 0u, Word(kScanoutAddress), Word(kScanoutAddress >> 32),
+            Word(kReadback), Word(kReadback >> 32), Word(sizeof(Pixels))};
+        backend.SubmitGfx(dma.data(), dma.size(), nullptr, 0);
+        backend.SynchronizeGuestMemory();
+        ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+        Pixels pixels{};
+        ARMGT_CHECK(memory.ReadNonFaulting(kReadback, pixels.data(), sizeof(pixels)));
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+            ARMGT_CHECK(pixels[i] == (seeded[i] == 0xffff00bfu ? expected : seeded[i]));
+    };
+
+    // Warm up compilation and prove local cropped depth creation + reuse + invalidation.
+    // Sampler word 0x3092 uses LESS_EQUAL (ref <= depth).
+    auto warm = clear_depth(0x3e800000u); // 0.25
+    auto s_lo = sample_with_ref(0x3e000000u); // 0.125 <= 0.25 -> 1.0
+    auto s_hi = sample_with_ref(0x3f000000u); // 0.5 <= 0.25 -> 0.0
+    auto s_top = sample_with_ref(0x3f600000u); // 0.875 <= 0.75 -> 0.0
+    warm.insert(warm.end(), s_lo.begin(), s_lo.end());
+    DrawCommandsUntilReady(backend, memory, 0xffffffffu, warm);
+
+    // Same frame: create crop (ref=0.125 -> 1.0), reuse crop (ref=0.5 -> 0.0),
+    // re-clear depth to 0.75 (invalidates crop), recreate crop (ref=0.5 -> 1.0, ref=0.875 -> 0.0).
+    auto local_seq = clear_depth(0x3e800000u);
+    local_seq.insert(local_seq.end(), s_lo.begin(), s_lo.end());
+    verify(local_seq, 0xffffffffu);
+    verify(s_hi, 0u);
+
+    auto reclear = clear_depth(0x3f400000u); // 0.75
+    reclear.insert(reclear.end(), s_hi.begin(), s_hi.end());
+    verify(reclear, 0xffffffffu);
+    verify(s_top, 0u);
+
+    // Retained across a flip (local=false -> ImportDepth -> staged crop).
+    auto flip_src = clear_depth(0x3f400000u); // 0.75
+    auto slot = seed;
+    std::ranges::find(slot, 0x318u)[1] = Word(kOtherImage >> 8);
+    flip_src.insert(flip_src.end(), slot.begin(), slot.end());
+    backend.SubmitGfx(flip_src.data(), flip_src.size(), nullptr, 0);
+    ARMGT_CHECK(backend.VideoOutSubmitFlip(handle, 0, 0, false));
+    verify(s_hi, 0xffffffffu);
+    verify(s_top, 0u);
+
+    ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
+    ARMGT_CHECK(!probe.ordinary && !probe.vertex_only && !probe.sync);
+    backend.Shutdown();
+    active = nullptr;
+    std::puts("[PASS] Direct cropped D32 comparison creation, reuse, invalidation and retained import");
 }
 
 void CheckReadOnlyDepthTarget() {
@@ -1714,6 +1874,54 @@ void CheckReadOnlyDepthTarget() {
         }
         ARMGT_CHECK(!metal::DirectReadOnlyDepthTarget(changed, others));
     }
+}
+
+// Produce a real D32 surface for both vertex and fragment sampling.
+void DrawDepth256(DirectMetalBackend& backend, GuestMemoryMap& memory, const std::vector<Word>& seed,
+                  std::uint64_t depth, std::uint64_t color, Word clear, bool htile = false) {
+    constexpr auto stride = 256u * 128u * sizeof(float);
+    auto depth_draw = seed;
+    auto target = std::ranges::find(depth_draw, 0x318u);
+    ARMGT_CHECK(target != depth_draw.end());
+    target[1] = Word(color >> 8);
+    target[2] = 31u;
+    target[3] = 511u;
+    const auto draw = std::ranges::find(depth_draw, 0xc0033500u);
+    ARMGT_CHECK(draw != depth_draw.end());
+    const auto metadata = depth + stride;
+    depth_draw.insert(draw, {
+        0xc0086900u, 0x10u, 0xa0000003u, 0u, Word(depth >> 8), 0u,
+        Word(depth >> 8), 0u, 31u | (15u << 11), 511u,
+        0xc0016900u, 0x005u, htile ? Word(metadata >> 8) : 0u,
+        0xc0016900u, 0x2afu, htile ? 8u : 0u,
+        0xc0016900u, 0x00bu, clear,
+        0xc0016900u, 0x000u, 0x61u,
+        0xc0016900u, 0x200u, 0x76u,
+    });
+    depth_draw.insert(depth_draw.end(), {
+        0xc0086900u, 0x10u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0xc0016900u, 0x005u, 0u,
+        0xc0016900u, 0x2afu, 0u,
+        0xc0016900u, 0x00bu, 0u,
+        0xc0016900u, 0x000u, 0u,
+        0xc0016900u, 0x200u, 0u,
+        0xc0044700u, 0x528u, Word(kDataAddress), Word(kDataAddress >> 32) | 0x20000000u, 1u, 0u,
+    });
+    Word marker{};
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        marker = 0;
+        ARMGT_CHECK(memory.WriteDirect(kDataAddress, &marker, sizeof(marker)));
+        backend.SubmitGfx(depth_draw.data(), depth_draw.size(), nullptr, 0);
+        do {
+            backend.PollCompletions();
+            ARMGT_CHECK(memory.ReadNonFaulting(kDataAddress, &marker, sizeof(marker)));
+            if (!marker) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (!marker && std::chrono::steady_clock::now() < until);
+        if (memory.IsRangeFullyGpuWritten(depth, stride)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < until);
+    ARMGT_CHECK(marker && memory.IsRangeFullyGpuWritten(depth, stride));
 }
 
 void RunDirectFloatDepthSource() {
@@ -1801,49 +2009,9 @@ void RunDirectFloatDepthSource() {
     const bool enabled = flag && std::strcmp(flag, "1") == 0;
     enum class Setup { Standard, Replace, Warm, Htile, RewriteHtile };
     const auto check = [&](const auto& dcb, Word clear, Word color, bool valid, Setup setup = Setup::Standard) {
-        auto depth_draw = seed;
-        auto target = std::ranges::find(depth_draw, 0x318u);
-        ARMGT_CHECK(target != depth_draw.end());
-        target[1] = Word((depth + 2 * stride) >> 8);
-        target[2] = 31u;
-        target[3] = 511u;
-        const auto draw = std::ranges::find(depth_draw, 0xc0033500u);
-        ARMGT_CHECK(draw != depth_draw.end());
-        constexpr auto metadata = depth + stride;
         const bool htile = setup == Setup::Htile || setup == Setup::RewriteHtile;
-        depth_draw.insert(draw, {
-            0xc0086900u, 0x10u, 0xa0000003u, 0u, Word(depth >> 8), 0u,
-            Word(depth >> 8), 0u, 31u | (15u << 11), 511u,
-            0xc0016900u, 0x005u, htile ? Word(metadata >> 8) : 0u,
-            0xc0016900u, 0x2afu, htile ? 8u : 0u,
-            0xc0016900u, 0x00bu, clear,
-            0xc0016900u, 0x000u, 0x61u,
-            0xc0016900u, 0x200u, 0x76u,
-        });
-        depth_draw.insert(depth_draw.end(), {
-            0xc0086900u, 0x10u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-            0xc0016900u, 0x005u, 0u,
-            0xc0016900u, 0x2afu, 0u,
-            0xc0016900u, 0x00bu, 0u,
-            0xc0016900u, 0x000u, 0u,
-            0xc0016900u, 0x200u, 0u,
-            0xc0044700u, 0x528u, Word(kDataAddress), Word(kDataAddress >> 32) | 0x20000000u, 1u, 0u,
-        });
-        Word marker{};
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        do {
-            marker = 0;
-            ARMGT_CHECK(memory.WriteDirect(kDataAddress, &marker, sizeof(marker)));
-            backend.SubmitGfx(depth_draw.data(), depth_draw.size(), nullptr, 0);
-            do {
-                backend.PollCompletions();
-                ARMGT_CHECK(memory.ReadNonFaulting(kDataAddress, &marker, sizeof(marker)));
-                if (!marker) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            } while (!marker && std::chrono::steady_clock::now() < until);
-            if (memory.IsRangeFullyGpuWritten(depth, stride)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        } while (std::chrono::steady_clock::now() < until);
-        ARMGT_CHECK(marker && memory.IsRangeFullyGpuWritten(depth, stride));
+        DrawDepth256(backend, memory, seed, depth, depth + 2 * stride, clear, htile);
+        constexpr auto metadata = depth + stride;
         if (&dcb == &crop) {
             // Force retirement into the retained depth list on a different scanout.
             auto slot = seed;
@@ -2061,6 +2229,69 @@ void RunDirectArraySource(bool sampled) {
             check(first, Mode::Shifted, self);
             if (first < 5) check(first, Mode::Missing, self);
             if (first < 4) check(first, Mode::MissingInterior, self);
+        }
+    // Cross-frame retained Texture2DArray: produce slices in frame 1, close
+    // frame via a distinct flip slot, then sample in frame 2 (both separate
+    // target and self-feedback).
+    const auto handle = backend.VideoOutOpen();
+    ARMGT_CHECK(handle == 1);
+    ARMGT_CHECK(backend.VideoOutRegisterBuffers(handle, 0, &kOtherImage, 1,
+                                                kExtent, kExtent, kExtent, 0x80000000u, 1) == 0);
+    for (Word first : {0u, 2u})
+        for (bool self : {false, true}) {
+            auto dcb = commands(first, 5, Mode::Direct, self);
+            const auto frag = std::ranges::find(dcb, 0xc0107600u) - dcb.begin();
+            const auto split = self ? frag : frag - 8;
+            std::array<Word, 6 * kExtent * kExtent> zero{};
+            for (auto [address, n] :
+                 {std::pair{kViewStart, sizeof(zero)}, std::pair{kScanoutAddress, sizeof(Pixels)}}) {
+                backend.NotifyGuestWrite(address, n);
+                ARMGT_CHECK(memory.WriteDirect(address, zero.data(), n));
+            }
+            backend.SubmitGfx(dcb.data(), split, nullptr, 0);
+            auto flip_slot = commands(0, 5, Mode::Cpu);
+            std::ranges::find(flip_slot, 0x318u)[1] = Word(kOtherImage >> 8);
+            backend.SubmitGfx(flip_slot.data(), flip_slot.size(), nullptr, 0);
+            ARMGT_CHECK(backend.VideoOutSubmitFlip(handle, 0, 0, false));
+            const auto visible_addr = kViewStart + first * sizeof(Pixels);
+            const auto visible_bytes = (6 - first) * sizeof(Pixels);
+            ARMGT_CHECK(memory.IsRangeFullyGpuWritten(visible_addr, visible_bytes));
+            std::vector<Word> consumer;
+            if (self) {
+                auto tmpl = commands(0, 5, Mode::Cpu);
+                auto t = std::ranges::find(tmpl, 0x318u);
+                ARMGT_CHECK(t != tmpl.end());
+                t[1] = Word(kViewStart >> 8);
+                t[4] = first | (first << 13);
+                t[5] = 0x718u;
+                t[6] = 13u;
+                consumer.insert(consumer.end(), t - 1, t + 7);
+            }
+            consumer.insert(consumer.end(), dcb.begin() + split, dcb.end());
+            backend.SubmitGfx(consumer.data(), consumer.size(), nullptr, 0);
+            const auto addr = self ? visible_addr : kScanoutAddress;
+            const std::array dma{
+                0xc0055000u, 0u, Word(addr), Word(addr >> 32), Word(kReadback), Word(kReadback >> 32),
+                Word(sizeof(Pixels))};
+            backend.SubmitGfx(dma.data(), dma.size(), nullptr, 0);
+            backend.SynchronizeGuestMemory();
+            ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+            Pixels pixels{};
+            ARMGT_CHECK(memory.ReadNonFaulting(kReadback, pixels.data(), sizeof(pixels)));
+            const auto expected = self ? (enabled ? rotated : packed) : (enabled ? 0xff00bfffu : 0u);
+            const auto colored = std::count(pixels.begin(), pixels.end(), expected);
+            const auto empty = std::count(pixels.begin(), pixels.end(), 0u);
+            const bool ok = self ? (colored == area && colored + empty == std::ssize(pixels))
+                                 : (enabled ? pixels == ref : empty == std::ssize(pixels));
+            if (!ok) {
+                const auto nz = std::ranges::find_if(pixels, [](Word w) { return w != 0; });
+                std::fprintf(stderr,
+                             "Retained array FAIL sampled=%d first=%u self=%d enabled=%d expected=%08x "
+                             "area=%ld colored=%ld empty=%ld sample_nz=%08x\n",
+                             sampled, first, self, enabled, expected, long(area), long(colored), long(empty),
+                             nz == pixels.end() ? 0u : *nz);
+            }
+            ARMGT_CHECK(ok);
         }
     ARMGT_CHECK(!probe.ordinary && !probe.vertex_only && !probe.sync);
     backend.Shutdown();
@@ -2324,7 +2555,7 @@ void RunDirectCmask() {
     std::puts("[PASS] Direct indexed image draw after a single HDR CMASK expansion");
 }
 
-void RunDirectVertexMip() {
+void RunDirectVertexMip(bool pair = false) {
     GuestMemoryMap memory;
     InitializeGuest(memory, true);
     auto fetch = direct::tests::FetchWords();
@@ -2341,12 +2572,25 @@ void RunDirectVertexMip() {
         0x7e0e02f2u, 0xf0900700u, 0x00400400u,
         0xbf8c0000u, 0x5e000d05u, 0x5e020f04u, 0xf8001c0fu, 0x100u, 0xbf810000u,
     };
-    WriteGuestGcn(memory, kTriangleVs, vs);
-    WriteGuestGcn(memory, kFragmentAddress, ps);
+    // A two-triangle downsample exports PARAM1.Z. Its D2 source has an
+    // ignored encoded slice, deliberately different from levels 0 and 2.
+    constexpr Word pair_vs[]{
+        0xbeeb03ffu, 0, 0xbe802100u, 0x7e080280u, 0x7e0a02f2u,
+        0xf80008cfu, 0x05040908u, 0xf800020fu, 0x04040908u, 0xf800021fu, 0x040a0908u, 0xbf810000u,
+    };
+    constexpr Word pair_ps[]{
+        0xbeeb03ffu, 0, 0xc80c0600u, 0xc80d0601u, // PARAM1.Z -> v3
+        0x7e0002ffu, 0x3e800000u, 0x7e0202ffu, 0x3e800000u,
+        0x7e0402f2u, 0x7e044702u, 0xf0904f00u, 0x00400400u,
+        0xbf8c0000u, 0x5e000d05u, 0x5e020f04u, 0xf8001c0fu, 0x100u, 0xbf810000u,
+    };
+    WriteGuestGcn(memory, kTriangleVs, pair ? std::span<const Word>(pair_vs) : std::span<const Word>(vs));
+    WriteGuestGcn(memory, kFragmentAddress, pair ? std::span<const Word>(pair_ps) : std::span<const Word>(ps));
     constexpr auto table = kGuestBase + 0x800;
-    constexpr Word descriptor[]{Word(table), Word(table >> 32) | (16u << 16), 4, 0x20077facu};
+    const Word count = pair ? 6 : 4;
+    const Word descriptor[]{Word(table), Word(table >> 32) | (16u << 16), count, 0x20077facu};
     ARMGT_CHECK(memory.WriteDirect(kVertexTable, descriptor, sizeof(descriptor)));
-    std::array<float, 16> vertices{-1,-1,0,1, 1,-1,0,1, 1,1,0,1, -1,1,0,1};
+    std::array<float, 24> vertices{-1,-1,0,1, 1,-1,0,1, 1,1,0,1, -1,1,0,1, -1,-1,0,1, 1,1,0,1};
     constexpr std::array<Word, 8> image{
         Word(kViewStart >> 8), (6u << 20) | (7u << 26), 31u | (31u << 14),
         (9u << 28) | (13u << 20) | (2u << 16) | 0xfacu, 31u << 13,
@@ -2371,10 +2615,10 @@ void RunDirectVertexMip() {
     dcb.insert(dcb.end(), {
         0xc0087600u, 0x48u, Word(kTriangleVs >> 8), Word(kTriangleVs >> 40), 0x43u, 8u,
         Word(kFetch), Word(kFetch >> 32), Word(kVertexTable), Word(kVertexTable >> 32),
-        0xc0017900u, 0x242u, 5u, 0xc0016900u, 0x1c5u, 4u,
-        0xc0016900u, 0x191u, 0u,
-        0xc0026900u, 0x1b3u, 2u, 2u, 0xc0016900u, 0x1b6u, 1u,
-        0xc0012d00u, 4u, 2u,
+        0xc0017900u, 0x242u, pair ? 4u : 5u, 0xc0016900u, 0x1c5u, 4u,
+        0xc0026900u, 0x191u, 0u, 1u,
+        0xc0026900u, 0x1b3u, pair ? 1u : 2u, pair ? 1u : 2u,
+        0xc0016900u, 0x1b6u, pair ? 2u : 1u, 0xc0012d00u, count, 2u,
     });
     Probe probe{Scenario::Air};
     active = &probe;
@@ -2391,7 +2635,7 @@ void RunDirectVertexMip() {
     const bool enabled = on("ARMGT_DIRECT_MIP_VIEW") && on("ARMGT_DIRECT_MIP_CHAIN") &&
                          on("ARMGT_DIRECT_VERTEX_MIP") && on("ARMGT_DIRECT_DENSE_RANGES");
     const auto set_level = [&](float lod, float last) {
-        for (unsigned v = 0; v < 4; ++v) vertices[4 * v + 2] = v == 3 ? last : lod;
+        for (unsigned v = 0; v < count; ++v) vertices[4 * v + 2] = v + 1 == count ? last : lod;
         backend.NotifyGuestWrite(table, sizeof(vertices));
         ARMGT_CHECK(memory.WriteDirect(table, vertices.data(), sizeof(vertices)));
     };
@@ -2546,7 +2790,8 @@ void RunDirectVertexMip() {
     ARMGT_CHECK(!probe.ordinary && !probe.vertex_only && !probe.sync);
     backend.Shutdown();
     active = nullptr;
-    std::puts("[PASS] Direct vertex-selected mip, immutable fan and stale sibling controls");
+    std::puts(pair ? "[PASS] Direct two-triangle vertex-selected mip, DA and sixth vertex controls" :
+                     "[PASS] Direct vertex-selected mip, immutable fan and stale sibling controls");
 }
 
 void RunDirectCpuMipTarget() {
@@ -3092,6 +3337,8 @@ void RunDirectColorSource() {
     check(false, false, 48, true);      // crop with mismatched retained pitch
     check(false, false, kExtent, false, Archive::Color); // earlier BGRA backing under RGBA crop
     check(false, false, 0, false, Archive::Color); // same address, full new surface
+    check(false, false, 0, true, Archive::Color); // retained full new surface over earlier archive
+    check(false, false, kExtent, true, Archive::Color); // retained crop over earlier archive
     check(true, false, kExtent, false, Archive::Color); // feedback still needs a snapshot
     check(false, false, 48, false, Archive::Color); // a newer write cannot excuse the wrong pitch
     check(false, false, kExtent, false, Archive::Compute);
@@ -3348,6 +3595,403 @@ void RunDirectDepthArrayLoad() {
     std::puts("[PASS] Direct D32 array float reads");
 }
 
+void RunDirectVertexSpill() {
+    // Select the triangle height from either a V# buffer or root memory.
+    // The branch arms spill the selected value to v8[2] before the join.
+    GuestMemoryMap memory;
+    InitializeGuest(memory, false, 16u * kPs4PageSize);
+    const Word low = 0x3e800000u, high = 0x3f400000u;
+    ARMGT_CHECK(memory.WriteDirect(kImage, &low, sizeof(low)));
+    ARMGT_CHECK(memory.WriteDirect(kOtherImage, &high, sizeof(high)));
+    std::vector<Word> code(std::begin(kVertexGcn), std::end(kVertexGcn));
+    code.insert(code.begin() + 6, {0xbf068006u, 0xbf840004u,
+        0xc2040100u, 0xbf8c0000u, 0x04110408u, 0xbf820003u,
+        0xc0040500u, 0xbf8c0000u, 0x04110408u,
+        0xbe880380u, 0x02130508u, 0x7e080209u});
+    WriteGuestGcn(memory, kTriangleVs, code);
+    Probe probe{Scenario::Air};
+    active = &probe;
+    auto config = Configuration(probe);
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster = {};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    auto commands = Commands();
+    constexpr Word color = 0xff4000bfu;
+    const auto reference = DrawCommandsUntilReady(backend, memory, color, commands);
+    commands[0] = 0xc00b7600u;
+    commands[2] = Word(kTriangleVs >> 8);
+    commands[4] = 0x42;
+    commands[5] = 7u << 1;
+    commands.insert(commands.begin() + 6, {Word(kImage), Word(kImage >> 32), 4u, 0x20077facu,
+        Word(kOtherImage), Word(kOtherImage >> 32), 0u});
+    const auto sample = [&](Word selector) {
+        commands[12] = selector;
+        Pixels zero{};
+        backend.NotifyGuestWrite(kScanoutAddress, sizeof(zero));
+        ARMGT_CHECK(memory.WriteDirect(kScanoutAddress, zero.data(), sizeof(zero)));
+        ARMGT_CHECK(memory.WriteDirect(kReadback, zero.data(), sizeof(zero)));
+        return DrawCommandsUntilReady(backend, memory, color, commands);
+    };
+    const auto a = sample(0);
+    const auto b = sample(1);
+    ARMGT_CHECK(a == reference);
+    ARMGT_CHECK(std::ranges::count(b, color) > std::ranges::count(a, color));
+    ARMGT_CHECK(sample(0) == a);
+    active = nullptr;
+    std::puts("[PASS] Direct vertex branch selects a fixed-lane spill across root and buffer reads");
+}
+
+void CheckCurrentDirectImage() {
+    // A queued retry remembers only the layout. Never let a compile-time
+    // snapshot make stale or missing live image bindings acceptable.
+    GuestMemoryMap memory;
+    InitializeGuest(memory,false);
+    MetalShaderInputMemory reader{memory};
+    MetalGuestGraphicsProgram ps{};
+    ps.words[3] = 2u << 1;
+    ps.words[4] = Word(kDataAddress);
+    ps.words[5] = Word(kDataAddress >> 32);
+    std::array<Word,8> words{Word(kImage >> 8), 10u << 20, 63u | (63u << 14), 0x90800facu};
+    ARMGT_CHECK(memory.WriteDirect(kDataAddress, words.data(), sizeof(words)));
+    direct::FragmentInfo info;
+    info.bindings.emplace_back();
+    auto& binding = info.bindings.front();
+    auto& resource = binding.resource;
+    resource.kind = direct::ResourceKind::Image;
+    resource.word_count = 8;
+    for (unsigned i=0; i<8; ++i) resource.words[i] = {direct::WordSource::RootWord, i, 0};
+    info.images.emplace_back().resource=0;
+    metal::DirectImageFailure recipe{};
+    recipe.table.push_back({0,0,false,false});
+    const auto snapshot = recipe.Capture(memory,ps.UserData());
+    ARMGT_CHECK(snapshot.images.size()==1);
+    binding.image = snapshot.images.front().view;
+    ARMGT_CHECK(MatchMetalDirectImages(info,reader,ps));
+    metal::DirectImageFailureScope scope(&recipe,&snapshot);
+    words[3] = 0u;
+    ARMGT_CHECK(memory.WriteDirect(kDataAddress, words.data(), sizeof(words)));
+    ARMGT_CHECK(metal::DirectImageFailureScope::Captured(resource,false,false));
+    ARMGT_CHECK(!MatchMetalDirectImages(info,reader,ps));
+    std::puts("[PASS] Direct compile-time image types never override current draw resources");
+}
+
+void RunDirectVertexSample() {
+    // Replace the upper vertex's Y with the red component of an LOD-zero
+    // sample. Texture swaps must affect coverage, even with cached AIR.
+    GuestMemoryMap memory;
+    InitializeGuest(memory, false, 36u * kPs4PageSize);
+    WriteImage(memory, kImage, 64);
+    WriteImage(memory, kOtherImage, 192);
+    for (unsigned face = 0; face < 6; ++face)
+        WriteImage(memory, kViewStart + face * kPs4PageSize, face == 2 ? 192 : 64);
+    std::vector<Word> code(std::begin(kVertexGcn), std::end(kVertexGcn));
+    // Cube coordinates (1.5, 1.5) at face 2 read the center of the +Y face.
+    code.insert(code.begin() + 6, {0x7e0c02ffu, 0x3fc00000u, 0x7e0e02ffu, 0x3fc00000u, 0x7e1002f4u,
+        0xf09c0100u, 0x00400406u, 0xbf8c0000u});
+    WriteGuestGcn(memory, kTriangleVs, code);
+    constexpr auto array_vs = kGuestBase + 0x800;
+    code[7] = code[9] = 0x3f000000u; // normalized 0.5, 0.5
+    code[11] |= 1u << 14;           // layer 2, not a cube face
+    WriteGuestGcn(memory, array_vs, code);
+    constexpr auto compare_vs = kGuestBase + 0x900;
+    code[10] = 0x7e1002f0u; // reference, U, V = .5, .5, .5
+    code[11] = 0xf0bc0100u; // IMAGE_SAMPLE_C_LZ, R
+    WriteGuestGcn(memory, compare_vs, code);
+    constexpr auto below = kGuestBase + 10 * kPs4PageSize, above = below + 8 * kPs4PageSize;
+    Probe probe{Scenario::Air};
+    active = &probe;
+    auto config = Configuration(probe);
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster = {};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    auto commands = Commands();
+    constexpr Word color = 0xff4000bfu;
+    const auto reference = DrawCommandsUntilReady(backend, memory, color, commands);
+    commands[0] = 0xc0107600u;
+    commands[2] = Word(kTriangleVs >> 8);
+    commands[4] = 0x42;
+    commands[5] = 12u << 1;
+    commands.insert(commands.begin() + 6, {0u, 10u << 20, 63u | (63u << 14), 0x90800facu,
+        0u, 0u, 0u, 0u, 0x3092u, 0xfff000u, 0u, 0u});
+    const auto sample = [&](std::uint64_t image) {
+        commands[6] = Word(image >> 8);
+        Pixels zero{};
+        backend.NotifyGuestWrite(kScanoutAddress, sizeof(zero));
+        ARMGT_CHECK(memory.WriteDirect(kScanoutAddress, zero.data(), sizeof(zero)));
+        ARMGT_CHECK(memory.WriteDirect(kReadback, zero.data(), sizeof(zero)));
+        return DrawCommandsUntilReady(backend, memory, color, commands);
+    };
+    const auto a = sample(kImage);
+    const auto b = sample(kOtherImage);
+    ARMGT_CHECK(a == reference);
+    ARMGT_CHECK(std::ranges::count(b, color) > std::ranges::count(a, color));
+    ARMGT_CHECK(sample(kImage) == a);
+    commands[9] = 0xb0800facu;
+    commands[11] = 5u << 13;
+    ARMGT_CHECK(sample(kViewStart) == b);
+    commands[2] = Word(array_vs >> 8);
+    commands[9] = 0xd0800facu;
+    commands[10] = 5u;
+    ARMGT_CHECK(sample(kViewStart) == b);
+    ARMGT_CHECK(sample(kViewStart + kPs4PageSize) == a);
+    ARMGT_CHECK(sample(kViewStart) == b);
+    commands[2] = Word(kTriangleVs >> 8);
+    commands[9] = 0x90800facu;
+    commands[10] = 0;
+    commands[11] = 0;
+    ARMGT_CHECK(sample(kImage) == a);
+    constexpr auto depth_color = above + 8 * kPs4PageSize;
+    DrawDepth256(backend, memory, Commands(), below, depth_color, 0x3e800000u);
+    DrawDepth256(backend, memory, Commands(), above, depth_color, 0x3f400000u);
+    commands[2] = Word(compare_vs >> 8);
+    commands[7] = 4u << 20 | 7u << 26;
+    commands[8] = 255u | (127u << 14);
+    commands[9] = 0x90000facu;
+    commands[10] = 255u << 13;
+    const auto rejected = sample(below);
+    const auto accepted = sample(above);
+    ARMGT_CHECK(std::ranges::count(rejected, color) < std::ranges::count(a, color));
+    ARMGT_CHECK(std::ranges::count(accepted, color) > std::ranges::count(b, color));
+    ARMGT_CHECK(sample(below) == rejected);
+    active = nullptr;
+    std::puts("[PASS] Direct vertex sampling across 2D, cube, 2D-array and depth-comparison changes");
+}
+
+void RunDirectDualFan() {
+    // All four corners matter: if the fan is treated as a list, one
+    // triangle and half of each attachment will stay at the clear value.
+    GuestMemoryMap memory;
+    InitializeGuest(memory);
+    constexpr Word corners[]{
+        0xbeeb03ffu,0u,
+        0x7e0602f2u,0x7e080280u,0x7e0a02f3u,  // 1, 0, -1
+        0x7d840081u,0x00020705u,              // x: vertex 1
+        0x7d840082u,0x00020701u,0x00040705u, // x and y: vertex 2
+        0x7d840083u,0x00040702u,              // y: vertex 3
+        0xf80008cfu,0x03040201u,0xbf810000u};
+    constexpr Word outputs[]{
+        0xbeeb03ffu,0u,
+        0x7e0002ffu,0x00003c00u,0x7e020280u,0x7e0402ffu,0x3c000000u,
+        0xf800040fu,0x00000100u,0xf8001c13u,2u,0xbf810000u};
+    WriteGuestGcn(memory,kTriangleVs,corners);
+    WriteGuestGcn(memory,kFragmentAddress,outputs);
+    constexpr Word commands[]{
+        0xc0047600u,0x48u,Word(kTriangleVs>>8),Word(kTriangleVs>>40),1u,0u,
+        0xc0047600u,0x08u,Word(kFragmentAddress>>8),Word(kFragmentAddress>>40),0u,0u,
+        0xc0017900u,0x242u,5u,
+        0xc0016900u,0x1c5u,0x44u,
+        0xc0026900u,0x08eu,0xffu,0x3fu,
+        0xc0016900u,0x200u,0u,
+        0xc0016900u,0x202u,0xcc0010u,
+        0xc0026900u,0x1e0u,0x25040504u,0u,
+        0xc0066900u,0x318u,Word(kScanoutAddress>>8),3u,15u,0u,0x718u,13u,
+        0xc0066900u,0x327u,Word(kSecondAddress>>8),3u,15u,0u,0x714u,13u,
+        0xc0012d00u,4u,2u};
+    Probe probe{Scenario::Air};
+    active=&probe;
+    auto config=Configuration(probe);
+    config.compile_graphics_programs.direct_only=true;
+    config.compile_graphics_programs.direct_fragment=&CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster={};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config,&memory));
+    const auto rgb = DrawCommandsUntilReady(backend,memory,0x3c0u,commands);
+    ARMGT_CHECK(std::ranges::count(rgb,0x3c0u)==rgb.size());
+    constexpr std::array copy{0xc0055000u,0u,Word(kSecondAddress),Word(kSecondAddress>>32),
+                              Word(kReadback),Word(kReadback>>32),Word(sizeof(Pixels))};
+    backend.SubmitGfx(copy.data(),copy.size(),nullptr,0);
+    backend.SynchronizeGuestMemory();
+    Pixels rg{};
+    ARMGT_CHECK(memory.ReadNonFaulting(kReadback,rg.data(),sizeof(rg)));
+    ARMGT_CHECK(std::ranges::count(rg,0x3c000000u)==rg.size());
+
+    // A full ABGR export to R32F keeps only the first component. Use a
+    // value not representable in half precision to catch a packed path.
+    constexpr auto ps=kGuestBase+0xd00;
+    constexpr Word value=0x3f612345u;
+    constexpr Word r32[]{
+        0xbeeb03ffu,0u,0x7e0002ffu,value,0x7e020280u,0x7e0402f2u,
+        0xf800180fu,0x02010100u,0xbf810000u};
+    WriteGuestGcn(memory,ps,r32);
+    constexpr Word single[]{
+        0xc0047600u,0x48u,Word(kTriangleVs>>8),Word(kTriangleVs>>40),1u,0u,
+        0xc0047600u,0x08u,Word(ps>>8),Word(ps>>40),0u,0u,
+        0xc0017900u,0x242u,5u,
+        0xc0016900u,0x1c5u,9u,
+        0xc0026900u,0x08eu,15u,15u,
+        0xc0016900u,0x200u,0u,
+        0xc0016900u,0x203u,0x10u,
+        0xc0016900u,0x202u,0xcc0010u,
+        0xc0016900u,0x1e0u,0x25010501u,
+        0xc0066900u,0x318u,Word(kScanoutAddress>>8),3u,15u,0u,0x40710u,0x108u,
+        0xc0012d00u,4u,2u};
+    Pixels zero{};
+    backend.NotifyGuestWrite(kScanoutAddress,sizeof(zero));
+    ARMGT_CHECK(memory.WriteDirect(kScanoutAddress,zero.data(),sizeof(zero)));
+    const auto precise=DrawCommandsUntilReady(backend,memory,value,single);
+    ARMGT_CHECK(std::ranges::count(precise,value)==precise.size());
+    ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+    ARMGT_CHECK(!probe.ordinary && !probe.vertex_only && !probe.sync);
+    backend.Shutdown();
+    active=nullptr;
+    std::puts("[PASS] Direct four-corner fan, packed RGB11/RG16F and exact R32F");
+}
+
+void RunDirectProgramTable() {
+    // The same triangle as kVertexGcn, fetched from the shader's own
+    // data segment. Reusing compiled AIR at another PC must read new data.
+    GuestMemoryMap memory;
+    InitializeGuest(memory);
+    constexpr Word code[]{
+        0xbeeb03ffu, 0u, 0x34000084u, // v0 = vertex_id * 16
+        0xbe801f00u, 0x800000ffu, 112u, 0x82010180u, // getpc + 112
+        0xbe8203b0u, 0xbe8303ffu, 0x2000c004u, // linear 48-byte table
+        0xebf31000u, 0x80000000u, 0xbf8c0000u, // MTBUF float4, wait
+        0xf80008cfu, 0x03020100u, 0xbf810000u};
+    constexpr float positions[]{-.75f,-.75f,.25f,1, .75f,-.75f,.25f,1, -.75f,.25f,.25f,1};
+    WriteGuestGcn(memory, kTriangleVs, code);
+    ARMGT_CHECK(memory.WriteDirect(kTriangleVs + 128, positions, sizeof(positions)));
+    Probe probe{Scenario::Air};
+    active = &probe;
+    auto config = Configuration(probe);
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster = {};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    auto commands = Commands();
+    for (unsigned j = 0; j < 2; ++j) {
+        const auto first = std::ranges::find(commands, 0xc0033500u);
+        ARMGT_CHECK(first != commands.end());
+        const auto at = commands.erase(first, first + 5);
+        commands.insert(at, {0xc0012d00u, 3u, 2u});
+    }
+    const auto expected = DrawCommandsUntilReady(backend, memory, 0xff4000bfu, commands);
+    const auto reset = [&](std::uint64_t pc) {
+        commands[2] = Word(pc >> 8);
+        commands[3] = Word(pc >> 40);
+        Pixels zero{};
+        backend.NotifyGuestWrite(kScanoutAddress, sizeof(zero));
+        backend.NotifyGuestWrite(kReadback, sizeof(zero));
+        ARMGT_CHECK(memory.WriteDirect(kScanoutAddress, zero.data(), sizeof(zero)));
+        ARMGT_CHECK(memory.WriteDirect(kReadback, zero.data(), sizeof(zero)));
+    };
+    reset(kTriangleVs);
+    ARMGT_CHECK(DrawCommandsUntilReady(backend, memory, 0xff4000bfu, commands) == expected);
+    auto wider = std::to_array(positions);
+    wider[4] = 1.f;
+    WriteGuestGcn(memory, kOtherAddress, code);
+    ARMGT_CHECK(memory.WriteDirect(kOtherAddress + 128, wider.data(), sizeof(wider)));
+    reset(kOtherAddress);
+    const auto actual = DrawCommandsUntilReady(backend, memory, 0xff4000bfu, commands);
+    ARMGT_CHECK(std::ranges::count(actual, 0xff4000bfu) > std::ranges::count(expected, 0xff4000bfu));
+    // The V# can live in s[4:7] while s[0:1] still points to constants.
+    // Changing the root must affect the branch, not the program-relative base.
+    constexpr Word rooted[]{
+        0xbeeb03ffu, 0u, 0x34000084u, 0xbe841f00u, 0x800404ffu, 144u, 0x82050580u,
+        0xbe8603b0u, 0xbe8703ffu, 0x2000c004u, 0xebf31000u, 0x80010000u,
+        0xc0010102u, 0xbf8c007fu, 0xbf070280u, 0xbf850007u, // skip if root[2] != 0
+        0xc0400100u, 0xbf8c007fu, 0x7e080c00u, 0x7e0a0c01u, 0xbf8c0f70u,
+        0x10040504u, 0x10060705u, // v2 *= root[0], v3 *= root[1]
+        0x7e0802f2u, 0xbf8c0f70u, 0xf80008cfu, 0x04040302u, 0xbf810000u};
+    constexpr auto rootedAddress = kGuestBase + 0x800;
+    constexpr auto root = kGuestBase + 0xc00;
+    std::array<float, 12> table{0,0,-.75f,-.75f, 0,0,.75f,-.75f, 0,0,-.75f,.25f};
+    commands[0] = 0xc0067600u;
+    commands[4] = 0x41u;
+    commands[5] = 4u;
+    commands.insert(commands.begin()+6, {Word(root), Word(root>>32)});
+    WriteGuestGcn(memory, rootedAddress, rooted);
+    ARMGT_CHECK(memory.WriteDirect(rootedAddress+160, table.data(), sizeof(table)));
+    const auto draw = [&](std::uint64_t pc, std::array<Word, 3> scales) {
+        backend.NotifyGuestWrite(root, sizeof(scales));
+        ARMGT_CHECK(memory.WriteDirect(root, scales.data(), sizeof(scales)));
+        reset(pc);
+        return DrawCommandsUntilReady(backend, memory, 0xff4000bfu, commands);
+    };
+    ARMGT_CHECK(draw(rootedAddress, {1, 1, 0}) == expected);
+    ARMGT_CHECK(draw(rootedAddress, {2, 2, 1}) == expected);
+    const auto larger = draw(rootedAddress, {2, 2, 0});
+    ARMGT_CHECK(std::ranges::count(larger, 0xff4000bfu) > std::ranges::count(expected, 0xff4000bfu));
+    constexpr auto relocated = rootedAddress + 0x100;
+    table[6] = 1.f;
+    WriteGuestGcn(memory, relocated, rooted);
+    ARMGT_CHECK(memory.WriteDirect(relocated+160, table.data(), sizeof(table)));
+    ARMGT_CHECK(draw(relocated, {1, 1, 0}) == actual);
+    active = nullptr;
+    std::puts("[PASS] Direct inline float4 triangle, exact reference, moved table, independent root");
+}
+
+void RunDirectReplayedEndpoints() {
+    using namespace direct::tests;
+    GuestMemoryMap memory;
+    InitializeTriangle(memory,true);
+    Words vs(std::begin(kVertexGcn),std::end(kVertexGcn)-1);
+    // PARAM3.X = [0.25, 1, 0.5]; the other components must not be used.
+    vs.insert(vs.end(),{0x7e0c02ffu,0x3f000000u,0x7d840081u,0x000e0b04u,
+        0x7d840082u,0x000e0d07u,0xf800023fu,0x03020107u,0xbf810000u});
+    WriteGuestGcn(memory,kTriangleVs,vs);
+    Words ps{0xbeeb03ffu,0u,Move(20,0,0,2),Move(21,0,0,0),Move(22,0,0,1),
+             0x7e2e02f2u,0xf800180fu,0x17161514u,0xbf810000u};
+    WriteGuestGcn(memory,kFragmentAddress,ps);
+    Probe probe{Scenario::Air};
+    active=&probe;
+    auto config=Configuration(probe);
+    config.compile_graphics_programs.direct_only=true;
+    config.compile_graphics_programs.direct_fragment=&CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster={};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config,&memory));
+    auto commands=TriangleCommands();
+    commands.resize(commands.size()-8);
+    commands.insert(commands.end(),{0xc0012d00u,3u,2u});
+    // P0, P10, P20 are [0.25, 0.75, 0.25] across the entire triangle.
+    const auto pixels=DrawCommandsUntilReady(backend,memory,0xff40bf40u,commands);
+    ARMGT_CHECK(std::ranges::count(pixels,0xff40bf40u)>4);
+    ARMGT_CHECK(backend.GetTelemetry().spirv_to_msl_compiles==0);
+    backend.Shutdown();
+    active=nullptr;
+    std::puts("[PASS] Direct native replay of nonindexed triangle coefficients");
+}
+
+void RunDirectFirstVertex() {
+    // The F32 ID is PARAM3.Z. Read its first vertex while PARAM3.Y still
+    // uses perspective interpolation. Neither path should gather indices.
+    using namespace direct::tests;
+    GuestMemoryMap memory;
+    InitializeTriangle(memory, true);
+    Words pixel{0xbeeb03ffu, 0u, Move(12, 0, 2, 2),
+        (8u<<25)|(24u<<17)|(12u<<9)|255u, 0x3b808081u,
+        (50u<<26)|(27u<<18)|(1u<<8), (50u<<26)|(27u<<18)|(1u<<16)|(1u<<8)|1u,
+        0xf800180fu, 0x1b181818u, 0xbf810000u};
+    WriteGuestGcn(memory, kFragmentAddress, pixel);
+    Probe probe{Scenario::Air};
+    active = &probe;
+    auto config = Configuration(probe);
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    config.compile_graphics_programs.raster = {};
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    const auto check = [&](std::uint64_t indices, Word expected) {
+        auto commands = TriangleCommands(indices);
+        commands.insert(commands.end()-5, {0xc0002f00u, 9u}); // NUM_INSTANCES
+        return DrawCommandsUntilReady(backend, memory, expected, commands);
+    };
+    const auto first = check(kTriangleIndex, 0xff111111u);
+    const auto rotated = check(kOtherIndex, 0xff777777u);
+    for (std::size_t i = 0; i < first.size(); ++i)
+        ARMGT_CHECK(rotated[i] == (first[i] == 0xff111111u ? 0xff777777u : first[i]));
+    ARMGT_CHECK(backend.GetTelemetry().spirv_to_msl_compiles == 0);
+    backend.Shutdown();
+    active = nullptr;
+    std::puts("[PASS] Direct instanced P0 and perspective on the same PARAM, rotated index buffers");
+}
+
 void RunDirectOnly() {
     GuestMemoryMap memory;
     InitializeGuest(memory, false);
@@ -3415,6 +4059,7 @@ int main(int argc, char** argv) {
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_COLOR_LUT", "1", 0));
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_FLOAT_DEPTH", "1", 0));
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_HTILE_ARRAY", "1", 0));
+        ARMGT_CHECK(!setenv("ARMGT_DIRECT_NULL_DEPTH", "1", 0));
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_SPARSE_DEPTH_TARGET", "1", 0));
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_RASTER_DEPTH", "1", 0));
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_CUBE_ARRAYS", "1", 0));
@@ -3438,10 +4083,16 @@ int main(int argc, char** argv) {
                 @autoreleasepool { RunDirectComputeCube(true, true); }
                 @autoreleasepool { RunDirectComputeSkyCube(); }
                 @autoreleasepool { RunDirectComputeSkyCube(true); }
+                @autoreleasepool { RunDirectComputeSkyCube(true, 128); }
+                @autoreleasepool { RunDirectComputeSkyCube(true, 128, true); }
+                @autoreleasepool { RunDirectComputeSkyCube(true, 64, true); }
+                @autoreleasepool { RunDirectComputeSkyCube(true, 128, true, 112); }
+                @autoreleasepool { RunDirectComputeSkyCube(true, 128, true, 136, true); }
                 @autoreleasepool { RunDirectTwoCubes(); }
             }
         }
         @autoreleasepool { RunDirectHtile(); }
+        @autoreleasepool { RunDirectCroppedDepthComparison(); }
         @autoreleasepool { RunDirectFloatDepthSource(); }
         @autoreleasepool { RunDirectArraySource(false); }
         @autoreleasepool { RunDirectArraySource(true); }
@@ -3450,6 +4101,7 @@ int main(int argc, char** argv) {
         @autoreleasepool { RunDirectCpuMipTarget(); }
         @autoreleasepool { RunDirectCmask(); }
         @autoreleasepool { RunDirectVertexMip(); }
+        @autoreleasepool { RunDirectVertexMip(true); }
         @autoreleasepool { RunDirectColorSource(); }
         @autoreleasepool { RunDirectComputeSource(); }
         return 0;
@@ -3457,6 +4109,13 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--direct-only") {
         if (!MetalDirectAvailable()) return 77;
         ARMGT_CHECK(!setenv("ARMGT_DIRECT_VERTEX", "1", 1));
+        ARMGT_CHECK(!setenv("ARMGT_DIRECT_CUBE_ARRAYS", "1", 1));
+        @autoreleasepool { RunDirectVertexSpill(); }
+        @autoreleasepool { CheckCurrentDirectImage(); RunDirectVertexSample(); }
+        @autoreleasepool { RunDirectProgramTable(); }
+        @autoreleasepool { RunDirectDualFan(); }
+        @autoreleasepool { RunDirectFirstVertex(); }
+        @autoreleasepool { RunDirectReplayedEndpoints(); }
         @autoreleasepool { RunDirectOnly(); }
         return 0;
     }

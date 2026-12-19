@@ -83,13 +83,13 @@ struct Context {
     bool stale{}, mismatch{}, deny{}, block{}, wrong_depth{}, wrong_slices{};
     Q stride{4*page}, bytes{4*page};
     U warnings{};
-    Context() {
+    explicit Context(Q extent = size) {
         char file[] = "authored-region-XXXXXX";
         const int fd = mkstemp(file);
-        CHECK(fd >= 0 && !ftruncate(fd, size));
+        CHECK(fd >= 0 && !ftruncate(fd, extent));
         close(fd);
         path = std::filesystem::absolute(file);
-        Map(1, 0, size);
+        Map(1, 0, extent);
         contents.Initialize({0,4});
         c.memory = &map;
         c.epoch = [&] { return e; };
@@ -178,7 +178,7 @@ void FullColorPrt() {
     CHECK(!ResolveMetalDirectImage(data.resources[0], true, false, {}, abi));
     for (const auto& [index, mask] : std::array<std::pair<U,U>,10>{{
              {0,1u}, {1,1u<<8}, {1,1u<<20}, {1,1u<<26}, {2,1u},
-             {3,1u<<12}, {3,1u<<16}, {3,1u<<20}, {3,4u<<28}, {4,1u}}}) {
+             {3,3u<<12}, {3,1u<<16}, {3,1u<<20}, {3,4u<<28}, {4,1u}}}) {
         auto bad = tested;
         bad[index] ^= mask;
         CHECK(!type(bad));
@@ -234,21 +234,38 @@ void FullColorPrt() {
             }
         }
     }
-    {
-        auto tail = tested;
-        tail[3] |= 2u << 12;
+    for (const auto& [width, height, first] : std::array<std::array<U,3>,3>{{
+             {512,512,2}, {512,256,1}, {256,512,1}}}) {
+        auto tail = words(width, height, false);
+        tail[3] |= first << 12;
         auto view = make(tail, 0);
         const auto bound = ResolveBindings(view.bindings, {}, {});
         const auto plan = MakeMetalDirectImagePlan(view, bound, staging, true);
-        CHECK(plan && plan->requirements[0].native.width == 128);
+        CHECK(plan && plan->requirements[0].native.width == (width >> first) &&
+              plan->requirements[0].native.height == (height >> first));
         const auto& req = plan->requirements[0];
         t.checked.clear();
-        CHECK(t.c.Ready(*plan, bound) && t.checked.size() == 8);
+        CHECK(t.c.Ready(*plan, bound) && t.checked.size() == 10-first);
         CHECK(t.checked.front().address > base &&
               t.checked.back().address + t.checked.back().size == base + req.guest_bytes);
         t.map.MarkGpuWritten(base, 4);
         CHECK(t.c.StageColorPrt(req) == Stage::Gpu);
         t.map.ClearSubresourceGpuWritten(base, 4);
+        const Q offset = t.checked.front().address - base;
+        t.map.UnmapAll();
+        t.Map(1, offset, size-offset);
+        CHECK(t.c.StageColorPrt(req) == Stage::Ready && t.c.Ready(*plan, bound));
+        t.deny = true;
+        CHECK(t.c.StageColorPrt(req) == Stage::Hazard && !t.c.Ready(*plan, bound));
+        t.deny = false;
+        t.map.MarkGpuWritten(base + offset, 4);
+        CHECK(t.c.StageColorPrt(req) != Stage::Ready && !t.c.Ready(*plan, bound));
+        t.map.ClearSubresourceGpuWritten(base + offset, 4);
+        t.map.UnmapAll();
+        t.Map(1, offset + page, size-offset-page);
+        CHECK(t.c.StageColorPrt(req) == Stage::Hole && !t.c.Ready(*plan, bound));
+        t.map.UnmapAll();
+        t.Map(1, 0, size);
         tail[3] ^= 1u << 16;
         CHECK(!type(tail));
     }
@@ -486,6 +503,51 @@ void TextureRanges() {
     t.owner = Owner::Gpu;
     CHECK(t.c.Ready(*p,ms.b));
 }
+void LargeSparseDepthAtlas() {
+    Context t;
+    using Transfer = MetalDirectSparseDepthUpload;
+    MetalGuestDepthSurface s{base, 12288, 12288, MetalGuestTextureFormat::Depth16, 6};
+    CHECK(t.map.UnmapRegion(1) == Status::Ok);
+    auto empty = Transfer::Plan(t.map, s, 0);
+    CHECK(empty && !empty->Bytes() && empty->Copy(t.map, {}));
+    t.Map(1,0,page);
+    const auto offset = 49*page; // page (1,1) of a 48-column backing
+    CHECK(t.map.MapRegion(2, base+offset, page, page, 3, t.path.c_str(), false) == Status::Ok);
+    CHECK(!empty->Copy(t.map, {}));
+    CHECK(!Transfer::Plan(t.map,s,2*page-1));
+    std::vector<std::byte> source(page), tiled(page), dest(2*page);
+    for (Q i = 0; i < page; ++i) source[i] = std::byte((i*37 + i/743) & 255);
+    auto a = s;
+    a.width = 256; a.height = 128;
+    const auto layout = DescribeMetalDepthBacking(a,page,1);
+    CHECK(layout && layout->Retile(layout->mips.front(), source, tiled));
+    CHECK(t.map.WriteDirect(base+offset,tiled.data(),tiled.size()));
+    const auto upload = Transfer::Plan(t.map,s,2*page);
+    CHECK(upload && upload->Bytes()==2*page && upload->Tiles().size()==2 &&
+          upload->Tiles()[0].x==0 && upload->Tiles()[0].y==0 &&
+          upload->Tiles()[1].x==256 && upload->Tiles()[1].y==128);
+    CHECK(!upload->Copy(t.map,source));
+    CHECK(upload->Copy(t.map,dest));
+    CHECK(std::all_of(dest.begin(), dest.begin()+page, [](auto b) { return b == std::byte{0}; }));
+    CHECK(std::equal(source.begin(),source.end(),dest.begin()+page));
+    CHECK(!upload->CopyTiles(t.map,2,source));
+    CHECK(!upload->CopyTiles(t.map,1,std::span(dest).first(page-1)));
+    std::fill(dest.begin(),dest.end(),std::byte{1});
+    CHECK(upload->CopyTiles(t.map,1,std::span(dest).first(page)));
+    CHECK(std::equal(source.begin(),source.end(),dest.begin()) && dest[page]==std::byte{1});
+    CHECK(t.map.UnmapRegion(2) == Status::Ok);
+    CHECK(t.map.MapRegion(3, base+offset, page, 2*page, 3, t.path.c_str(), false) == Status::Ok);
+    CHECK(!upload->Copy(t.map,dest));
+    auto remap = Transfer::Plan(t.map,s,2*page);
+    CHECK(remap);
+    t.map.MarkGpuWritten(base+offset,page);
+    CHECK(!remap->Copy(t.map,dest) && !Transfer::Plan(t.map,s,2*page));
+    t.map.ClearGpuWritten(base+offset,page);
+    CHECK(t.map.UnmapRegion(3)==Status::Ok);
+    t.Map(4,page,page/2);
+    CHECK(!Transfer::Plan(t.map,s,2*page));
+}
+
 void SparseDepth() {
     Context t;
     Input i(D16(), 40, tfe|lwe, t.c);
@@ -546,6 +608,125 @@ void SparseDepth() {
     Input disabled(D16(),40,tfe|lwe,t.c,false);
     CHECK(!disabled.Make(t.c));
 }
+void PartialDepthSeed() {
+    using Seed = MetalDirectDepthSeed;
+    Context t;
+    const MetalGuestDepthSurface surface{base, 256, 256, MetalGuestTextureFormat::Depth32, 0};
+    auto layout = DescribeMetalDepthBacking(surface, Seed::kBytes, 2);
+    CHECK(layout && layout->mips.size() == 1);
+    CHECK(!Seed::Capture(t.map, surface, 2, 2));
+    auto bad = surface;
+    bad.tile_mode = 1;
+    CHECK(!Seed::Capture(t.map, bad, 1, 2));
+    bad = surface;
+    bad.width = 128;
+    CHECK(!Seed::Capture(t.map, bad, 0, 2));
+
+    auto zero = Seed::Capture(t.map, surface, 1, 2);
+    CHECK(zero && zero->AllZero() && zero->Matches(t.map));
+    std::vector<float> linear(Seed::kBytes / sizeof(float));
+    for (unsigned i = 0; i < linear.size(); ++i) linear[i] = float(i) / float(linear.size());
+    std::vector<std::byte> tiled(Seed::kBytes);
+    std::vector<float> restored(linear.size(), -1.0f);
+    CHECK(zero->Decode(std::as_writable_bytes(std::span(restored))));
+    CHECK(std::ranges::all_of(restored, [](float z) { return z == 0.f; }));
+    for (unsigned slice : {1u, 0u}) {
+        const Q a = base + slice * Seed::kBytes;
+        CHECK(layout->Retile(layout->mips.front(), std::as_bytes(std::span(linear)), tiled, slice));
+        CHECK(t.map.WriteDirect(a, tiled.data(), tiled.size()));
+        CHECK(!zero->Matches(t.map));
+        t.map.MarkGpuWritten(base + (1 - slice) * Seed::kBytes, Seed::kBytes);
+        auto seed = Seed::Capture(t.map, surface, slice, 2);
+        CHECK(seed && seed->Slice() == slice && seed->Matches(t.map) && !seed->AllZero());
+        std::ranges::fill(restored, -1.0f);
+        auto dest = std::as_writable_bytes(std::span(restored));
+        CHECK(!seed->Decode(dest.subspan(4)));
+        CHECK(seed->Decode(dest) && restored == linear);
+        t.map.MarkGpuWritten(a + page, page);
+        CHECK(!seed->Matches(t.map) && !Seed::Capture(t.map, surface, slice, 2));
+        t.map.ClearGpuWritten(base, 2 * Seed::kBytes);
+        CHECK(t.map.WriteDirect(a + 123, "\x5a", 1));
+        CHECK(!seed->Matches(t.map));
+        auto fresh = Seed::Capture(t.map, surface, slice, 2);
+        CHECK(fresh && fresh->Matches(t.map));
+        t.Map(1, 0, size);
+        CHECK(!fresh->Matches(t.map));
+    }
+    CHECK(t.map.MapRegion(2, base + 2*size, page, 0, 3, t.path.c_str(), false) == Status::Ok);
+    CHECK(!Seed::Capture(t.map, surface, 0, 2));
+}
+
+void DenseShadowLayers() {
+    using Seed = MetalDirectDepthSeed;
+    static_assert(Seed::kMaxLayers >= 10 && Seed::kMaxLayers < 32);
+    Context t(Seed::kMaxLayers * Seed::kBytes);
+    const MetalGuestDepthSurface surface{base, 256, 256, MetalGuestTextureFormat::Depth32, 0};
+    CHECK(!Seed::Capture(t.map, surface, 0, 0));
+    CHECK(!Seed::Capture(t.map, surface, 0, Seed::kMaxLayers + 1));
+    CHECK(!Seed::MissingMask({1, 3}, {}, {}));
+    CHECK(!Seed::MissingMask({0, 0}, {}, {}));
+    CHECK(!Seed::MissingMask({0, Seed::kMaxLayers + 1}, {}, {}));
+    for (unsigned n = 1; n <= Seed::kMaxLayers; ++n) {
+        MetalDepthContents available, gpu;
+        const MetalDepthSlices view{0, n};
+        T words = D32Array();
+        words[2] = 255u | (255u << 14);
+        words[4] = (255u << 13) | (n - 1);
+        words[5] = (n - 1) << 13;
+        const auto cpu = Seed::FullArray(words);
+        CHECK(cpu && cpu->surface == surface && cpu->slices == view);
+        auto reject = [&](unsigned word, U value) {
+            auto altered = words;
+            altered[word] = value;
+            CHECK(!Seed::FullArray(altered));
+        };
+        reject(0, 0);
+        reject(1, 2u << 20); // D16
+        reject(2, 255u | (127u << 14));
+        reject(3, words[3] | (1u << 20)); // other tile layout
+        reject(3, words[3] | (1u << 16)); // mip levels
+        reject(3, (9u << 28) | 0xfacu);  // not an array
+        reject(4, (511u << 13) | (n - 1)); // padded pitch
+        reject(4, words[4] + 1); // slice subset
+        reject(5, words[5] | 1u);
+        reject(6, 1u << 22); // compression
+        const unsigned all = (1u << n) - 1;
+        CHECK(Seed::MissingMask(view, available, gpu) == all);
+        auto layout = DescribeMetalDepthBacking(surface, Seed::kBytes, n);
+        CHECK(layout && layout->mips.size() == 1);
+        std::vector<std::byte> tiled(Seed::kBytes), output(Seed::kBytes);
+        std::vector<Seed> seeds;
+        for (unsigned i = 0; i < n; ++i) {
+            const Q a = base + i * Seed::kBytes;
+            std::vector<std::byte> expected(Seed::kBytes);
+            if (i % 2) {
+                // Nonuniform bits make a wrong array-layer swizzle fail.
+                for (std::size_t p = 0; p < expected.size(); ++p)
+                    expected[p] = std::byte((p ^ (p >> 10) ^ (p >> 15) ^ (i * 37)) & 255);
+            }
+            CHECK(layout->Retile(layout->mips.front(), expected, tiled, i));
+            CHECK(t.map.WriteDirect(a, tiled.data(), tiled.size()));
+            auto seed = Seed::Capture(t.map, surface, i, n);
+            CHECK(seed && seed->Matches(t.map) && seed->Slice() == i);
+            CHECK(seed->AllZero() == !(i % 2));
+            CHECK(seed->Decode(output) && output == expected);
+            seeds.push_back(std::move(*seed));
+
+            gpu.Initialize({i, 1});
+            CHECK(!Seed::MissingMask(view, available, gpu));
+            available.Initialize({i, 1});
+            CHECK(Seed::MissingMask(view, available, gpu) == (all & ~((1u << (i + 1)) - 1)));
+        }
+        CHECK(std::ranges::all_of(seeds, [&](const auto& s) { return s.Matches(t.map); }));
+        const unsigned last = n - 1;
+        const Q changed = base + last * Seed::kBytes;
+        t.map.MarkGpuWritten(changed + page, page);
+        CHECK(!seeds.back().Matches(t.map) && !Seed::Capture(t.map, surface, last, n));
+        for (unsigned i = 0; i < last; ++i) CHECK(seeds[i].Matches(t.map));
+        t.map.ClearGpuWritten(changed, Seed::kBytes);
+    }
+}
+
 void DepthAvailability() {
     Context t;
     Input i(D32Array(),40,da,t.c);
@@ -792,6 +973,7 @@ void SparseStatusViews() {
 } // namespace
 
 int main() {
+    LargeSparseDepthAtlas();
     SparseStatusViews();
     FirstCubeOnly();
     FullColorPrt();
@@ -799,6 +981,8 @@ int main() {
     DenseUploadRanges();
     TextureRanges();
     SparseDepth();
+    PartialDepthSeed();
+    DenseShadowLayers();
     DepthAvailability();
     ArrayDepth();
     CachedDepthCrop();

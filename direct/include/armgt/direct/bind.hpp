@@ -42,6 +42,14 @@ struct BindingReader {
     // The default callback accepts one descriptor. A range-aware reader
     // can accept up to 128 contiguous requested words from the same root.
     bool batch_adjacent_words{};
+    // Optional non-owning fast callbacks (avoid std::function heap allocation on
+    // hot draw paths). When non-null, these take precedence over extent/read.
+    void* extent_ctx{};
+    std::optional<std::uint64_t> (*extent_fn)(void*, std::uint32_t, ResourceKind,
+                                              std::uint32_t, std::uint64_t){};
+    void* read_ctx{};
+    std::size_t (*read_fn)(void*, std::uint32_t, std::uint32_t,
+                           std::uint64_t, std::span<std::uint32_t>){};
 };
 
 struct BindingLimits {
@@ -52,6 +60,10 @@ struct BindingLimits {
     // Compiled fragment bindings only. A zero-stride UINT_MAX descriptor
     // may use its full proven read prefix instead of its declared extent.
     bool bounded_open_ended{};
+    // A nonempty buffer may be shorter than its proven read prefix: GCN
+    // returns zero past the descriptor range. The caller must bind a copy
+    // of byte_length bytes zero-filled to provenance.min_bytes.
+    bool pad_short_buffers{};
 };
 
 struct ResolvedResource {
@@ -65,12 +77,22 @@ struct ResolvedResource {
     std::optional<BufferBinding> buffer; // full decoded declared range for Buffer
     bool dummy{}; // requires a safe zero buffer when binding a null descriptor
     bool bounded_open_ended{}; // byte_length covers every compiled access
+    bool short_padded{}; // byte_length < provenance.min_bytes; see pad_short_buffers
 
     [[nodiscard]] std::span<const std::uint32_t> Words() const noexcept {
         return word_count <= words.size() ? std::span(words).first(word_count)
                                           : std::span<const std::uint32_t>{};
     }
 };
+
+// Diagnostics only: the last ShortRange on this thread. site 1 = mapping
+// shorter than required, 2 = root table read, 3 = descriptor range below the
+// proven read prefix, 4 = R32F view clipped by the budget.
+struct ShortRangeInfo {
+    std::uint32_t site{}, need{}, have{}, stride{};
+    bool formatted{};
+};
+[[nodiscard]] ShortRangeInfo LastShortRange() noexcept;
 
 enum class BindingError : std::uint8_t {
     None, BadPlan, BadSlot, BadRegister, BadAddress, Misaligned, Overflow, Limit,
@@ -85,6 +107,12 @@ struct BindingPlan {
     std::vector<ResolvedResource> resources;
     std::vector<std::uint32_t> flat_words;
     Parameters parameters{};
+    BindingPlan() = default;
+    BindingPlan(const BindingPlan&) = default;
+    BindingPlan& operator=(const BindingPlan&) = default;
+    BindingPlan(BindingPlan&&) noexcept = default;
+    BindingPlan& operator=(BindingPlan&&) noexcept = default;
+    ~BindingPlan();
     [[nodiscard]] explicit operator bool() const noexcept { return error == BindingError::None; }
 };
 
@@ -102,6 +130,12 @@ struct BindingPlan {
     BindingLimits limits = {}) noexcept {
     return ResolveBindings(std::span<const Resource>(&resource, 1), user_sgprs, reader, limits);
 }
+
+// Validation-only overload for a single implicit-slot binding. It runs the
+// same authorizer and decoder without allocating a flat binding table.
+[[nodiscard]] std::optional<ResolvedResource> ResolveSingleBinding(const Resource&,
+    std::span<const std::uint32_t> user_sgprs, const BindingReader&,
+    BindingLimits limits = {}, BindingError* error = nullptr) noexcept;
 
 // Mirror the generated dynamic SMRD guard. Offset inputs are byte displacements.
 // On success return a dword index inside the already approved range.

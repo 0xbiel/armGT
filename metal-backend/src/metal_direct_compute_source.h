@@ -72,13 +72,13 @@ RetainedComputeTexture* DirectMetalBackend::Impl::DirectComputeSource(
         // sample the complete new texture. Never discard either archive or
         // infer overwrite coverage solely from a GPU-owned address range.
         if (reject) *reject = volume ? "volume-archive" : "compute-archive";
-        if (!volume || !selected->volume_prior_archives || !metal::DirectVolumeArchiveEnabled() ||
+        if (!volume || !selected->overwrite_prior_archives || !metal::DirectVolumeArchiveEnabled() ||
             selected->texture.hazardTrackingMode != MTLHazardTrackingModeTracked) return nullptr;
         const auto ordered = [&](const auto& prior, id<MTLTexture> texture) {
             if (prior.cpu_readback || !prior.producer || pending_compute_batch.producer == prior.producer ||
                 (prior.producer == frame.current_producer && prior.producer != selected->producer)) return false;
             auto reason = DirectArchiveOrder(frame, queue, prior, texture, selected->texture,
-                                             selected->volume_prior_archives);
+                                             selected->overwrite_prior_archives);
             if (!reason.empty() && reject) *reject = reason;
             return reason.empty();
         };

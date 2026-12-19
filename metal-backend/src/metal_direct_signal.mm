@@ -22,12 +22,16 @@ inline void record_signal(float3 rgb, float3 center, device atomic_uint* counts)
     const uint nonfinite = simd_sum(uint(!all(isfinite(rgb))));
     const float3 reference = select(float3(0.0f), center, isfinite(center));
     const uint varied = simd_sum(uint(any(abs(finite - reference) > 1.0f / 1024.0f)));
+    const uint bright = simd_sum(uint(peak >= 16.0f));
+    const uint cyan = simd_sum(uint(min(finite.g, finite.b) >= max(4.0f, finite.r * 4.0f)));
     if (simd_is_first()) {
         atomic_fetch_add_explicit(counts, samples, memory_order_relaxed);
         atomic_fetch_add_explicit(counts + 1, nonblack, memory_order_relaxed);
         atomic_fetch_add_explicit(counts + 2, lit, memory_order_relaxed);
         atomic_fetch_add_explicit(counts + 3, nonfinite, memory_order_relaxed);
         atomic_fetch_add_explicit(counts + 4, varied, memory_order_relaxed);
+        atomic_fetch_add_explicit(counts + 5, bright, memory_order_relaxed);
+        atomic_fetch_add_explicit(counts + 6, cyan, memory_order_relaxed);
     }
 }
 
@@ -79,6 +83,8 @@ bool DirectSignal::Prepare(id<MTLDevice> device, bool direct_only) {
         pipeline_ = volume_ = nil;
         return false;
     }
+    const auto* detail = std::getenv("ARMGT_DIRECT_COMPACT_PROBE");
+    interval_ = detail && !std::strcmp(detail, "1") ? 10 : 120;
     const auto* stats = std::getenv("ARMGT_DIRECT_PASS_STATS");
     const bool volume = stats && !std::strcmp(stats, "1");
     if (!volume) volume_ = nil;
@@ -108,7 +114,7 @@ bool DirectSignal::Encode(id<MTLCommandBuffer> commands, id<MTLTexture> source,
     }
     const bool volume = source.textureType == MTLTextureType3D;
     if (volume && !volume_) return false;
-    static_assert(sizeof(DirectSignalCounts) == 20);
+    static_assert(sizeof(DirectSignalCounts) == 28);
     id<MTLBuffer> counters = [commands.device newBufferWithLength:sizeof(DirectSignalCounts)
                                                         options:MTLResourceStorageModeShared];
     if (!counters) return false;
@@ -131,7 +137,7 @@ bool DirectSignal::Encode(id<MTLCommandBuffer> commands, id<MTLTexture> source,
         if (done.status == MTLCommandBufferStatusCompleted)
             std::memcpy(&result, counters.contents, sizeof(result));
         if (result.samples != expected || result.nonblack > result.samples || result.lit > result.nonblack ||
-            result.nonfinite > expected || result.varied > expected) {
+            result.nonfinite > expected || result.varied > expected || result.bright > result.lit || result.cyan > result.lit) {
             std::fprintf(stderr, "[armgt-direct-signal] seq=%llu failed=completion\n", seq);
             return;
         }
@@ -182,8 +188,8 @@ bool DirectCompositeSignal::Encode(id<MTLCommandBuffer> commands) const {
         const auto slot = inputs[i].slot;
         encoded |= signal.Encode(commands, inputs[i].view, sequence, ^(DirectSignalCounts counts) {
             std::fprintf(stderr, "[armgt-direct-composite-signal] ps_words=%zu seq=%llu slot=%u samples=%u "
-                         "nonblack=%u lit=%u nonfinite=%u varied=%u\n", ps_words, seq, slot,
-                         counts.samples, counts.nonblack, counts.lit, counts.nonfinite, counts.varied);
+                         "nonblack=%u lit=%u nonfinite=%u varied=%u bright=%u cyan=%u\n", ps_words, seq, slot,
+                         counts.samples, counts.nonblack, counts.lit, counts.nonfinite, counts.varied, counts.bright, counts.cyan);
         });
     }
     if (output) {

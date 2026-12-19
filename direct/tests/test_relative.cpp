@@ -152,6 +152,40 @@ void StructuralTests() {
         Check(!q.match(),line);
     };
 #define DENY(n,w) reject((n),(w),__LINE__)
+    auto scheduled = p;
+    scheduled.raw[Extra] = scheduled.raw[Init];
+    scheduled.raw[Init] = Unary(8,7,V(11));
+    CHECK(scheduled.match());
+    scheduled.raw[Init] = Unary(8,g,V(11));
+    CHECK(!scheduled.match());
+    scheduled.raw[Init] = Mov(exec,rem,true);
+    CHECK(!scheduled.match());
+    scheduled.raw[Init] = Ternary(1,mask,V(1),V(2));
+    CHECK(!scheduled.match());
+    // GET_RESINFO reads its full resource descriptor, even after M0 restore.
+    auto info = p;
+    info.raw[Tail] = {0xf0384800,0x00080a02};
+    CHECK(info.match());
+    info.raw[Tail].hi = 0x00030a02;
+    CHECK(!info.match());
+    // A lane-address chain and private LDS traffic can bracket the loop.
+    // Neither side may hide a read of an erased scalar or of temporary M0.
+    constexpr Words store{0xd8340000, 0x709}, load{0xd8d80000, 0x29000034};
+    auto spill = p;
+    spill.raw[Extra] = store;
+    spill.raw[Tail] = Ternary(292,9,193,K(0));
+    spill.raw[A] = Binary(35,9,193,9);
+    spill.raw[B] = Binary(26,9,K(2),9);
+    spill.raw[C] = load;
+    CHECK(spill.match());
+    spill.raw[D] = Mov(4,rem);
+    CHECK(!spill.match());
+    DENY(Tail,Ternary(292,9,193,pick));
+    DENY(Tail,Binary(35,9,rem,9));
+    DENY(Tail,Binary(26,9,eq,9));
+    DENY(PadM,load);
+    DENY(PadM,store);
+    DENY(Pad1,store);
     DENY(Anchor,Mov(mask,2,true));
     DENY(Extra,Mov(mask+1,3));
     DENY(Init,Ternary(256,g,K(0),K(2),vcc));
@@ -205,7 +239,18 @@ void StructuralTests() {
         q.raw[branch].lo^=1u<<16;
         CHECK(!q.match());
     }
+    // A material discard may bypass the entire selection, never part of it.
     auto q=p;
+    q.link(Extra,4,Tail);
+    CHECK(q.match());
+    for (auto target : {Anchor, Init, Test1, Head, RestoreM}) {
+        q.link(Extra,4,target);
+        CHECK(!q.match());
+    }
+    q.link(Extra,4,Tail);
+    q.link(Tail,4,Init);
+    CHECK(!q.match());
+    q=p;
     q.raw[Anchor]=Mov(exec,mask,true);
     CHECK(q.match());
     q=p;
@@ -259,6 +304,25 @@ void LivenessTests() {
     CHECK(!p.match());
     p.raw[Tail]=Mov(34,eq,true);
     CHECK(!p.match());
+    p=Program{};
+    // A masked tail loop can carry an unchanged subset of live temporaries.
+    p.raw[Tail]={0x7d2a2c80};
+    p.raw[B]={0xe0302000,0x80081802};
+    p.link(A,8,E);
+    p.link(D,2,Tail);
+    CHECK(p.match());
+    p.raw[B].hi=(p.raw[B].hi & 0x00ffffff) | (pick<<24);
+    CHECK(!p.match());
+    p.raw[B]={0xe0302000,0x80031802}; // descriptor overlaps pick
+    CHECK(!p.match());
+    p.raw[B]={0xc0000000u | (1u<<22) | (eq<<15) | (1u<<8)};
+    p.link(A,8,E);
+    p.link(D,2,Tail);
+    CHECK(!p.match()); // newly pending at the backedge
+    p.raw[C]=Sop(12,0);
+    CHECK(p.match());
+    p.raw[E]=Mov(40,eq);
+    CHECK(!p.match()); // header can exit without executing the load
     p=Program{};
     // S_LOAD_DWORDX2 overwrites the match pair asynchronously.
     p.raw[Tail]={0xc0000000u | (1u<<22) | (eq<<15) | (1u<<8)};

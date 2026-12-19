@@ -155,14 +155,22 @@ inline void ProbeDirectCubeImages(const MetalGuestComputeDispatch& d, const Meta
                      unsigned(present && stride == 4), unsigned(present && buffer[2] == ~0u));
         return;
     }
-    const auto selected = [copy](auto image, U face, U level, U cubes) {
+    const auto layout = [copy](const auto& image, bool destination) {
         const auto side = (image[2] & 16383u) + 1;
-        auto layout = cubes == 1 ? cube_copy::kSource : cube_copy::kTarget;
-        if (side == 64) layout = cubes == 1 ? cube_copy::kSkyCopy : cube_copy::TargetLayout(cube_copy::kSkyCopy, image);
-        if (side == 128) layout = cube_copy::kSky128;
-        if (!copy && cubes == 3 && side == 32) layout = cube_copy::kSmallTarget;
-        if (!copy && cubes == 1 && side == 32 && ((image[1] >> 20) & 63u) == 7u) layout = cube_copy::kSkySmall;
-        return cube_copy::Select(image, face, level, layout).has_value();
+        if (side == 64 || side == 128) {
+            const auto single = side == 128 ? cube_copy::kSky128 : cube_copy::kSkyCopy;
+            return destination ? cube_copy::TargetLayout(single, image) : single;
+        }
+        if (!copy && side == 32) {
+            if (((image[1] >> 20) & 63u) == 7u)
+                return destination ? cube_copy::TargetLayout(cube_copy::kSkySmall, image) : cube_copy::kSkySmall;
+            if (destination) return cube_copy::kSmallTarget;
+        }
+        return destination ? cube_copy::kTarget : cube_copy::kSource;
+    };
+    const auto src = layout(source, false), dst = layout(target, true);
+    const auto selected = [](auto image, U cube, U level, cube_copy::Layout shape) {
+        return cube_copy::Select(image, cube, level, shape).has_value();
     };
     if (filter) {
         // Skip the coefficient table and weight. Only sampler mode and
@@ -175,7 +183,7 @@ inline void ProbeDirectCubeImages(const MetalGuestComputeDispatch& d, const Meta
             return;
         }
         const auto [s, lod, f, b] = sampler;
-        const U side = shape[0] <= 8 ? 256u >> shape[0] : 0;
+        const U side = shape[0] <= dst.last ? dst.side >> shape[0] : 0;
         const U native = shape[0] <= 14 ? ((target[2] & 16383u) + 1) >> shape[0] : 0;
         std::fprintf(stderr,
                      "[armgt-direct-cube-filter] ready=1 clamp=%u/%u/%u min_mag=%u/%u mip=%u z=%u "
@@ -184,9 +192,9 @@ inline void ProbeDirectCubeImages(const MetalGuestComputeDispatch& d, const Meta
                      s & 7u, (s >> 3) & 7u, (s >> 6) & 7u, (f >> 22) & 3u, (f >> 20) & 3u,
                      (f >> 26) & 3u, (f >> 24) & 3u, b >> 30, unsigned(lod == 0xfff000u),
                      unsigned((s & ~0x1ffu) || (f & ~0xff00000u) || (b & 0x3fffffffu)),
-                     unsigned(cube[0] < 3), unsigned(side != 0), unsigned(side && shape[1] == side),
+                     unsigned(cube[0] < dst.cubes), unsigned(side != 0), unsigned(side && shape[1] == side),
                      unsigned(side && shape[1] == side - 1), unsigned(side && side <= x * 8),
-                     unsigned(selected(source, 0, 0, 1)), unsigned(selected(target, cube[0], shape[0], 3)),
+                     unsigned(selected(source, 0, 0, src)), unsigned(selected(target, cube[0], shape[0], dst)),
                      unsigned(native && shape[1] == native));
     }
     if (copy) {
@@ -195,13 +203,13 @@ inline void ProbeDirectCubeImages(const MetalGuestComputeDispatch& d, const Meta
         std::fprintf(stderr,
                      "[armgt-direct-cube-shape] ready=%u base_extent=%u cubes_valid=%u mips_valid=%u "
                      "same_level=%u backing_valid=%u source_ok=%u target_ok=%u native_extent=%u\n",
-                     unsigned(ready), unsigned(ready && shape[4] == 256 && shape[5] == 256),
-                     unsigned(ready && shape[0] < 3 && shape[2] == 0),
-                     unsigned(ready && shape[3] <= shape[1] && shape[1] <= 8),
+                     unsigned(ready), unsigned(ready && shape[4] == src.side && shape[5] == src.side),
+                     unsigned(ready && shape[0] < dst.cubes && shape[2] == 0),
+                     unsigned(ready && shape[3] <= src.last && shape[1] <= dst.last),
                      unsigned(ready && shape[1] == shape[3]),
-                     unsigned((source[4] & 8191u) == 0 && (target[4] & 8191u) == 2),
-                     unsigned(ready && selected(source, shape[2], shape[3], 1)),
-                     unsigned(ready && selected(target, shape[0], shape[1], 3)),
+                     unsigned((source[4] & 8191u) == 0 && (target[4] & 8191u) == dst.cubes - 1),
+                     unsigned(ready && selected(source, shape[2], shape[3], src)),
+                     unsigned(ready && selected(target, shape[0], shape[1], dst)),
                      unsigned(ready && shape[4] == ((target[2] & 16383u) + 1) &&
                               shape[5] == (((target[2] >> 14) & 16383u) + 1)));
     }

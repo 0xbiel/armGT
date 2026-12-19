@@ -141,7 +141,7 @@ private:
             "PIXEL_BORDER", "PIXEL_REPEAT", "PRT_COLOR", "PS_BOUNDED_OPEN_ENDED", "PS_EMPTY",
             "PS_ROOT_ALIAS", "QUEUE_REFRESH", "RECYCLE_PIPELINES", "RECYCLE_VERTEX", "REUSE_PAIR_FRAGMENT",
             "RGB_POLYGON", "RG_ZERO_ALPHA", "SCENE_READS", "SINGLE_COLOR_SLICE", "SMALL_READS", "UI_CENTER",
-            "VERTEX_CACHE", "VERTEX_EMPTY", "VERTEX_GUARDED", "VERTEX_MIP", "VERTEX_PAIRED", "VOLUME_ARCHIVE",
+            "TRACE", "VERTEX_CACHE", "VERTEX_EMPTY", "VERTEX_GUARDED", "VERTEX_MIP", "VERTEX_PAIRED", "VOLUME_ARCHIVE",
             "VOLUME_FILTER", "VOLUME_LIGHT", "VOLUME_SEED"};
         return std::ranges::find(enabled, suffix) != std::end(enabled) ||
                std::ranges::find(optional, suffix) != std::end(optional);

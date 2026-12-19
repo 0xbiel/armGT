@@ -285,7 +285,11 @@ std::optional<ImageExpression> EmitImage(const ImageInstruction& i, const ImageB
     if (i.offset) args += ", int2(" + std::to_string(i.offset->x) + ", " + std::to_string(i.offset->y) + ")";
     if (i.comparison) args += ", " + fp(0);
     if (i.opcode == SampleL) args += ", level(" + fp(n - 1) + ")";
-    if ((i.opcode == SampleLZ || i.opcode == SampleCLZ) && !OneD(k)) args += ", level(0.0f)";
+    // The sparse D16 ABI is restricted to an isotropic, non-mipped PCF
+    // sampler. Explicit L0 avoids consulting neighboring helper lanes;
+    // the same sparse tap still supplies both data and residency.
+    if ((i.opcode == SampleLZ || i.opcode == SampleCLZ || out.sparse_status) && !OneD(k))
+        args += ", level(0.0f)";
     if (out.sparse_status) {
         out.expression = t + ".sparse_sample_compare(" + args + ")";
         return out;

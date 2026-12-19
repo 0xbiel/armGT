@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <cstdio>
 #include <optional>
 
 namespace armgt::direct::lower {
@@ -74,9 +76,19 @@ inline bool ProveQuadBroadcasts(const Frontend& ir, const IoState& io, std::vect
     std::array<std::uint8_t,256> lanes{};
     std::bitset<256> destinations;
     std::vector<bool> required(n);
+    const auto fail_qb = [&](const char* why, U a = 0, U b = 0) {
+        if (n >= 1000) {
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+                std::fprintf(stderr, "[qb-why] %s n=%u cnt=%u interp=%u first=%u last=%u a=%u b=%u\n",
+                             why, n, count, interpolated, first, last, a, b);
+            }
+        }
+        return false;
+    };
     for (U i=0; i<n; ++i) {
         if (!IsQuadBroadcast(code[i])) continue;
-        if (++count>15) return false;
+        if (++count>15) return fail_qb("count>15", i);
         first=std::min(first,i);
         required[i]=true;
         last=i;
@@ -84,7 +96,7 @@ inline bool ProveQuadBroadcasts(const Frontend& ir, const IoState& io, std::vect
         U at=i;
         while (at && std::ranges::none_of(ops[at-1].writes,[&](const auto& w){ return w.dst==src; }))
             --at;
-        if (!at || at>first) return false;
+        if (!at || at>first) return fail_qb("writer-pos", i, at);
         const auto& writer=code[at-1];
         if (writer.format==Format::Vintrp) {
             // PlanIo has paired P1 and P2, checked the linked PARAM and
@@ -94,24 +106,36 @@ inline bool ProveQuadBroadcasts(const Frontend& ir, const IoState& io, std::vect
             const U attr=(writer.lo>>10)&63u;
             if (writer.opcode!=1 || (writer.lo&255u)!=1 || step.dst!=src-vgpr ||
                 !step.reads.empty() || attr>=io.num_interp || io.input_cntl[attr]>=32)
-                return false;
+                return fail_qb("vintrp", i, writer.opcode);
             lanes[src-vgpr]|=1u<<(code[i].lo&3u);
             destinations.set(code[i].hi>>24);
             ++interpolated;
         } else if (writer.format!=Format::Vop1 && writer.format!=Format::Vop2 &&
-                   writer.format!=Format::Vop3) return false;
+                   writer.format!=Format::Vop3) return fail_qb("writer-fmt", i, unsigned(writer.format));
         required[at-1]=true;
     }
+    U guard = n;
     if (interpolated) {
         // Five distinct VGPRs each supply lanes 0, 1 and 2 exactly once.
         // The entire group is guarded by a single waited material flag.
         if (count!=15 || count!=interpolated || destinations.count()!=count ||
             std::ranges::count(lanes,7)!=5 || ir.io.approximate ||
-            (io.input_addr&0x77u)!=1 || !ir.relative.empty() || !first ||
-            p.control[first-1].target<=last) return false;
+            (io.input_addr&0x77u)!=1 || !ir.relative.empty() || !first) {
+            const U flags = (unsigned(destinations.count()) & 31u) |
+                            (unsigned(ir.io.approximate) << 5) |
+                            (unsigned(!ir.relative.empty()) << 6);
+            return fail_qb("interp-shape", flags, io.input_addr);
+        }
+        for (U k = first; k--;) {
+            if (p.control[k].action == FlowAction::Execute) continue;
+            if (p.control[k].target > last) guard = k;
+            break;
+        }
+        if (guard >= first)
+            return fail_qb("interp-guard", first, first ? p.control[first - 1].target : 0u);
         for (U r=0; r<lanes.size(); ++r)
-            if (lanes[r] && destinations[r]) return false;
-    } else if (!count || count>9) return false;
+            if (lanes[r] && destinations[r]) return fail_qb("interp-overlap", r);
+    } else if (!count || count>9) return fail_qb("noninterp-count", count);
     bool whole=false;
     U next=n;
     std::vector<U> point(n);
@@ -124,35 +148,37 @@ inline bool ProveQuadBroadcasts(const Frontend& ir, const IoState& io, std::vect
         const auto& flow=p.control[i];
         if (!whole) {
             if (ins.format==Format::Sop1 && ins.opcode==10 && !ops[i].whole_quad) whole=true;
-            else if (!QuadSetup(ins)) return false;
+            else if (!QuadSetup(ins)) return fail_qb("quad-setup", i, (unsigned(ins.format) << 16) | ins.opcode);
         } else if (interpolated && i<=last) {
             // Both halves of every interpolation and all cross-lane
             // reads must run under the original whole-quad expansion.
-            if (i+1!=first && flow.action!=FlowAction::Execute) return false;
+            if (i!=guard && flow.action!=FlowAction::Execute) return fail_qb("interp-flow", i, unsigned(flow.action));
             bool reuse=false;
             for (const auto& w:ops[i].writes) {
-                if (w.dst==exec || w.dst==exec+1) return false;
+                if (w.dst==exec || w.dst==exec+1) return fail_qb("interp-exec", i, w.dst);
                 if ((ins.format!=Format::Mimg && ins.format!=Format::Mubuf) || w.dst<vgpr)
                     continue;
-                if (lanes[w.dst-vgpr]) return false;
+                if (lanes[w.dst-vgpr]) return fail_qb("interp-lane-clobber", i, w.dst);
                 reuse|=destinations[w.dst-vgpr];
             }
             // Only a sample in the straight-line prologue can reuse a
             // destination. CheckWaits must prove retirement before the flag.
             if (reuse) {
-                if (i>=first || ins.format!=Format::Mimg) return false;
+                if (i>=guard || ins.format!=Format::Mimg) return fail_qb("interp-reuse", i, unsigned(ins.format));
                 samples.push_back(i);
             }
         }
         if (flow.target==i+1) continue;
         if (flow.target<=i) {
-            if (i>=first && flow.target<=last) return false;
+            if (i>=first && flow.target<=last) return fail_qb("back-edge", i, flow.target);
             continue;
         }
         if (i>=last || flow.target<=point[i]) continue;
-        if (i>=first || flow.target<=last || !UniformQuadBranch(ir,i,interpolated!=0)) return false;
+        if (i>=first || flow.target<=last || !UniformQuadBranch(ir,i,interpolated!=0))
+            return fail_qb("branch", i, flow.target);
     }
-    return whole && FullExecAt(p,ops,required);
+    if (!whole || !FullExecAt(p,ops,required)) return fail_qb("full-exec", unsigned(whole));
+    return true;
 }
 
 struct MaskedQuad { U branch, compare; };

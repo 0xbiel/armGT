@@ -9,7 +9,9 @@
 #include <bitset>
 #include <memory>
 #include <functional>
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace armgt {
 
@@ -53,6 +55,35 @@ struct MetalDirectTextureSource {
     std::uint32_t complete_mips{};
 };
 
+// A dense shadow map can have any mix of current GPU and guest layers.
+// Only missing, unowned layers may be recovered. Preserve the actual slice
+// index because the bank swizzle is part of the guest tiling convention.
+class MetalDirectDepthSeed {
+public:
+    static constexpr unsigned kMaxLayers = kMetalDirectShadowLayers;
+    // Without a DB producer only the complete, uncompressed texture
+    // descriptor can prove the slice stride. Never infer it from a crop.
+    [[nodiscard]] static std::optional<MetalGuestSampledDepth> FullArray(
+        std::span<const std::uint32_t, 8> words);
+    static constexpr std::size_t kBytes = 256 * 256 * sizeof(float);
+    [[nodiscard]] static unsigned MissingMask(
+        MetalDepthSlices, const MetalDepthContents& available, const MetalDepthContents& protected_layers);
+    [[nodiscard]] static std::optional<MetalDirectDepthSeed> Capture(
+        const GuestMemoryMap&, const MetalGuestDepthSurface&, unsigned slice, unsigned layers);
+    [[nodiscard]] bool Matches(const GuestMemoryMap&) const;
+    [[nodiscard]] bool Decode(std::span<std::byte> dest) const;
+    [[nodiscard]] bool AllZero() const { return tiled_.empty(); }
+    [[nodiscard]] unsigned Slice() const { return slice_; }
+
+private:
+    MetalDirectDepthSeed() = default;
+    const GuestMemoryMap* owner_{};
+    std::uint64_t mapping_{}, address_{};
+    unsigned slice_{};
+    MetalGuestTexture layout_{};
+    std::vector<std::byte> tiled_;
+};
+
 // Preserve identity across unrelated mapping changes without accepting a
 // same-address page replacement. Captured once when the sparse heap is made.
 // Active and retained copies of a depth attachment share this certificate.
@@ -70,6 +101,31 @@ private:
     std::vector<GuestMemoryRange> pages_;
     std::vector<Piece> pieces_;
     mutable std::atomic<std::uint64_t> checked_{0};
+};
+
+// A large comparison atlas can have only a handful of mapped tiles. Its
+// virtual span is not the number of bytes to stage for a first CPU upload.
+class MetalDirectSparseDepthUpload {
+public:
+    static constexpr std::size_t kWidth = 256, kHeight = 128, kTile = kWidth * kHeight * 2;
+    struct Tile { std::uint32_t x, y; };
+    static std::optional<MetalDirectSparseDepthUpload> Plan(
+        const GuestMemoryMap&, const MetalGuestDepthSurface&, std::size_t max_bytes);
+    [[nodiscard]] std::size_t Bytes() const { return tiles_.size() * kTile; }
+    [[nodiscard]] std::span<const Tile> Tiles() const { return tiles_; }
+    [[nodiscard]] bool CopyTiles(const GuestMemoryMap&, std::size_t first, std::span<std::byte>) const;
+    [[nodiscard]] bool Copy(const GuestMemoryMap& m, std::span<std::byte> dst) const {
+        return dst.size() == Bytes() && CopyTiles(m, 0, dst);
+    }
+    [[nodiscard]] bool Matches(const GuestMemoryMap&, const MetalGuestDepthSurface&,
+                               std::span<const GuestMemoryRange>) const;
+private:
+    MetalDirectSparseDepthUpload() = default;
+    MetalGuestDepthSurface surface_{};
+    GuestMemoryRange extent_{};
+    std::shared_ptr<const MetalDirectDepthMapping> mapping_;
+    std::vector<GuestMemoryRange> pages_;
+    std::vector<Tile> tiles_;
 };
 
 // The live sample view must belong to this exact current depth producer.

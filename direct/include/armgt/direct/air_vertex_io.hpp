@@ -24,6 +24,8 @@ struct OutputState {
     std::uint32_t clipper_control{1u << 19};
     std::uint32_t viewport_control{0x43fu};
     bool flip_y{true};
+    std::optional<std::uint8_t> first_vertex_param{};
+    bool replay_endpoints{};
     bool operator==(const OutputState&) const = default;
 };
 struct OutputField {

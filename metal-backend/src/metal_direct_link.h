@@ -21,7 +21,12 @@ using DirectPatchLayout = direct::PatchLayout;
     const MetalShaderInputMemory&, const MetalGraphicsState&, std::span<const std::uint32_t> hull,
     std::span<const std::uint32_t> domain);
 
-// Diagnostic only. Empty for an unrecognized LS entry or an unproven fetch.
+// Live path: identical layout check, through the backend's coherent reader.
+[[nodiscard]] std::optional<DirectPatchLayout> ReadDirectQuadLayout(
+    const MetalShaderInputMemory&, const MetalGraphicsState&, std::span<const std::uint32_t> hull,
+    std::span<const std::uint32_t> domain);
+
+// Empty for an unrecognized LS entry or an unproven fetch.
 [[nodiscard]] std::vector<std::uint32_t> DirectLocalFetchCode(
     const MetalShaderInputMemory&, const MetalGraphicsState&, std::span<const std::uint32_t> local,
     std::vector<std::uint32_t>* controls = nullptr);
@@ -73,6 +78,8 @@ struct DirectLinkCaps {
     bool allow_depth_export{};
     bool allow_depth_only{};
     bool allow_eqaa{};
+    bool native_first_vertex{};
+    bool allow_msaa_triplet{}; // triangle gather on the 2x MSAA HDR scene
 };
 
 // Owned by the one verified VS/PS pair. No guest addresses, descriptors or
@@ -103,7 +110,8 @@ struct DirectLink {
 [[nodiscard]] std::optional<DirectLink> BuildDirectLink(
     const MetalShaderInputMemory& memory, const MetalGuestDraw& draw,
     std::span<const std::uint32_t> vertex_gcn, std::span<const std::uint32_t> pixel_gcn,
-    DirectLinkCaps caps, std::string& error);
+    DirectLinkCaps caps, std::string& error,
+    std::vector<std::uint32_t>* failed_triplet_fetch = nullptr);
 
 // Call on the exact vertex source passed to the isolated Metal pipeline.
 // Ordinary Metal post-link reflection must still verify the resources.

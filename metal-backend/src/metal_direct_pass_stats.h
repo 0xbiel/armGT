@@ -25,6 +25,7 @@ struct DirectPassStats {
     };
     std::array<std::map<Target, std::uint64_t>, Count> targets;
     std::map<Source, std::uint64_t> sources;
+    std::map<Target, std::uint64_t> scene_inputs;
     // The global ranking can hide a display draw behind many offscreen
     // passes. Keep up to eight distinct misses per display program length.
     struct ScreenSource {
@@ -56,6 +57,21 @@ struct DirectPassStats {
         std::array<std::uint32_t, Count> last_ps{};
     };
     std::map<std::uint32_t, PriorTargets> prior_targets;
+    struct MissingOwner {
+        std::uint32_t shader_words, slot, width, height, format;
+        bool gpu, complete;
+        std::array<std::uint32_t, Count> prior_ps;
+        auto operator<=>(const MissingOwner&) const = default;
+    };
+    std::map<MissingOwner, std::uint64_t> missing_owners;
+
+    void RecordOwnerMiss(const Source& source, std::uint32_t slot, std::uint64_t address,
+                         bool gpu, bool complete) {
+        const auto it = prior_targets.find(static_cast<std::uint32_t>(address >> 8));
+        const auto& prior = it == prior_targets.end() ? PriorTargets{} : it->second;
+        Add(missing_owners, MissingOwner{source.shader_words, slot, source.width, source.height,
+            source.format, gpu, complete, prior.last_ps}, 1);
+    }
 
     static bool Enabled() {
         static const bool enabled = [] {
@@ -86,13 +102,27 @@ struct DirectPassStats {
         else ++screen_overflow;
     }
 
+    static Target Key(const MetalGraphicsState& s, unsigned site) {
+        const auto& ps = s.Program(MetalGuestGraphicsStage::Ps);
+        const auto& vs = s.Program(MetalGuestGraphicsStage::Vs);
+        return {s.color.extent, s.color.info, s.color_target_mask, s.stage_enable, s.primitive,
+                vs.Resources1(), ps.Resources1(), ps.Resources2(), s.shaders.ps_input_addr, site};
+    }
+
+    // Count input elements, not covered pixels, generated primitives or actual
+    // VS invocations. Indirect batches have no reliable CPU-side element count.
+    void RecordMissing(const MetalGuestDraw& draw) {
+        const auto& s = draw.state;
+        Record(Missing, s, 1);
+        if (!draw.count || draw.indirect_args_address || !s.instances ||
+            (s.color.extent & 65535u) < 1280 || (s.color.extent >> 16) < 720) return;
+        Add(scene_inputs, Key(s, 0), std::uint64_t(draw.count) * s.instances);
+    }
+
     void Record(Outcome outcome, const MetalGraphicsState& s, std::uint64_t count, unsigned site = 0) {
         if (!count) return;
         const auto& ps = s.Program(MetalGuestGraphicsStage::Ps);
-        const auto& vs = s.Program(MetalGuestGraphicsStage::Vs);
-        Add(targets[outcome], Target{s.color.extent, s.color.info, s.color_target_mask,
-            s.stage_enable, s.primitive, vs.Resources1(), ps.Resources1(), ps.Resources2(),
-            s.shaders.ps_input_addr, site}, count);
+        Add(targets[outcome], Key(s, site), count);
         auto mask = s.color_target_mask;
         for (std::size_t i = 0; mask && i < kMetalColorTargetCount; ++i, mask >>= 4) {
             if (!(mask & 15u)) continue;
@@ -138,6 +168,18 @@ struct DirectPassStats {
                 "cb=%x mask=%x stage=%x prim=%x vs=%x ps=%x/%x inputs=%x\n", rank,
                 static_cast<unsigned long long>(n), k[0] & 65535u, k[0] >> 16, k[1], k[2],
                 k[3], k[4], k[5], k[6], k[7], k[8]);
+        });
+        top(scene_inputs, [](const Target& k, auto n, unsigned rank) {
+            std::fprintf(stderr, "[armgt-direct-scene-inputs] rank=%u elements=%llu size=%ux%u "
+                "cb=%x mask=%x stage=%x prim=%x vs=%x ps=%x/%x inputs=%x\n", rank,
+                static_cast<unsigned long long>(n), k[0] & 65535u, k[0] >> 16, k[1], k[2],
+                k[3], k[4], k[5], k[6], k[7], k[8]);
+        });
+        top(missing_owners, [](const MissingOwner& k, auto n, unsigned rank) {
+            std::fprintf(stderr, "[armgt-direct-owner-miss] rank=%u count=%llu ps_words=%u slot=%u size=%ux%u "
+                "format=%u gpu=%u complete=%u prior_missing=%x prior_blocked=%x prior_encoded=%x\n",
+                rank, static_cast<unsigned long long>(n), k.shader_words, k.slot, k.width, k.height, k.format,
+                unsigned(k.gpu), unsigned(k.complete), k.prior_ps[Missing], k.prior_ps[Blocked], k.prior_ps[Encoded]);
         });
         top(sources, [](const Source& s, auto n, unsigned rank) {
             std::fprintf(stderr, "[armgt-direct-source] rank=%u count=%llu ps_words=%u format=%u "

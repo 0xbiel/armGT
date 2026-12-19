@@ -19,7 +19,9 @@ inline bool DirectVertexMatches(const MetalDirectAir& vs, const MetalDirectFragm
         vs.vertex->name != vs.entry_point) return false;
     const auto& output = vs.vertex->output;
     const auto& link = *ps.link;
-    if (output.state.flip_y != flip || output.state.vs_output_control != link.vs_output_control ||
+    if (output.state.first_vertex_param != link.io.first_vertex_param ||
+        output.state.replay_endpoints != link.io.replay_endpoints ||
+        output.state.flip_y != flip || output.state.vs_output_control != link.vs_output_control ||
         output.layer != link.vertex_layer) return false;
     for (std::size_t n=0; n<output.varying_masks.size(); ++n) {
         const auto& varying = link.io.varyings[n];
@@ -31,7 +33,8 @@ inline bool DirectVertexMatches(const MetalDirectAir& vs, const MetalDirectFragm
 inline bool DirectVertexShape(const MetalTessellationMslStage& stage) {
     using Kind = MetalTessellationResourceKind;
     return !stage.uses_buffer_sizes && std::ranges::all_of(stage.resources, [](const auto& row) {
-        return (row.kind == Kind::UniformBuffer || row.kind == Kind::StorageBuffer) &&
+        return (row.kind == Kind::UniformBuffer || row.kind == Kind::StorageBuffer ||
+                row.kind == Kind::Texture || row.kind == Kind::Sampler) &&
                row.count == 1 && !row.writable && !row.shadgt_aux_data && !row.sampler_index;
     });
 }

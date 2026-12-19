@@ -71,6 +71,32 @@ void Source() {
     s.samples=1;s.triangles=false;CHECK(!proof(f,v,p));
 }
 
+void MixedFlat() {
+    TriangleFixture f;
+    auto& s=f.state.io;
+    s.num_interp=3;s.input_cntl[2]=0x409;s.varyings[9]={9,15};
+    const auto at=f.pixel.size()-7;
+    f.pixel.insert(f.pixel.begin()+at,Move(33,2,0,2));
+    auto proof=[&]{return FindTriplet(Read(FetchWords()),Read(VertexWords()),Read(f.pixel),s);};
+    CHECK(proof() && proof()==s.triplet && CoversMoves(s,Read(f.pixel)));
+    const auto m=CompileFragment(f.pixel,f.state);
+    const auto a=air::Build(f.pixel,f.state);
+    CHECK(m && a && !m.approximate && !a.entries[0].approximate);
+    CHECK(a.ir.find("user(locn9)")!=std::string::npos && a.ir.find("air.flat")!=std::string::npos);
+    CHECK(a.ir.find("air.primitive_id")!=std::string::npos);
+    for(U sel:{0,1}) {
+        f.pixel[at]=Move(33,2,0,sel);
+        CHECK(!proof() && !CoversMoves(s,Read(f.pixel)));
+    }
+    f.pixel[at]=Move(33,2,0,2);
+    for(U ctl:{0x429,0x405,0x409+0x800}) {
+        s.input_cntl[2]=ctl;
+        CHECK(!proof() && !CoversMoves(s,Read(f.pixel)));
+    }
+    s.input_cntl[2]=0x409;s.varyings[9].mask=14;
+    CHECK(!proof() && !CoversMoves(s,Read(f.pixel)));
+}
+
 void ByteSource() {
     FragmentState state{};
     auto& s=state.io;
@@ -264,4 +290,4 @@ void Draw() {
     }
 }
 }
-int main(){Layer();Source();ByteSource();Draw();Integration();std::printf("armGT Direct triangle checks=%d\n",checks);return 0;}
+int main(){Layer();Source();MixedFlat();ByteSource();Draw();Integration();std::printf("armGT Direct triangle checks=%d\n",checks);return 0;}

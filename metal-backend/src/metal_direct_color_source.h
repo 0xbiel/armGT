@@ -1,20 +1,5 @@
 #pragma once
 // Included inside namespace armgt after DirectMetalBackend::Impl is complete.
-// An archive can still supply padding after a newer write covered every
-// sampled texel. Require a distinct allocation and a known queue order.
-static std::string_view DirectArchiveOrder(const NativeRasterFrame& frame, id<MTLCommandQueue> queue,
-        const auto& prior, id<MTLTexture> texture, id<MTLTexture> current, std::uint64_t prior_archives) {
-    if (!prior.archive_seq || prior.archive_seq > prior_archives ||
-        !prior.producer || !prior.Available() || prior.producer->has_publication_dependencies ||
-        RootMetalTexture(texture) == RootMetalTexture(current)) return "archive-order";
-    if (prior.producer->finished.load(std::memory_order_acquire)) return {};
-    id<MTLCommandBuffer> earlier = prior.producer->gpu_commands;
-    if (earlier == frame.commands && prior.producer == frame.current_producer) return {};
-    if (!earlier || earlier.commandQueue != queue || earlier.status < MTLCommandBufferStatusCommitted ||
-        earlier.status > MTLCommandBufferStatusCompleted) return "archive-queue";
-    return {};
-}
-
 // The source must be a complete single-layer, single-mip texture. A smaller
 // view requires an exact pitch, address and tiling match. For a previous
 // frame, also prove the whole requested range is still owned by that GPU
@@ -63,7 +48,22 @@ const NativeRasterFrame::Color* DirectMetalBackend::Impl::DirectColorSource(
     const Color* selected = nullptr;
     for (const auto& c : frame.colors) {
         if (!c.Overlaps(a, n)) continue;
-        if (selected) return fail("multiple");
+        if (selected) {
+            if (trace_live_perf && image.mips.front().width == 150) {
+                static std::atomic<unsigned> samples{};
+                if (samples.load(std::memory_order_relaxed) < 16 && samples.fetch_add(1) < 16) {
+                    for (const Color* entry : {selected, &c}) {
+                        std::fprintf(stderr, "[armgt-color-overlap] request=%ux%u/%llu rel=%lld surface=%ux%u/%llu "
+                            "gen=%llu valid=%d partial=%d writes=%d fresh=%d\n", image.mips.front().width,
+                            image.mips.front().height, (unsigned long long)n, (long long)(entry->surface.address - a),
+                            entry->surface.width, entry->surface.height, (unsigned long long)entry->guest_bytes,
+                            (unsigned long long)entry->write_gen, entry->contents.Any(), entry->partial.Any(),
+                            entry->writes.Any(), entry->uma_fresh);
+                    }
+                }
+            }
+            return fail("multiple");
+        }
         selected = &c;
     }
     const bool local = selected != nullptr;
@@ -176,15 +176,50 @@ const NativeRasterFrame::Color* DirectMetalBackend::Impl::DirectColorSource(
             const auto* flag = std::getenv("ARMGT_DIRECT_COLOR_AFTER_DEPTH");
             return flag && std::strcmp(flag, "1") == 0;
         }();
-        if (!allow_prior_depth || !local || image.format != MetalGuestTextureFormat::R16Float ||
-            selected->guest_bytes != n || !AliasesMetalColorBacking(selected->surface, image) ||
-            selected->texture.parentTexture || selected->texture.buffer || selected->texture.iosurface ||
-            selected->texture.pixelFormat != MTLPixelFormatR16Float ||
-            !(selected->texture.usage & MTLTextureUsageShaderRead) || selected->texture.mipmapLevelCount != 1 ||
-            selected->texture.arrayLength != 1 || selected->surface.IsMultisampled()) return fail("depth-archive");
+        if (!allow_prior_depth || !local) return fail("depth-archive");
+        const bool exact_after_depth =
+            selected->guest_bytes == n && metal::DirectColorAfterDepthLayout(selected->surface, image, n);
+        const bool region_after_depth =
+            allow_region && selected->guest_bytes >= n &&
+            metal::DirectColorAfterDepthLayout(selected->surface, image, selected->guest_bytes, true);
+        if (!exact_after_depth && !region_after_depth) return fail("depth-archive-layout");
+        const auto expected = image.format == MetalGuestTextureFormat::Rg11b10Float ? MTLPixelFormatRG11B10Float
+            : image.format == MetalGuestTextureFormat::Rgba16Float ? MTLPixelFormatRGBA16Float
+            : MTLPixelFormatR16Float;
+        if (selected->texture.parentTexture || selected->texture.buffer || selected->texture.iosurface ||
+            selected->texture.pixelFormat != expected || !(selected->texture.usage & MTLTextureUsageShaderRead) ||
+            selected->texture.mipmapLevelCount != 1 || selected->texture.arrayLength != 1)
+            return fail("depth-archive-texture");
     }
-    if (OverlapsRetainedComputeTexture(a, n) || OverlapsRetainedComputeBuffer(a, n))
+    if (OverlapsRetainedComputeBuffer(a, n))
         return fail("compute-current");
+    if (OverlapsRetainedComputeTexture(a, n)) {
+        // FlushPendingComputeBatch always invalidates overlapping frame.colors
+        // before retaining a compute texture, so an unpublished local raster write
+        // is strictly newer than any overlapping retained compute texture.
+        if (!allow_rebound || !allow_prior_compute || !local || !selected->write_gen ||
+            !selected->writes.HasSlice(0) || !selected->unpublished_writes.HasSlice(0) ||
+            submission.encoding != frame.commands || !frame.commands.retainedReferences ||
+            selected->texture.hazardTrackingMode != MTLHazardTrackingModeTracked)
+            return fail("compute-current");
+        for (auto hit : retained_compute_textures.Lookup(a, n)) {
+            const auto& entry = *hit.position;
+            if (!entry.Overlaps(a, n) || !entry.Available()) continue;
+            if (entry.cpu_readback || !entry.producer || pending_compute_batch.producer == entry.producer ||
+                RootMetalTexture(entry.texture) == RootMetalTexture(selected->texture))
+                return fail("compute-current");
+            const bool finished = entry.producer->finished.load(std::memory_order_acquire);
+            if (!finished) {
+                if (entry.producer->has_publication_dependencies) return fail("compute-current");
+                id<MTLCommandBuffer> earlier = entry.producer->gpu_commands;
+                if (!(earlier == frame.commands && entry.producer == frame.current_producer) &&
+                    (!earlier || earlier.commandQueue != queue ||
+                     earlier.status < MTLCommandBufferStatusCommitted ||
+                     earlier.status > MTLCommandBufferStatusCompleted))
+                    return fail("compute-current");
+            }
+        }
+    }
     const bool older_compute = OverlapsReboundComputeTexture(a, n);
     if (older_compute && (archived || !allow_prior_compute)) return fail("compute-rebound");
     const bool older_color = !archived && OverlapsReboundFloatColor(a, n);
@@ -193,37 +228,61 @@ const NativeRasterFrame::Color* DirectMetalBackend::Impl::DirectColorSource(
         // their padding. The sampled rectangle is inside the complete
         // new surface. It must have a current write ordered after every
         // overlapping archive, on a distinct tracked Metal texture.
-        if (!allow_rebound || !selected->prior_archives ||
-            !selected->unpublished_writes.HasSlice(0) || submission.encoding != frame.commands ||
+        const bool same_frame = submission.encoding == frame.commands;
+        const bool current_write = selected->write_gen && selected->writes.HasSlice(0) &&
+            (older_depth ? (local && same_frame && selected->unpublished_writes.HasSlice(0))
+                         : (same_frame || (!submission.encoding && submission.latest)));
+        if (!allow_rebound || !selected->prior_archives || !current_write ||
             !frame.commands.retainedReferences ||
             selected->texture.hazardTrackingMode != MTLHazardTrackingModeTracked)
             return fail("rebound");
         const auto ordered = [&](const auto& prior, id<MTLTexture> texture) -> std::string_view {
-            return DirectArchiveOrder(frame, queue, prior, texture, selected->texture, selected->prior_archives);
+            return DirectArchiveOrder(frame, queue, prior, texture, selected->texture, selected->prior_archives,
+                                      true, same_frame);
         };
         // A D32 producer may still own the old allocation outside the new
-        // R16 target. The current attachment supplies every sampled texel.
+        // color target. The current attachment supplies every sampled texel.
         // Leave the archive intact for subsequent depth and padding reads.
         if (older_depth) for (const auto& prior : rebound_depths) {
             const auto& d = prior.attachment;
             if (!prior.owned_at_rebind.empty() && !OverlapsGuestRanges(prior.owned_at_rebind, a, n)) continue;
-            if (d.OverlapsStencil(a, n)) return fail("archive-depth-stencil");
-            if (!d.Overlaps(a, n) || !d.owned.Any() || !d.contents.Any()) continue;
+            const bool ov_depth = d.Overlaps(a, n) && d.owned.Any() && d.contents.Any();
+            const bool ov_stencil = d.OverlapsStencil(a, n) && d.stencil_owned.Any() && d.stencil_contents.Any();
+            if (!ov_depth && !ov_stencil) continue;
             if (prior.owned_at_rebind.empty() || prior.cpu_readback || !prior.producer ||
-                pending_compute_batch.producer == prior.producer || !d.depth_submission ||
-                d.depth_submission->latest != prior.producer || d.depth_submission->encoding ||
+                pending_compute_batch.producer == prior.producer ||
                 d.HasWrites() || d.raw_writes.Any() || d.htile_slices.Any() || d.rewritten_htile_slices.Any())
                 return fail("archive-depth-pending");
-            const bool valid_depth_fmt = d.texture &&
-                (d.texture.pixelFormat == MTLPixelFormatDepth32Float ||
-                 d.texture.pixelFormat == MTLPixelFormatDepth16Unorm ||
-                 d.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
-            if (!valid_depth_fmt || d.texture.device != device || d.texture.isSparse || d.texture.parentTexture ||
-                d.texture.buffer || d.texture.iosurface ||
-                d.texture.hazardTrackingMode != MTLHazardTrackingModeTracked ||
-                (d.texture.sampleCount != 1 && d.texture.sampleCount != 2))
-                return fail("archive-depth-texture");
-            if (auto reason = ordered(prior, d.texture); !reason.empty()) return fail(reason);
+            if (ov_depth) {
+                if (!d.depth_submission || d.depth_submission->latest != prior.producer || d.depth_submission->encoding)
+                    return fail("archive-depth-pending");
+                const bool valid_depth_fmt = d.texture &&
+                    (d.texture.pixelFormat == MTLPixelFormatDepth32Float ||
+                     d.texture.pixelFormat == MTLPixelFormatDepth16Unorm ||
+                     d.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+                if (!valid_depth_fmt || d.texture.device != device || d.texture.isSparse || d.texture.parentTexture ||
+                    d.texture.buffer || d.texture.iosurface ||
+                    d.texture.hazardTrackingMode != MTLHazardTrackingModeTracked ||
+                    (d.texture.sampleCount != 1 && d.texture.sampleCount != 2))
+                    return fail("archive-depth-texture");
+                if (auto reason = ordered(prior, d.texture); !reason.empty()) return fail(reason);
+            }
+            if (ov_stencil) {
+                if (!d.stencil_submission || d.stencil_submission->latest != prior.producer ||
+                    d.stencil_submission->encoding)
+                    return fail("archive-depth-stencil");
+                const bool valid_stencil_fmt = d.stencil_texture &&
+                    (d.stencil_texture.pixelFormat == MTLPixelFormatStencil8 ||
+                     d.stencil_texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+                if (!valid_stencil_fmt || d.stencil_texture.device != device || d.stencil_texture.isSparse ||
+                    d.stencil_texture.parentTexture || d.stencil_texture.buffer || d.stencil_texture.iosurface ||
+                    d.stencil_texture.hazardTrackingMode != MTLHazardTrackingModeTracked ||
+                    (d.stencil_texture.sampleCount != 1 && d.stencil_texture.sampleCount != 2))
+                    return fail("archive-depth-stencil");
+                if (d.stencil_texture != d.texture || !ov_depth) {
+                    if (auto reason = ordered(prior, d.stencil_texture); !reason.empty()) return fail(reason);
+                }
+            }
         }
         if (older_color) for (const auto& prior : rebound_float_colors) {
             const auto& c = prior.attachment;
@@ -239,29 +298,56 @@ const NativeRasterFrame::Color* DirectMetalBackend::Impl::DirectColorSource(
                 (!prior.owned_at_rebind.empty() && !OverlapsGuestRanges(prior.owned_at_rebind, a, n))) continue;
             if (prior.cpu_readback || !prior.producer || pending_compute_batch.producer == prior.producer)
                 return fail("archive-compute-pending");
-            if (auto reason = ordered(prior, prior.texture); !reason.empty()) return fail(reason);
+            if (auto reason = DirectArchiveOrder(frame, queue, prior, prior.texture, selected->texture,
+                                                 selected->prior_archives, true, same_frame, ace_queue);
+                !reason.empty()) return fail(reason);
         }
     }
     if (pending_ace_release && AceReleaseConflicts(range)) return fail("pending-ace");
     if (pending_compute_batch.OverlapsDeferredFence(a, n)) return fail("pending-cs-fence");
     if (HasPendingGuestWrites(range)) {
-        // Preserve the normal dependency guard. Classify just the failed
-        // sampled reads for pass statistics, without waiting or retiring work.
-        if (!reject) return nullptr;
-        if (PendingComputeBatch::RangeListOverlaps(frame.uma_writes, a, n)) return fail("pending-inline");
-        if (!pending_compute_batch.Empty() && pending_compute_batch.OverlapsAnyWritten(a, n))
-            return fail("pending-compute");
-        if (OverlapsInFlightWriteback(a, n)) return fail("pending-writeback");
-        if (OverlapsPendingGpuFence(a, n)) return fail("pending-gfx-fence");
-        if (OverlapsDeferredGpuFence(a, n)) return fail("pending-deferred-fence");
-        bool complete = false;
-        for (const auto& entry : in_flight_compute_cmds) {
-            if (!PendingComputeBatch::RangeListOverlaps(entry.uma_writes, a, n)) continue;
-            if (!entry.cmd || entry.cmd.status != MTLCommandBufferStatusCompleted)
-                return fail(entry.cmd.commandQueue == queue ? "pending-uma-gfx" : "pending-uma-other");
-            complete = true;
+        // A local color attachment initialized by a complete clear or overwrite
+        // supersedes earlier graphics-queue compute clears to its backing; only a
+        // subsequent write (which clears uma_fresh) or non-graphics/writeback hazard
+        // can invalidate it.
+        const bool superseded_clear = local && selected->uma_fresh &&
+            !OverlapsInFlightWriteback(a, n) && !OverlapsPendingGpuFence(a, n) &&
+            !OverlapsDeferredGpuFence(a, n) &&
+            (pending_compute_batch.Empty() || !pending_compute_batch.OverlapsAnyWritten(a, n)) &&
+            std::ranges::all_of(in_flight_compute_cmds, [&](const auto& entry) {
+                return !PendingComputeBatch::RangeListOverlaps(entry.uma_writes, a, n) ||
+                       (entry.cmd && (entry.cmd.status == MTLCommandBufferStatusCompleted ||
+                                      entry.cmd.commandQueue == queue));
+            });
+        if (!superseded_clear) {
+            // Preserve the normal dependency guard. Classify just the failed
+            // sampled reads for pass statistics, without waiting or retiring work.
+            if (!reject) return nullptr;
+            if (metal::TraceDirect() && image.format == MetalGuestTextureFormat::Rgba16Float &&
+                image.mips.front().width <= 256) {
+                static thread_local unsigned hits{};
+                if (std::has_single_bit(++hits))
+                    std::fprintf(stderr, "[armgt-color-uma] n=%u %ux%u src=%ux%u local=%d fresh=%d gen=%llu open=%d dirty=%d\n",
+                        hits, image.mips.front().width, image.mips.front().height, selected->surface.width,
+                        selected->surface.height, int(local), int(selected->uma_fresh),
+                        (unsigned long long)selected->write_gen, int(submission.encoding == frame.commands),
+                        int(selected->unpublished_writes.Any()));
+            }
+            if (PendingComputeBatch::RangeListOverlaps(frame.uma_writes, a, n)) return fail("pending-inline");
+            if (!pending_compute_batch.Empty() && pending_compute_batch.OverlapsAnyWritten(a, n))
+                return fail("pending-compute");
+            if (OverlapsInFlightWriteback(a, n)) return fail("pending-writeback");
+            if (OverlapsPendingGpuFence(a, n)) return fail("pending-gfx-fence");
+            if (OverlapsDeferredGpuFence(a, n)) return fail("pending-deferred-fence");
+            bool complete = false;
+            for (const auto& entry : in_flight_compute_cmds) {
+                if (!PendingComputeBatch::RangeListOverlaps(entry.uma_writes, a, n)) continue;
+                if (!entry.cmd || entry.cmd.status != MTLCommandBufferStatusCompleted)
+                    return fail(entry.cmd.commandQueue == queue ? "pending-uma-gfx" : "pending-uma-other");
+                complete = true;
+            }
+            return fail(complete ? "pending-uma-done" : "pending");
         }
-        return fail(complete ? "pending-uma-done" : "pending");
     }
 
     // An imported attachment can still have its own retained record. Any

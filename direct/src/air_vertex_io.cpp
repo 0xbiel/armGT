@@ -1,4 +1,5 @@
 #include <armgt/direct/air_vertex_io.hpp>
+#include <armgt/direct/triangle_link.hpp>
 
 #include <algorithm>
 #include <utility>
@@ -90,6 +91,13 @@ std::optional<OutputPlan> PlanOutput(std::span<const Instruction> code,const Out
     if(plan.layer)AddField(plan,index[kLayerExport]-1,kLayerExport,4);
     for(U p=0;p<32;++p)
         if(index[32+p])AddField(plan,index[32+p]-1,32+p,plan.varying_masks[p]);
+    if(state.replay_endpoints && !state.first_vertex_param)return {};
+    if(state.first_vertex_param) {
+        const U p=*state.first_vertex_param;
+        if(p>=32 || !index[32+p] || index[32+triangle::FirstVertexSlot])return {};
+        if(state.replay_endpoints && plan.varying_masks[p]!=15)return {};
+        AddField(plan,index[32+p]-1,32+triangle::FirstVertexSlot,plan.varying_masks[p]);
+    }
     plan.result_type+=" }>";
     return plan;
 }
@@ -123,6 +131,14 @@ bool EmitOutput(Builder& b,const OutputPlan& plan,std::size_t instruction,
     for(U c=0;c<4;++c)
         if(!p[c].empty())vec=b.Assign("insertelement <4 x float> "+vec+", float "+p[c]+
                                       ", i64 "+std::to_string(c));
+    // Reuse the exact same SSA value as the ordinary PARAM, including
+    // disabled lanes. No second read or arithmetic at the end of the VS.
+    if(plan.state.first_vertex_param && field->target==32+*plan.state.first_vertex_param) {
+        const auto& copy=fields.back();
+        if(copy.target!=32+triangle::FirstVertexSlot || copy.instruction!=instruction ||
+           copy.mask!=field->mask || !output.values[fields.size()-1].empty())return false;
+        output.values[fields.size()-1]=vec;
+    }
     dst=std::move(vec);
     return true;
 }

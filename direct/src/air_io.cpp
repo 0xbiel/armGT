@@ -236,6 +236,8 @@ bool Validate(const IoState& state,Code code,const IoPlan& plan,Shape& shape) {
        state.num_interp>32 || (state.baryc&~0x1131111u) || ((state.baryc>>16)&3)==3)return false;
     if(state.render_target_array_index &&
        (!(state.input_addr&(1u<<13)) || (state.ancillary&~3u)))return false;
+    if(state.replay_endpoints && !state.first_vertex_param)return false;
+    if(state.first_vertex_param && FirstVertexParam(state,code)!=state.first_vertex_param)return false;
     if(state.triplet && !triangle::CoversMoves(state,code))return false;
     if(plan.raw_barycentric_mask!=state.RawBarycentricMask(false) &&
        plan.raw_barycentric_mask!=state.RawBarycentricMask(true))return false;
@@ -289,6 +291,10 @@ bool Validate(const IoState& state,Code code,const IoPlan& plan,Shape& shape) {
         if(link.constant)continue;
         if(link.slot>=32 || !(state.varyings[state.input_cntl[v.attr]&31].mask & (1u<<v.channel)))
             return false;
+        if(v.op==2 && !link.flat && state.first_vertex_param) {
+            shape.slots[triangle::FirstVertexSlot]=Mode::Flat;
+            continue;
+        }
         if(v.op==2 && link.lane[v.channel]<3)continue;
         auto& mode=shape.slots[link.slot];
         const bool plane=link.raw || (!link.flat && v.op==2);
@@ -476,6 +482,9 @@ struct Writer {
             } else if(bit<12) {
                 auto v=Position(bit-8);
                 if(bit<10 && (state.baryc&0x100000u))v=Unary("floor",v);
+                // Only the guest VGPR wants clip W. Plane reconstruction still
+                // needs the original reciprocal W and its derivatives.
+                if(bit==11)v=Binary("fdiv","1.000000e+00",v);
                 out.initial[reg++]=Bits(v);
             } else if(bit==12) {
                 out.initial[reg++]=b.Assign((state.baryc&0x1000000u) ?
@@ -500,7 +509,10 @@ struct Writer {
             if(code[k].format!=Format::Vintrp || plan.steps[k].dst==IoNoRegister)continue;
             const Vin v(code[k]);
             const auto& l=shape.links[v.attr];
-            if(v.op==2 && l.lane[v.channel]<3)
+            if(v.op==2 && !l.constant && !l.flat && state.first_vertex_param)
+                out.values[k]=Bits(Input(triangle::FirstVertexSlot,
+                    state.replay_endpoints && v.src!=2 ? v.src+1 : v.channel));
+            else if(v.op==2 && l.lane[v.channel]<3)
                 out.values[k]=Bits(triplet[v.src][l.lane[v.channel]]);
             else if(!l.constant && shape.slots[l.slot]==Mode::Plane)
                 out.values[k]=Bits(Manual(l,v,k));

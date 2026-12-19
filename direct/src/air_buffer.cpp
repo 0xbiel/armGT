@@ -11,7 +11,7 @@ namespace {
 // pointers inside the corresponding live lane. All address arithmetic before
 // that guard is wrapping i32 with explicit unsigned overflow tests.
 constexpr std::string_view kMulHi = "declare i32 @air.mul_hi.u.i32(i32, i32)";
-constexpr std::string_view kLoad = R"AIR(define internal <4 x i32> @armgt_load_dw(i32 addrspace(1)* nocapture readonly %p, i32 %bytes, i32 %stride, i32 %idx, i32 %voff, i32 %soff, i32 %imm, i32 %lanes, i1 %indexed) local_unnamed_addr noinline argmemonly nounwind readonly willreturn {
+constexpr std::string_view kLoad = R"AIR(define internal <4 x i32> @armgt_load_dw(i32 addrspace(1)* nocapture readonly %p, i32 %bytes, i32 %stride, i32 %idx, i32 %voff, i32 %soff, i32 %imm, i32 %lanes, i1 %indexed) local_unnamed_addr alwaysinline argmemonly nounwind readonly willreturn {
 entry:
   %high = call i32 @air.mul_hi.u.i32(i32 %idx, i32 %stride) nounwind readnone willreturn
   %row = mul i32 %idx, %stride
@@ -47,6 +47,21 @@ x:
   %count = select i1 %b, i32 %available, i32 %lanes
   %word = zext i32 %first to i64
   %px = getelementptr inbounds i32, i32 addrspace(1)* %p, i64 %word
+  %is4 = icmp eq i32 %count, 4
+  br i1 %is4, label %v4, label %not4
+v4:
+  %pv4 = bitcast i32 addrspace(1)* %px to <4 x i32> addrspace(1)*
+  %r4 = load <4 x i32>, <4 x i32> addrspace(1)* %pv4, align 4
+  br label %exit
+not4:
+  %is2 = icmp eq i32 %count, 2
+  br i1 %is2, label %v2, label %x1
+v2:
+  %pv2 = bitcast i32 addrspace(1)* %px to <2 x i32> addrspace(1)*
+  %q2 = load <2 x i32>, <2 x i32> addrspace(1)* %pv2, align 4
+  %r2v = shufflevector <2 x i32> %q2, <2 x i32> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  br label %exit
+x1:
   %vx = load i32, i32 addrspace(1)* %px, align 4
   %r0 = insertelement <4 x i32> zeroinitializer, i32 %vx, i32 0
   %has.y = icmp ugt i32 %count, 1
@@ -61,15 +76,9 @@ z:
   %pz = getelementptr inbounds i32, i32 addrspace(1)* %px, i64 2
   %vz = load i32, i32 addrspace(1)* %pz, align 4
   %r2 = insertelement <4 x i32> %r1, i32 %vz, i32 2
-  %has.w = icmp ugt i32 %count, 3
-  br i1 %has.w, label %w, label %exit
-w:
-  %pw = getelementptr inbounds i32, i32 addrspace(1)* %px, i64 3
-  %vw = load i32, i32 addrspace(1)* %pw, align 4
-  %r3 = insertelement <4 x i32> %r2, i32 %vw, i32 3
   br label %exit
 exit:
-  %result = phi <4 x i32> [ zeroinitializer, %entry ], [ %r0, %x ], [ %r1, %y ], [ %r2, %z ], [ %r3, %w ]
+  %result = phi <4 x i32> [ zeroinitializer, %entry ], [ %r4, %v4 ], [ %r2v, %v2 ], [ %r0, %x1 ], [ %r1, %y ], [ %r2, %z ]
   ret <4 x i32> %result
 })AIR";
 

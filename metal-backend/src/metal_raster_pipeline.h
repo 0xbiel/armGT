@@ -134,6 +134,7 @@ id<MTLDepthStencilState> CreateMetalDepthState(id<MTLDevice> device, MetalDepthC
                                                bool write, const std::optional<MetalStencilState>& stencil = {});
 [[nodiscard]] id<MTLTexture> MakeMetalSampledDepthView(id<MTLCommandBuffer> commands, id<MTLTexture> source,
     const MetalGuestSampledDepth& sample, std::size_t& remaining, std::string& error);
+void ConfigureDirectQuadRaster(MTLRenderPipelineDescriptor* descriptor);
 void SetMetalRasterFaces(id<MTLRenderCommandEncoder> encoder, MetalRasterFaceState faces,
                          MTLScissorRect scissor);
 
@@ -153,6 +154,12 @@ struct MetalRasterUniformBuffer {
     NSUInteger length;
 };
 
+struct MetalRasterQuad {
+    id<MTLBuffer> factors = nil;
+    NSUInteger offset = 0;
+    std::uint32_t patches = 0;
+};
+
 struct MetalRasterDraw {
     std::variant<MetalTriangleList, MetalRasterIndexBuffer> geometry;
     std::optional<MetalRasterUniformBuffer> uniform;
@@ -163,6 +170,7 @@ struct MetalRasterDraw {
     std::optional<MTLScissorRect> scissor{};
     MetalDepthBiasState depth_bias{};
     bool depth_clamp = false;
+    MetalRasterQuad quad{};
 };
 
 // Each fast resource span must point into stages (including aliases to an
@@ -255,7 +263,8 @@ public:
         id<MTLDevice> device, std::span<const std::uint32_t> vertex_spirv, bool flip,
         MetalDirectFragment fragment, const MetalRasterColorLayout& layout, MTLPixelFormat depth,
         bool stencil, MetalFunctionCache& isolated_functions, std::string& error,
-        const MetalDirectAir* native_vertex = nullptr, const metal::DirectVertexLoad* vertex_load = nullptr);
+        const MetalDirectAir* native_vertex = nullptr, const metal::DirectVertexLoad* vertex_load = nullptr,
+        MTLPrimitiveTopologyClass topology = MTLPrimitiveTopologyClassTriangle);
 
     // Only the stage-cache hit path is allowed here. Never wait for live compilation.
     [[nodiscard]] static std::optional<MetalRasterPipeline> Replay(
@@ -313,7 +322,7 @@ private:
     MetalRasterPipeline(id<MTLRenderPipelineState> pipeline, id<MTLDepthStencilState> depth_state,
                         MetalRasterColorFormats color_formats, MTLPixelFormat depth_format, bool stencil, NSUInteger sample_count,
                         std::optional<FragmentUniform> fragment_uniform,
-                        std::array<GuestStage, 2> guest_stages);
+                        std::array<GuestStage, 2> guest_stages, bool quad_domain);
     [[nodiscard]] bool ValidateDraw(const MetalRasterDraw& draw, std::string& error,
                                     bool trusted_device = false) const;
 
@@ -321,7 +330,7 @@ private:
     id<MTLDepthStencilState> depth_state_;
     MetalRasterColorFormats color_formats_;
     MTLPixelFormat depth_format_;
-    bool stencil_;
+    bool stencil_, quad_domain_;
     std::uint32_t pixel_samplers_ = 0;
     NSUInteger sample_count_;
     std::optional<FragmentUniform> fragment_uniform_;

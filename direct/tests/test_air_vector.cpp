@@ -103,6 +103,16 @@ int main(int argc, char** argv) {
     for (U i = 1; i < 8; ++i) suite.Check(Wide(321, i, 7 - i, i), 500 + i);
     suite.Check(Wide(256, 1, 2), 508);
     suite.Check(Wide(385, 1, 1), 509);
+    // General and +0-tail MED3 must retain guest NaN ordering even with
+    // fast ALU enabled. Include the channel clamp used before half packing.
+    const auto hdr = Raw(0xd2ae0001u, 0x0202026au);
+    suite.Check(hdr, 510);
+    for (const auto& med : {Wide(343), hdr}) {
+        Builder selector;
+        CHECK(BuildVector(selector, med, {"%a", "%b", "0"}, ""));
+        CHECK(selector.Declarations().find("@air.fmin") == Text::npos);
+        CHECK(selector.Declarations().find("@air.fmax") == Text::npos);
+    }
     Builder gen;
     for (U op : {208u, 215u}) {
         const auto constant = BuildVector(gen, Raw(0x7c000000u | op << 17 | 2u << 9 | 257u), {}, "");

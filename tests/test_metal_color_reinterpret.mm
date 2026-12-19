@@ -1,6 +1,7 @@
 #include "armgt/metal_color_attachment.hpp"
 #include "metal_color_reinterpret.h"
 #include "metal_direct_inline_color.h"
+#include "metal_direct_color_seed.h"
 #include "test_check.hpp"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ void CheckResult(id<MTLCommandBuffer> commands, id<MTLTexture> result, const Met
         if (mismatch.first != row.end()) {
             const auto byte = mismatch.first - row.begin();
             std::fprintf(stderr, "Packed seed mismatch at (%td, %u) byte %td, expected %02x and got %02x\n",
-                         byte / 4, y, byte % 4, std::to_integer<unsigned>(*mismatch.first),
+                         byte / target.BytesPerBlock(), y, byte % target.BytesPerBlock(), std::to_integer<unsigned>(*mismatch.first),
                          std::to_integer<unsigned>(*mismatch.second));
         }
         ARMGT_CHECK(mismatch.first == row.end());
@@ -104,19 +105,39 @@ void CheckInlinePolicy(id<MTLCommandBuffer> commands, id<MTLTexture> texture) {
 // A single command buffer writes an R16F depth mip and seeds a small color
 // target at the same guest base. The only CPU wait is for the final comparison.
 void CheckInlineCompute(id<MTLDevice> device, id<MTLCommandQueue> queue,
-                        MetalColorReinterpretPipelines& pipelines) {
+                        MetalColorReinterpretPipelines& pipelines, bool rgba16) {
     constexpr std::array source_words{0x800a0b00u, 0x1c200040u, (539u << 14) | 959u,
                                       0x92e00facu, 1023u << 13, 0u, 0u, 0u};
     const auto source = DecodeMetalGuestTexture(source_words, kSourceFormat, MetalGuestTextureType::Texture2D);
     ARMGT_CHECK(source && source->mips.size() == 1 && source->layout == Layout::Thin2D);
     const auto& mip = source->mips.front();
     const auto target = DescribeMetalColorBacking({
-        .address = source->address, .width = 30, .height = 16, .pitch = 1024,
-        .order = MetalColorOrder::Rgba, .encoding = MetalColorEncoding::Rg11b10Float,
+        .address = source->address, .width = rgba16 ? 119u : 30u, .height = rgba16 ? 46u : 16u, .pitch = 1024,
+        .order = MetalColorOrder::Rgba,
+        .encoding = rgba16 ? MetalColorEncoding::Rgba16Float : MetalColorEncoding::Rg11b10Float,
         .tiling = MetalColorTiling::RenderTiled, .tile_mode_index = 14,
-        .guest_storage_pixels = 1024 * 64, .repack_11_11_10 = true,
+        .guest_storage_pixels = 1024 * (rgba16 ? 128u : 64u), .repack_11_11_10 = !rgba16,
     });
-    ARMGT_CHECK(target && target->GuestReadBytes() == 262144);
+    ARMGT_CHECK(target && target->GuestReadBytes() == (rgba16 ? 1048576 : 262144));
+    ARMGT_CHECK(metal::DirectHalfColorCovered(*source, *target) == rgba16);
+    if (rgba16) {
+        auto small = *source;
+        small.mips.front().width = 255;
+        ARMGT_CHECK(!metal::DirectHalfColorCovered(small, *target));
+        small = *source;
+        small.mips.front().height = 127;
+        ARMGT_CHECK(!metal::DirectHalfColorCovered(small, *target));
+        auto wide = *target;
+        wide.mips.front().width = 129;
+        ARMGT_CHECK(!metal::DirectHalfColorCovered(*source, wide));
+        wide = *target;
+        wide.address += 256;
+        ARMGT_CHECK(!metal::DirectHalfColorCovered(*source, wide));
+        auto visible = VisibleBytes(*source, mip);
+        ARMGT_CHECK(std::ranges::all_of(std::span(visible).first(65536), [](auto v){return v == std::byte{0xff};}));
+        visible = VisibleBytes(*target, target->mips.front());
+        ARMGT_CHECK(std::ranges::all_of(std::span(visible).subspan(65536), [](auto v){return v == std::byte{};}));
+    }
     const auto& color_mip = target->mips.front();
 
     auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
@@ -167,7 +188,7 @@ void CheckInlineCompute(id<MTLDevice> device, id<MTLCommandQueue> queue,
     auto remaining = std::size_t{64} * 1024 * 1024;
     auto result = EncodeMetalColorReinterpret(commands, *target, guest, sources, pipelines, remaining, message);
     if (!result) std::fprintf(stderr, "%s\n", message.c_str());
-    ARMGT_CHECK(result && result.pixelFormat == MTLPixelFormatRG11B10Float);
+    ARMGT_CHECK(result && result.pixelFormat == (rgba16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float));
     CheckResult(commands, result, *target, expected);
     ARMGT_CHECK(!metal::DirectInlineColorWriter(true, false, false, commands, commands, texture));
 }
@@ -298,7 +319,8 @@ int main() {
         auto queue = [device newCommandQueue];
         ARMGT_CHECK(device && queue);
         MetalColorReinterpretPipelines pipelines{};
-        CheckInlineCompute(device, queue, pipelines);
+        CheckInlineCompute(device, queue, pipelines, false);
+        CheckInlineCompute(device, queue, pipelines, true);
         const MetalColorSurface macro_tiled{
             .address = kTargetAddress,
             .width = 480,

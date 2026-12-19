@@ -32,7 +32,7 @@ IoPlan Fail(const char* reason, U pc = 0xffffffffu) {
 enum class Interp : std::uint8_t { None, Flat, Perspective, Linear, Vertex };
 struct Link {
     U slot{};
-    bool fill{}, flat{}, raw{};
+    bool fill{}, flat{}, raw{}, first_vertex{}, replay{};
     U value{};
     U round_mask{};
     std::array<U,4> lane{3,3,3,3};
@@ -99,6 +99,8 @@ bool SystemInputs(const IoState& s, Inputs& in, IoPlan& plan) {
             in.position = true;
             auto p = Text("direct_pos.") + Channels[bit - 8];
             if (bit < 10 && (s.baryc & 0x100000u)) p = "floor(" + p + ")";
+            // SPI POS_W_FLOAT carries clip W, not the reciprocal supplied by Metal.
+            if (bit == 11) p = "1.0f / " + p;
             set(reg++, Bits(p));
         } else if (bit == 12) {
             in.front = true;
@@ -133,6 +135,8 @@ bool Resolve(const IoState& s, Inputs& in, std::span<const Instruction> code, U&
         if (!link.fill) {
             const auto& vs = s.varyings[control & 31];
             link.slot = vs.slot;
+            link.first_vertex = !link.flat && s.first_vertex_param.has_value();
+            link.replay = s.replay_endpoints;
             if(s.triplet) {
                 for(U c=0;c<4;++c)link.lane[c]=s.triplet->Lane(control & 31,c);
             }
@@ -158,6 +162,10 @@ bool Resolve(const IoState& s, Inputs& in, std::span<const Instruction> code, U&
         auto& claim = owner[link.slot];
         if (claim >= 0 && static_cast<U>(claim) != param) return false;
         claim = static_cast<int>(param);
+        if (ins.opcode==2 && link.first_vertex) {
+            in.slot[triangle::FirstVertexSlot]=Interp::Flat;
+            continue;
+        }
         // Only the proved MOV lane is gathered. Keep the other lanes of
         // this same PARAM on their native hardware interpolation path.
         if (ins.opcode==2 && link.lane[v.channel]<3) continue;
@@ -231,6 +239,11 @@ bool Interpolate(Inputs& in, const Instruction& ins, U k, IoStep& step) {
     if (ins.opcode == 2) {
         if (WriteConflicts(in,v.dst,k)) return false;
         step.dst = static_cast<std::uint16_t>(v.dst);
+        if (link.first_vertex) {
+            const U lane = link.replay && v.src!=2 ? v.src+1 : v.channel;
+            step.expr=Bits(Field(Link{triangle::FirstVertexSlot},lane));
+            return true;
+        }
         if (link.lane[v.channel]<3) {
             constexpr const char* endpoint[]{"direct_t10.","direct_t20.","direct_t0."};
             step.expr=Bits(Text(endpoint[v.src])+Channels[link.lane[v.channel]]);
@@ -429,8 +442,8 @@ bool DepthExports(const IoState& s,std::span<const Instruction> code,
     }
     if (!matches(0,mrtz|vm|1u) || (!depth_only && !matches(1,(1u<<4)|packed|3u)) ||
         !matches(last-1,done|packed|15u) || !end(last)) return false;
-    return code.size()==last+1 || (s.null_exports_killed && code[last+1].lo==0xbefe0480u &&
-                                   matches(last+2,mrtz|vm|done) && end(last+3));
+    return code.size()==last+1 || ((s.depth_shader_control&(1u<<6)) && s.null_exports_killed &&
+        code[last+1].lo==0xbefe0480u && matches(last+2,mrtz|vm|done) && end(last+3));
 }
 
 bool Export(const IoState& s, const Instruction& ins, Outputs& out, IoStep& step) {
@@ -609,6 +622,29 @@ void Interface(const IoState& state, const Inputs& in, const Outputs& out, IoPla
 }
 } // namespace
 
+std::optional<std::uint8_t> FirstVertexParam(const IoState& state, std::span<const Instruction> code) {
+    if (!state.triangles || state.assembly!=TriangleAssembly::List || state.samples!=1 ||
+        state.triplet || state.per_vertex || state.experimental_gradients ||
+        state.experimental_integer_rounding || state.num_interp>32) return {};
+    for (const auto& varying:state.varyings)
+        if (varying.mask && varying.slot==triangle::FirstVertexSlot) return {};
+    std::optional<std::uint8_t> source;
+    for (const auto& ins:code) {
+        if (ins.format!=Format::Vintrp || ins.opcode!=2) continue;
+        const Vin v(ins);
+        if (v.attr>=state.num_interp) return {};
+        const auto control=state.input_cntl[v.attr];
+        if (control&0x420u) continue; // fill and flat inputs already have their own route
+        const U p=control&31u;
+        if (state.replay_endpoints ? (v.channel || v.src>2 || state.varyings[p].mask!=15)
+                                   : v.src!=2) return {};
+        if ((source && p!=*source) || state.varyings[p].slot!=p ||
+            !(state.varyings[p].mask&(1u<<v.channel))) return {};
+        source=static_cast<std::uint8_t>(p);
+    }
+    return source;
+}
+
 IoPlan PlanIo(const IoState& state, std::span<const Instruction> code, U live_barycentrics) {
     if (code.empty() || code.size() > 65536 || state.num_interp > 32 || !state.SupportedSampleRate() ||
         (!state.z_export_format && (state.depth_shader_control&1u)))
@@ -624,6 +660,10 @@ IoPlan PlanIo(const IoState& state, std::span<const Instruction> code, U live_ba
         for (U n=0; n<state.num_interp; ++n)
             if (state.input_cntl[n] & 0x400u) return Fail("unsupported strip or fan provoking vertex");
     }
+    if (state.replay_endpoints && !state.first_vertex_param)
+        return Fail("missing endpoint source");
+    if (state.first_vertex_param && FirstVertexParam(state,code)!=state.first_vertex_param)
+        return Fail("unverified first-vertex copy");
     if (state.triplet && !triangle::CoversMoves(state,code)) return Fail("unverified vertex triplet");
     if (!SystemInputs(state,in,plan)) return Fail("unsupported fragment input registers");
     U at = 0xffffffffu;

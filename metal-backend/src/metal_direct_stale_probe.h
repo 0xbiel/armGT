@@ -43,7 +43,8 @@ template<class Frame, class Samples>
 void Material(const GuestMemoryMap& memory, const Frame& frame, const Samples& s,
               const DirectBufferUpload& ps, std::size_t words, const MetalGuestDraw& draw) {
     const auto& state = draw.state;
-    if (state.primitive != 4 || !ps.images || state.color.extent != (1920u | (1080u << 16))) return;
+    if (state.primitive != 4 || !ps.images || (state.color.extent != (1920u | (1080u << 16)) &&
+        state.color.extent != (480u | (270u << 16)) && state.color.extent != (60u | (32u << 16)))) return;
     const auto now = memory.RendererWriteSequence();
     const auto delta = now - s.writes;
     std::vector<GuestMemoryRange> changes;

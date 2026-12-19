@@ -145,6 +145,16 @@ inline bool Vertex(Code code, Registers regs, Exports& values) {
     }
     return true;
 }
+// The linker normalizes passthrough P0 to an ordinary flat input. It
+// needs no gather, but must not alias a gathered PARAM or supply deltas.
+inline bool FlatP0(const IoState& state,U ctl,U sel) {
+    if((ctl&~31u)!=0x400u || sel!=2)return false;
+    for(U j=0;j<state.num_interp;++j) {
+        const U other=state.input_cntl[j];
+        if((other&31)==(ctl&31) && other!=ctl)return false;
+    }
+    return true;
+}
 } // namespace detail
 
 // Identifies a supported triplet. Any other requested endpoints must pass
@@ -162,7 +172,9 @@ inline bool Vertex(Code code, Registers regs, Exports& values) {
         const U a=i.lo>>10&63,c=i.lo>>8&3,sel=i.lo&255;
         if(a>=state.num_interp || sel>2)return {};
         const U ctl=state.input_cntl[a],p=ctl&31;
-        if(ctl&~0x4031fu || !(state.varyings[p].mask&(1u<<c)))return {};
+        if(!(state.varyings[p].mask&(1u<<c)))return {};
+        if(detail::FlatP0(state,ctl,sel))continue;
+        if(ctl&~0x4031fu)return {};
         auto& mask=moves[p*4+c];
         if(!mask)++channels;
         if(mask&(1u<<sel))return {};
@@ -212,7 +224,9 @@ inline bool Vertex(Code code, Registers regs, Exports& values) {
         const U a=i.lo>>10&63,c=i.lo>>8&3,sel=i.lo&255;
         if(a>=state.num_interp || sel>2)return false;
         const U ctl=state.input_cntl[a],p=ctl&31,lane=link.Lane(p,c);
-        if((ctl&~0x4031fu) || lane>=3 || !(state.varyings[p].mask&(1u<<c)))return false;
+        if(!(state.varyings[p].mask&(1u<<c)))return false;
+        if(lane>=3 && detail::FlatP0(state,ctl,sel))continue;
+        if((ctl&~0x4031fu) || lane>=3)return false;
         if(!link.single && lane<2 && !(integers[p]&(1u<<c)))return false;
         const U bit=1u<<sel;
         if(moved[lane]&bit)return false;

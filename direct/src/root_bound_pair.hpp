@@ -5,6 +5,62 @@
 
 namespace armgt::direct::lower::root {
 
+// A sentinel assigned after a material branch has to reach every lane.
+// Track proven full masks and outstanding scalar loads through that prefix.
+// At a join a mask must be full on both paths, but a pending write on
+// either path prevents reusing its register as a save slot.
+inline bool FullSentinel(const Frontend& ir, U at) {
+    const auto& code=ir.program.instructions;
+    const auto& control=ir.program.control;
+    for (U i=at; i<code.size(); ++i) if (control[i].target<=at) return false;
+    using Bits=std::uint64_t;
+    const auto pair=[](U r) { return Bits{1}<<(r/2); };
+    const auto active=pair(exec);
+    struct Facts {
+        Bits full=~Bits{}, pending{};
+        void merge(Facts other) { full &= other.full; pending |= other.pending; }
+    };
+    std::vector<Facts> before(at+1);
+    before[0].full=active;
+    // A material loop can narrow EXEC before the sentinel. Revisit the
+    // prefix whenever a backedge loses a full pair or adds a pending load.
+    // Never use a partial solution if the bounded iteration fails to settle.
+    for (U pass=0; pass<8; ++pass) {
+        bool revisit=false;
+        for (U i=0; i<at; ++i) {
+            const auto target=control[i].target;
+            const auto& x=code[i];
+            auto next=before[i];
+            Bits writes{};
+            for (const auto& w:ir.ops[i].writes) if (w.dst<128) writes |= pair(w.dst);
+            next.full &= ~writes;
+            if (x.format==Format::Smrd) next.pending |= writes;
+            if (Is(x,Format::Sopp,12) && !(x.lo&0x1f00)) next.pending=0;
+            if (Is(x,Format::Sop1,4) && A(x)==exec && Dst(x)<103 && !(Dst(x)&1) &&
+                (before[i].full&active)) next.full |= pair(Dst(x));
+            if (writes&active) {
+                const U save=Dst(x), source=A(x);
+                if (Is(x,Format::Sop1,10) && save==exec && source==exec)
+                    next.full=before[i].full&active;
+                if (Is(x,Format::Sop1,36) && save<103 && !(save&1) && (before[i].full&active))
+                    next.full |= pair(save);
+                if (Is(x,Format::Sop1,4) && save==exec && source<103 && !(source&1) &&
+                    (before[i].full&pair(source))) next.full |= active;
+            }
+            next.full &= ~next.pending;
+            before[i+1].merge(next);
+            if (target<=at && target!=i+1) {
+                const auto prior=before[target];
+                before[target].merge(next);
+                if (target<=i && (prior.full!=before[target].full || prior.pending!=before[target].pending))
+                    revisit=true;
+            }
+        }
+        if (!revisit) return before[at].full & active;
+    }
+    return false;
+}
+
 // Both reloads must address the table already proved by Prove. The first
 // selection loop can skip its candidate assignment when count == 0, so
 // require a nonzero count unless the empty path also excludes both reloads.
@@ -57,18 +113,25 @@ inline bool SelectedPair(const Frontend& ir, U branch, U index, U shift_a, U shi
     const U candidate = low(pick);
     const U copy = def(pick, candidate);
     if (!move(copy, index) || copy <= branch || candidate == selected) return false;
-    const U sentinel = def(pick, selected);
-    if (sentinel == kNoResource || !Move(code[sentinel]) || low(sentinel) != 193) return false;
-    // A scalar control-flow join conservatively masks a vector move. The
-    // sentinel still reaches every lane if all incoming paths preserve
-    // entry EXEC, including a whole-quad expansion of that same mask.
-    if (ir.ops[sentinel].masked) {
-        for (U i=0; i<sentinel; ++i)
-            if (pair(i, exec) && !(Is(code[i], Format::Sop1, 10) && Dst(code[i]) == exec &&
-                                   A(code[i]) == exec)) return false;
-        for (U i=sentinel; i<code.size(); ++i)
-            if (p.control[i].target <= sentinel) return false;
+    // The register holding the sentinel may be reused for arithmetic
+    // inside the last EXECZ diamond. Its value on the skipped path is
+    // the definition *before* that diamond. On the other path the final
+    // candidate move kills every temporary, under the exact same EXEC.
+    U sentinel = def(pick, selected);
+    const U skip = exit(pick);
+    if (skip != kNoResource && skip > copy && sentinel != kNoResource && sentinel > skip) {
+        if (p.control[skip].target <= pick) return false;
+        for (U i=skip+1; i<pick; ++i) {
+            if (jump(i) || pair(i,exec)) return false;
+            if (!pc[i].written[selected]) continue;
+            const auto temp = DecodeVector(code[i]);
+            if (!temp || temp->form != VectorForm::Normal || temp->dst != selected ||
+                temp->writes_exec || ir.ops[i].masked) return false;
+        }
+        sentinel = def(skip, selected);
     }
+    if (sentinel == kNoResource || !Move(code[sentinel]) || low(sentinel) != 193) return false;
+    if (ir.ops[sentinel].masked && !FullSentinel(ir, sentinel)) return false;
 
     // The first iteration enters with EXEC active, index and the loop flag
     // zero, and count positive. Its two exits are therefore impossible.
@@ -102,17 +165,19 @@ inline bool SelectedPair(const Frontend& ir, U branch, U index, U shift_a, U shi
     const U check = exit(gate);
     if (check == kNoResource || check <= pick || p.control[check].target <= shift_b) return false;
     const U filter = def(check, exec);
-    if (filter == kNoResource || !Is(code[filter], Format::Sop1, 36) ||
-        def(check, exec+1) != filter) return false;
-    // VOPC writes VCC. VOP3 can keep the same predicate in a scalar
-    // pair across intervening arithmetic. Both halves must reach EXEC.
-    const U pred = A(code[filter]);
+    if (filter == kNoResource || def(check, exec+1) != filter) return false;
+    // CMPX_NE_I32 updates EXEC directly; CMP_NE_I32 instead feeds
+    // AND_SAVEEXEC through an intact predicate pair. In both encodings
+    // the predicate must reject exactly the unselected sentinel.
+    const bool fused = Is(code[filter], Format::Vopc, 149);
+    if (!fused && !Is(code[filter], Format::Sop1, 36)) return false;
+    const U pred = fused ? vcc : A(code[filter]);
     if (pred != vcc && (pred >= 103 || (pred & 1))) return false;
-    const U valid = def(filter, pred);
-    if (valid == kNoResource || valid <= pick || def(filter, pred+1) != valid ||
+    const U valid = fused ? filter : def(filter, pred);
+    if (valid == kNoResource || valid <= pick || (!fused && def(filter, pred+1) != valid) ||
         (code[valid].opcode != 133 && code[valid].opcode != 149)) return false;
     const auto test = DecodeVector(code[valid]);
-    if (!test || test->mask_dst != pred || test->count != 2 ||
+    if (!test || test->mask_dst != pred || test->count != 2 || (fused && !test->writes_exec) ||
         test->src[0] != 193 || test->src[1] != selected) return false;
     const U restore_b = def(shift_b, exec);
     if (!restore(restore_b) || restore_b <= shift_a || def(shift_b, exec+1) != restore_b) return false;
@@ -151,7 +216,15 @@ inline bool SelectedPair(const Frontend& ir, U branch, U index, U shift_a, U shi
     for (U i=initial+1; i<shift_b; ++i) {
         if (!pc[i].written[b]) continue;
         if (Move(code[i]) && low(i) == selected && def(i, selected) == pick) continue;
-        if (i == update || (i > shift_a && i < update && Move(code[i]) && low(i) < 104)) continue;
+        if (i == update) continue;
+        if (i > shift_a && i < update) {
+            // The row register doubles as ALU scratch. The straight-line
+            // and unchanged-EXEC checks below guarantee that the final
+            // assignment overwrites it on precisely the same lanes.
+            const auto op = DecodeVector(code[i]);
+            if (op && op->form == VectorForm::Normal && op->dst == b &&
+                !op->writes_exec && !ir.ops[i].masked) continue;
+        }
         if (minimum != kNoResource || !Is(code[i], Format::Vop2, 17) || rhs(i) != a ||
             low(i) >= 104 || i <= next || i >= again) return false;
         const U cap = def(i, low(i));

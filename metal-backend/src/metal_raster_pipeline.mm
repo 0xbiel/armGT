@@ -559,6 +559,19 @@ id<MTLTexture> MakeMetalSampledDepthView(id<MTLCommandBuffer> commands, id<MTLTe
     return view;
 }
 
+// DirectQuadContext currently accepts only guest 0x4a: fractional odd,
+// clockwise in the guest domain. Metal orders the generated triangles in
+// the opposite sense. Face culling remains the guest rasterizer's choice.
+void ConfigureDirectQuadRaster(MTLRenderPipelineDescriptor* descriptor) {
+    descriptor.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    descriptor.maxTessellationFactor = 64;
+    descriptor.tessellationPartitionMode = MTLTessellationPartitionModeFractionalOdd;
+    descriptor.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
+    descriptor.tessellationOutputWindingOrder = MTLWindingCounterClockwise;
+    descriptor.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeNone;
+    descriptor.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+}
+
 void SetMetalRasterFaces(id<MTLRenderCommandEncoder> encoder, MetalRasterFaceState faces,
                          MTLScissorRect scissor) {
     [encoder setFrontFacingWinding:faces.clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
@@ -589,9 +602,9 @@ MetalRasterPipeline::MetalRasterPipeline(id<MTLRenderPipelineState> pipeline,
                                          MetalRasterColorFormats color_formats,
                                          MTLPixelFormat depth_format, bool stencil, NSUInteger sample_count,
                                          std::optional<FragmentUniform> fragment_uniform,
-                                         std::array<GuestStage, 2> guest_stages)
+                                         std::array<GuestStage, 2> guest_stages, bool quad_domain)
     : pipeline_(pipeline), depth_state_(depth_state), color_formats_(color_formats), depth_format_(depth_format), stencil_(stencil),
-      sample_count_(sample_count), fragment_uniform_(fragment_uniform), guest_stages_(std::move(guest_stages)) {}
+      quad_domain_(quad_domain), sample_count_(sample_count), fragment_uniform_(fragment_uniform), guest_stages_(std::move(guest_stages)) {}
 
 std::optional<MetalRasterPipeline> MetalRasterPipeline::Create(
     id<MTLDevice> device, const MetalRasterPrograms& programs, MTLPixelFormat color_format,
@@ -731,6 +744,20 @@ bool DirectPrimaryWriteMask(const MetalDirectFragment& fragment, const MetalRast
 bool DirectEqaaPipeline(const MetalDirectFragment& fragment, const MetalRasterColorLayout& colors,
                         MTLPixelFormat depth, bool stencil) {
     MetalRasterColorLayout expected{};
+    if (const auto* link = fragment.link.get();
+        link && link->raster_samples == 2 && link->io.samples == 1 &&
+        fragment.Outputs() == 1 && colors[0].format == MTLPixelFormatRG11B10Float &&
+        colors[0].state.info == 0x42718u && colors[0].state.write_mask == 15 &&
+        std::all_of(colors.begin() + 1, colors.end(),
+                    [](const auto& c) { return c.format == MTLPixelFormatInvalid; }) &&
+        std::holds_alternative<MetalDirectAir>(fragment.code) &&
+        (!fragment.info || (!fragment.info->abgr_source_alpha && !fragment.info->writes_depth &&
+                            !fragment.info->raster_depth_only)) &&
+        !link->rg_zero_alpha && !link->vertex_layer &&
+        (depth == MTLPixelFormatInvalid || depth == MTLPixelFormatDepth32Float) &&
+        metal::DirectMsaa2HdrEnabled()) {
+        return true;
+    }
     if (!fragment.Outputs()) {
         const auto* link = fragment.link.get();
         return link && link->raster_samples == 2 && colors == expected &&
@@ -746,11 +773,15 @@ bool DirectEqaaPipeline(const MetalDirectFragment& fragment, const MetalRasterCo
     }
     if (const auto* link = fragment.link.get(); link && link->io.samples != 1) {
         const auto blend = colors[0].state.blend;
+        const bool blended = blend == 0x65000504;
+        const bool abgr_alpha = fragment.info && fragment.info->abgr_source_alpha;
         expected[0] = {MTLPixelFormatRGBA8Unorm, {blend, 0x9028, 15}};
-        return link->raster_samples == 2 && colors == expected && depth == MTLPixelFormatInvalid && !stencil &&
+        return link->raster_samples == 2 && colors == expected && depth == MTLPixelFormatInvalid &&
+            (blended || !stencil) &&
             fragment.Outputs() == 1 && std::holds_alternative<MetalDirectAir>(fragment.code) &&
-            (!fragment.info || (!fragment.info->abgr_source_alpha && !fragment.info->writes_depth &&
-                !fragment.info->may_discard)) && !link->rg_zero_alpha && !link->vertex_layer &&
+            abgr_alpha == blended &&
+            (!fragment.info || (!fragment.info->writes_depth && !fragment.info->may_discard)) &&
+            !link->rg_zero_alpha && !link->vertex_layer &&
             link->raw_colors == std::array{link->raw_colors[0] == 15 ? 15u : ~0u, 15u, 4u} &&
             !link->vs_output_control && link->io.SupportedSampleRate() &&
             metal::DirectEqaaSampleProfile(link->resources, blend);
@@ -774,7 +805,8 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::CreateDirect(
     id<MTLDevice> device, std::span<const std::uint32_t> vertex_spirv, bool flip,
     MetalDirectFragment fragment, const MetalRasterColorLayout& layout, MTLPixelFormat depth,
     bool stencil, MetalFunctionCache& isolated_functions, std::string& error,
-    const MetalDirectAir* native_vertex, const metal::DirectVertexLoad* vertex_load) {
+    const MetalDirectAir* native_vertex, const metal::DirectVertexLoad* vertex_load,
+    MTLPrimitiveTopologyClass topology) {
     const auto samples = fragment.link ? fragment.link->raster_samples : 1;
     if (samples != 1 && (!native_vertex || !DirectEqaaPipeline(fragment, layout, depth, stencil))) {
         error = "Unsupported Direct multisample layout";
@@ -851,7 +883,7 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::CreateDirect(
     // No legacy fragment translation, pairing, archive recipe or cached
     // reflection. Reflect the actual linked pair, including all VS bindings.
     return Build(device, {.guest_bindings = true}, layout, error, depth,
-                 MTLPrimitiveTopologyClassTriangle, stencil, &isolated_functions, samples,
+                 topology, stencil, &isolated_functions, samples,
                  nullptr, std::move(guest), nullptr, true, native, vertex);
 }
 
@@ -1080,6 +1112,13 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
             descriptor.depthAttachmentPixelFormat = depth_format;
             descriptor.stencilAttachmentPixelFormat = stencil ? MTLPixelFormatStencil8 : MTLPixelFormatInvalid;
             descriptor.inputPrimitiveTopology = topology_class;
+            if (native_vertex && native_vertex.patchType != MTLPatchTypeNone) {
+                if (native_vertex.patchType != MTLPatchTypeQuad || native_vertex.patchControlPointCount != 4) {
+                    error = "Unexpected Direct patch signature";
+                    return std::nullopt;
+                }
+                ConfigureDirectQuadRaster(descriptor);
+            }
             descriptor.rasterSampleCount = sample_count;
 
             MTLRenderPipelineReflection* reflection = nil;
@@ -1145,12 +1184,24 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
                     stage.bindings = std::move(msl.resources);
                     return true;
                 };
-                // A Direct VS has only read-only buffer inputs. Validate actual
-                // Metal accesses as well as the reader's expected bindings.
+                // Direct resources are read-only. Check each reflected
+                // namespace and slot against the compiled vertex interface.
                 if (native_vertex) {
                     for (id<MTLBinding> arg in reflection.vertexBindings) {
-                        if (arg.isArgument && arg.isUsed &&
-                            (arg.type != MTLBindingTypeBuffer || arg.access != MTLBindingAccessReadOnly)) {
+                        if (!arg.isArgument || !arg.isUsed) continue;
+                        const auto expected = [&](const MetalTessellationBinding& row) {
+                            using Kind = MetalTessellationResourceKind;
+                            if (row.metal_index != arg.index) return false;
+                            switch (arg.type) {
+                            case MTLBindingTypeBuffer:
+                                return row.kind == Kind::UniformBuffer || row.kind == Kind::StorageBuffer;
+                            case MTLBindingTypeTexture: return row.kind == Kind::Texture;
+                            case MTLBindingTypeSampler: return row.kind == Kind::Sampler;
+                            default: return false;
+                            }
+                        };
+                        if (arg.access != MTLBindingAccessReadOnly ||
+                            !std::ranges::any_of(guest->vertex.resources, expected)) {
                             error = "Unsupported reflected Direct vertex access";
                             return std::nullopt;
                         }
@@ -1193,7 +1244,7 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Build(
             }
             if (captured) *captured = descriptor;
             return MetalRasterPipeline(pipeline, depth_state, color_formats, depth_format, stencil, sample_count, fragment_uniform,
-                                       std::move(guest_stages));
+                                       std::move(guest_stages), native_vertex && native_vertex.patchType == MTLPatchTypeQuad);
         }
     }
     error = "Metal raster pipeline requires macOS 14 for MSL 3.1";
@@ -1241,6 +1292,22 @@ bool ValidMetalVertexCount(MetalPrimitiveTopology topology, std::uint32_t count)
 
 bool MetalRasterPipeline::ValidateDraw(const MetalRasterDraw& draw, std::string& error,
                                        bool trusted_device) const {
+    const auto& quad = draw.quad;
+    if (quad_domain_ != bool(quad.patches)) {
+        error = "Direct quad draw and vertex stage disagree";
+        return false;
+    }
+    if (quad.patches || quad.factors || quad.offset) {
+        const auto* indexed = std::get_if<MetalTriangleList>(&draw.geometry);
+        if (!indexed || indexed->first_vertex || indexed->instance_count != 1 || indexed->vertex_count != 3 ||
+            indexed->topology != MetalPrimitiveTopology::TriangleList || !quad.patches ||
+            !quad.factors || quad.factors.device != pipeline_.device || quad.offset % 4 ||
+            quad.offset > quad.factors.length || quad.patches >
+                (quad.factors.length - quad.offset) / sizeof(MTLQuadTessellationFactorsHalf)) {
+            error = "Invalid Direct quad factor buffer";
+            return false;
+        }
+    }
     if (const auto* triangles = std::get_if<MetalTriangleList>(&draw.geometry)) {
         if (!ValidMetalVertexCount(triangles->topology, triangles->vertex_count) ||
             triangles->instance_count == 0 ||
@@ -1488,7 +1555,11 @@ void EncodeRasterCommands(const RasterEncoding& target, std::span<const MetalRas
         if (draw.uniform || !SameResources(draws, i, 1)) {
             bind_resources(1, st.fs_bufs, st.fs_texs, st.fs_samps, st.has_fs_sizes, st.fs_sizes);
         }
-        if (const auto* triangles = std::get_if<MetalTriangleList>(&draw.geometry)) {
+        if (draw.quad.patches) {
+            [encoder setTessellationFactorBuffer:draw.quad.factors offset:draw.quad.offset instanceStride:0];
+            [encoder drawPatches:4 patchStart:0 patchCount:draw.quad.patches patchIndexBuffer:nil
+                  patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+        } else if (const auto* triangles = std::get_if<MetalTriangleList>(&draw.geometry)) {
             [encoder drawPrimitives:ToMetalPrimitive(triangles->topology)
                         vertexStart:triangles->first_vertex
                         vertexCount:triangles->vertex_count

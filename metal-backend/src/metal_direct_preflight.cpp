@@ -104,6 +104,20 @@ bool SameLayout(const Req& req, const MetalGuestTexture& image) {
     return true;
 }
 
+// The parent can have one or two leading mips unmapped when the T# starts
+// at that offset. The decoder retains their byte span but does not expose
+// them to the shader. Require every byte of the selected chain; never
+// substitute a lower mip or zero-fill a hole in a selected level.
+bool CompletePrtTail(const GuestMemoryMap& map, const Req& req, const MetalGuestTexture& image) {
+    const U first = (req.words[3] >> 12) & 15u;
+    if (!first || first > 2u || image.mips.empty()) return false;
+    const Q offset = image.mips.front().guest_offset;
+    if (!offset || offset >= req.guest_bytes || map.RangeMayFileAlias(req.address, req.guest_bytes) ||
+        map.IsSubresourceGpuWritten(req.address, req.guest_bytes)) return false;
+    const GuestMemoryRange selected{req.address + offset, req.guest_bytes - offset};
+    return map.IsValidMapping(selected.address, selected.size) && map.HasUniqueMappedCoverage(selected);
+}
+
 bool CheckTexture(const Check& ctx, const Req& req) {
     if (!ctx.texture || req.native.scalar == direct::ImageScalar::Depth) return false;
     bool big = false;
@@ -111,7 +125,8 @@ bool CheckTexture(const Check& ctx, const Req& req) {
     if (!cached || big || !SameLayout(req, *cached)) return false;
     auto image = *cached; // callbacks can evict a thread-local decode result
     if (req.prt && req.FullColorPrtShape() &&
-        !ctx.memory->HasUniqueMappedCoverage({req.address, req.guest_bytes})) return false;
+        !ctx.memory->HasUniqueMappedCoverage({req.address, req.guest_bytes}) &&
+        !CompletePrtTail(*ctx.memory, req, image)) return false;
     // The cache entry has only the proven prefix. Retain the original
     // descriptor bounds for every residency, ownership and hazard check.
     const U original_layers = image.layers;
@@ -122,6 +137,33 @@ bool CheckTexture(const Check& ctx, const Req& req) {
         (source.owner != Owner::Cpu && source.owner != Owner::Gpu) ||
         (source.owner == Owner::Cpu && image.sample_count > 1) ||
         (source.complete_mips & levels) != levels) return false;
+    // Fast path for multi-mip CPU textures: verify every mip's arithmetic
+    // bounds first, then check GuestMemoryMap predicates once on the tight
+    // bounding span while still invoking ctx.hazard_free per mip.
+    if (source.owner == Owner::Cpu && image.mips.size() > 1) {
+        Q lo = UINT64_MAX, hi = 0;
+        for (const auto& mip : image.mips) {
+            const Q bytes = image.GuestLayerBytes(mip);
+            if (!bytes || mip.guest_offset >= req.guest_bytes ||
+                bytes > (req.guest_bytes - mip.guest_offset) / original_layers) return false;
+            const Q start = image.address + mip.guest_offset;
+            const Q end = start + bytes * original_layers;
+            if (start < lo) lo = start;
+            if (end > hi) hi = end;
+        }
+        const Q span = hi - lo;
+        const auto& m = *ctx.memory;
+        if (lo < hi && lo < kLiverpoolGpuAddressLimit && span <= kLiverpoolGpuAddressLimit - lo &&
+            m.IsValidMapping(lo, span) && !m.RangeMayFileAlias(lo, span) &&
+            !m.IsSubresourceGpuWritten(lo, span)) {
+            for (const auto& mip : image.mips) {
+                const Q bytes = image.GuestLayerBytes(mip);
+                if (!ctx.hazard_free(Owner::Cpu, source.producer,
+                                     {image.address + mip.guest_offset, bytes * original_layers})) return false;
+            }
+            return ctx.matches(req, source.view);
+        }
+    }
     for (const auto& mip : image.mips) {
         const Q bytes = image.GuestLayerBytes(mip);
         if (!bytes || mip.guest_offset >= req.guest_bytes ||
@@ -159,6 +201,78 @@ bool Stable(const Check& ctx, F&& check) noexcept {
     }
 }
 } // namespace
+
+std::optional<MetalGuestSampledDepth> MetalDirectDepthSeed::FullArray(
+    std::span<const std::uint32_t, 8> words) {
+    constexpr auto type = MetalGuestTextureType::Texture2DArray;
+    const auto depth = DecodeMetalGuestSampledDepth(words, Format::Depth32, type);
+    if (!depth || depth->crop || depth->surface.tile_mode || depth->surface.width != 256 ||
+        depth->surface.height != 256 || depth->slices.first || !depth->slices.count ||
+        depth->slices.count > kMaxLayers || depth->slices.count != (words[4] & 8191u) + 1 ||
+        (words[3] & 7u) != 4u || depth->surface.address > kLiverpoolGpuAddressLimit - kBytes * depth->slices.count)
+        return {};
+    // Validate the T# independently as a raw, one-level R32 view. This
+    // forbids treating a padded DB array, a subview or an HTILE handle as
+    // if it contained a tightly packed array of CPU-authored depth layers.
+    const auto raw = DecodeMetalGuestTexture(words, Format::R32Float, type);
+    if (!raw || raw->layers != depth->slices.count || raw->guest_first_layer ||
+        !AliasesMetalDepthFloatBacking(depth->surface, kBytes, *raw) ||
+        raw->GuestLayerBytes(raw->mips.front()) != kBytes) return {};
+    return depth;
+}
+
+unsigned MetalDirectDepthSeed::MissingMask(
+    MetalDepthSlices layers, const MetalDepthContents& available, const MetalDepthContents& protected_layers) {
+    if (!layers.Valid() || layers.first || layers.count > kMaxLayers) return 0;
+    unsigned mask = 0;
+    for (unsigned i = 0; i < layers.count; ++i) {
+        if (available.HasSlice(i)) continue;
+        if (protected_layers.HasSlice(i)) return 0;
+        mask |= 1u << i;
+    }
+    return mask;
+}
+
+std::optional<MetalDirectDepthSeed> MetalDirectDepthSeed::Capture(
+    const GuestMemoryMap& map, const MetalGuestDepthSurface& surface, unsigned slice, unsigned layers) {
+    if (layers > kMaxLayers || slice >= layers || surface.width != 256 || surface.height != 256 ||
+        surface.format != MetalGuestTextureFormat::Depth32 || surface.sample_count != 1 ||
+        surface.tile_mode || !surface.address || surface.address % 256 ||
+        surface.address > kLiverpoolGpuAddressLimit - layers * kBytes) return {};
+    auto layout = DescribeMetalDepthBacking(surface, kBytes, layers);
+    if (!layout || layout->mips.size() != 1) return {};
+    MetalDirectDepthSeed seed;
+    seed.owner_ = &map;
+    seed.mapping_ = map.MappingGeneration();
+    seed.address_ = surface.address + slice * kBytes;
+    seed.slice_ = slice;
+    seed.layout_ = std::move(*layout);
+    if (!map.HasUniqueBacking({seed.address_, kBytes}) ||
+        map.RangeMayFileAlias(seed.address_, kBytes)) return {};
+    seed.tiled_.resize(kBytes);
+    bool gpu = false;
+    if (!map.ReadSubresource(seed.address_, seed.tiled_.data(), kBytes, &gpu) || gpu ||
+        map.MappingGeneration() != seed.mapping_) return {};
+    if (std::ranges::all_of(seed.tiled_, [](auto b) { return b == std::byte{}; }))
+        seed.tiled_.clear();
+    return seed;
+}
+
+bool MetalDirectDepthSeed::Matches(const GuestMemoryMap& map) const {
+    return &map == owner_ && map.MappingGeneration() == mapping_ &&
+           map.MatchesCpuSnapshot(address_, tiled_, true, AllZero() ? kBytes : 0) &&
+           map.MappingGeneration() == mapping_;
+}
+
+bool MetalDirectDepthSeed::Decode(std::span<std::byte> dest) const {
+    if (dest.size() != kBytes) return false;
+    if (AllZero()) {
+        std::ranges::fill(dest, std::byte{});
+        return true;
+    }
+    // The layer participates in the macro-tile bank swizzle.
+    return layout_.Detile(layout_.mips.front(), tiled_, dest, slice_);
+}
 
 std::shared_ptr<const MetalDirectDepthMapping> MetalDirectDepthMapping::Capture(
     const GuestMemoryMap& map, GuestMemoryRange extent, std::span<const GuestMemoryRange> pages,
@@ -218,6 +332,58 @@ bool MetalDirectDepthMapping::Matches(const GuestMemoryMap& map, GuestMemoryRang
     return true;
 }
 
+std::optional<MetalDirectSparseDepthUpload> MetalDirectSparseDepthUpload::Plan(
+    const GuestMemoryMap& map, const MetalGuestDepthSurface& surface, std::size_t max_bytes) {
+    const auto size = Q{surface.width} * surface.height * 2u;
+    if (!surface.IsSparseDepth16() || !DescribeMetalDepthBacking(surface, size, 1) ||
+        map.RangeMayFileAlias(surface.address, size) ||
+        map.IsSubresourceGpuWritten(surface.address, size)) return std::nullopt;
+    MetalDirectSparseDepthUpload out;
+    out.surface_ = surface;
+    out.extent_ = {surface.address, size};
+    const auto generation = map.MappingGeneration();
+    out.pages_ = map.MappedRanges(surface.address, size);
+    out.mapping_ = MetalDirectDepthMapping::Capture(map, out.extent_, out.pages_, generation);
+    if (!out.mapping_) return std::nullopt;
+    const auto columns = surface.width / kWidth;
+    for (const auto& range : out.pages_) {
+        if (range.size > max_bytes - out.Bytes()) return std::nullopt;
+        const auto first = (range.address - surface.address) / kTile;
+        for (auto page = first; page < first + range.size / kTile; ++page) {
+            out.tiles_.push_back({static_cast<U>(page % columns * kWidth),
+                                  static_cast<U>(page / columns * kHeight)});
+        }
+    }
+    return out;
+}
+
+bool MetalDirectSparseDepthUpload::Matches(const GuestMemoryMap& map, const MetalGuestDepthSurface& s,
+                                           std::span<const GuestMemoryRange> pages) const {
+    return s == surface_ && mapping_ && mapping_->Matches(map, extent_, pages) &&
+           !map.RangeMayFileAlias(extent_.address, extent_.size) &&
+           !map.IsSubresourceGpuWritten(extent_.address, extent_.size);
+}
+
+bool MetalDirectSparseDepthUpload::CopyTiles(const GuestMemoryMap& map, std::size_t first, std::span<std::byte> dst) const {
+    if (dst.size() % kTile || first > tiles_.size() || dst.size() / kTile > tiles_.size() - first ||
+        !Matches(map, surface_, pages_)) return false;
+    auto page_layout = surface_;
+    page_layout.width = kWidth;
+    page_layout.height = kHeight;
+    const auto layout = DescribeMetalDepthBacking(page_layout, kTile, 1);
+    if (!layout) return false;
+    const auto columns = surface_.width / kWidth;
+    std::array<std::byte, kTile> tiled;
+    for (const auto& t : Tiles().subspan(first, dst.size() / kTile)) {
+        const auto page = (t.y / kHeight) * columns + t.x / kWidth;
+        bool gpu = false;
+        if (!map.ReadSubresource(extent_.address + page * kTile, tiled.data(), tiled.size(), &gpu) || gpu ||
+            !layout->Detile(layout->mips.front(), tiled, dst.first(kTile))) return false;
+        dst = dst.subspan(kTile);
+    }
+    return Matches(map, surface_, pages_);
+}
+
 namespace {
 Check::ColorStage CheckCpuRange(const Check& ctx, GuestMemoryRange range) {
     using Stage = Check::ColorStage;
@@ -235,7 +401,13 @@ MetalDirectImagePreflight::ColorStage MetalDirectImagePreflight::StageColorPrt(
     if (!memory || !hazard_free) return ColorStage::Hazard;
     auto result = ColorStage::Ready;
     const bool stable = Stable(*this, [&] {
-        result = CheckCpuRange(*this, {req.address, req.guest_bytes});
+        const GuestMemoryRange all{req.address, req.guest_bytes};
+        result = CheckCpuRange(*this, all);
+        if (result == ColorStage::Hole && ((req.words[3] >> 12) & 15u)) {
+            const auto image = DecodeMetalGuestTexture(req.words, req.native.format, req.backing);
+            if (image && CompletePrtTail(*memory, req, *image))
+                result = hazard_free(Owner::Cpu, memory, all) ? ColorStage::Ready : ColorStage::Hazard;
+        }
         return true;
     });
     return stable ? result : ColorStage::Hazard;
@@ -253,15 +425,45 @@ MetalDirectImagePreflight::ColorStage MetalDirectImagePreflight::StageColor(
         bool big = false;
         const auto* cached = DecodeMetalGuestTextureCached(req.words, req.native.format, req.backing, &big);
         if (!cached || big || !SameLayout(req, *cached)) return true;
-        const auto image = *cached;
-        for (const auto& mip : image.mips) {
-            const Q layer = image.GuestLayerBytes(mip);
+        // Validate every mip's arithmetic bounds and collect the tight bounding
+        // span before calling into GuestMemoryMap / hazard_free. If the single
+        // bounding span is Ready, every contained mip is guaranteed Ready.
+        const auto mip_count = cached->mips.size();
+        const auto layers = cached->layers;
+        const auto base_addr = cached->address;
+        Q lo = UINT64_MAX, hi = 0;
+        std::array<GuestMemoryRange, MetalGuestTextureMipList::kCapacity> ranges{};
+        for (std::size_t mi = 0; mi < mip_count; ++mi) {
+            const auto& mip = cached->mips[mi];
+            const Q layer = cached->GuestLayerBytes(mip);
             if (!layer || mip.guest_offset >= req.guest_bytes ||
-                layer > (req.guest_bytes - mip.guest_offset) / image.layers) {
+                layer > (req.guest_bytes - mip.guest_offset) / layers) {
                 result = ColorStage::Shape;
-                break;
+                return true;
             }
-            result = CheckCpuRange(*this, {image.address + mip.guest_offset, layer * image.layers});
+            const Q start = base_addr + mip.guest_offset;
+            const Q len = layer * layers;
+            ranges[mi] = {start, len};
+            if (start < lo) lo = start;
+            if (start + len > hi) hi = start + len;
+        }
+        if (mip_count > 1 && lo < hi) {
+            const GuestMemoryRange span{lo, hi - lo};
+            if (memory->IsValidMapping(span.address, span.size) &&
+                memory->HasUniqueMappedCoverage(span) &&
+                !memory->IsSubresourceGpuWritten(span.address, span.size)) {
+                result = ColorStage::Ready;
+                for (std::size_t mi = 0; mi < mip_count; ++mi) {
+                    if (!hazard_free(Owner::Cpu, memory, ranges[mi])) {
+                        result = ColorStage::Hazard;
+                        break;
+                    }
+                }
+                return true;
+            }
+        }
+        for (std::size_t mi = 0; mi < mip_count; ++mi) {
+            result = CheckCpuRange(*this, ranges[mi]);
             if (result != ColorStage::Ready) break;
         }
         return true;

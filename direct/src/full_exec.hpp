@@ -9,7 +9,7 @@ namespace armgt::direct::lower {
 // A quad proof starts with no full pairs. The caller verifies that the
 // first WQM precedes vector work. A saved pre-WQM mask is not sufficient.
 inline bool FullExecAt(const Program& p, const std::vector<Operation>& ops,
-                       const std::vector<bool>& required) {
+                       const std::vector<bool>& required, std::vector<bool>* full=nullptr) {
     using Facts=std::uint64_t;
     constexpr Facts active=Facts{1}<<(exec/2);
     const auto n=p.instructions.size();
@@ -56,11 +56,34 @@ inline bool FullExecAt(const Program& p, const std::vector<Operation>& ops,
         if (c.target!=i+1 && !(ins.format==Format::Sopp && ins.opcode==2))
             push(i+1,next);
     }
+    if (full) {
+        full->resize(n);
+        for (U i=0; i<n; ++i) (*full)[i]=seen[i] && (in[i]&active);
+    }
     return true;
 }
 
 inline bool FullExecAtEveryExit(const Program& p, const std::vector<Operation>& ops) {
     return FullExecAt(p,ops,{});
+}
+
+// The forward-only tracker below is unsafe on backedges. For a loop we
+// require the stronger fixed-point proof and modify only VGPR writes, so
+// the scalar mask transfers used by the proof remain unchanged.
+inline void RefineLoopExec(const Program& p,std::vector<Operation>& ops,U registers) {
+    if (!registers) return;
+    std::vector<bool> full;
+    if (!FullExecAt(p,ops,{},&full)) return;
+    for (U i=0; i<ops.size(); ++i) {
+        auto& op=ops[i];
+        if (!op.masked || !full[i]) continue;
+        bool reused=false;
+        for (const auto& w:op.writes) {
+            if (w.dst<vgpr) { reused=false; break; }
+            reused |= w.dst<vgpr+registers;
+        }
+        if (reused) op.masked=false;
+    }
 }
 
 // The ordinary linear EXEC tracker forgets masks at control-flow joins.

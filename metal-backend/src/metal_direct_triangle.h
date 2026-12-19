@@ -142,7 +142,13 @@ std::optional<DirectTriangle> CaptureDirectTriangle(
     } else {
         const auto& indexed = std::get<MetalGuestIndexedTriangles>(*geometry);
         const auto size = indexed.byte_size;
-        if (size > Upload::kPerBinding || uploaded > Upload::kPerDraw - size ||
+        // The immutable raster index stream is not a PS root descriptor.
+        // Native gathers share it with the draw. Keep ordinary uploads
+        // under their original cap and charge the actual snapshot once
+        // against both the frame's read quota and raster index allocator.
+        constexpr std::size_t max_index_snapshot = 1u << 20;
+        if (size > (native ? max_index_snapshot : Upload::kPerBinding) ||
+            uploaded > Upload::kPerDraw || (!native && size > Upload::kPerDraw - uploaded) ||
             !readable({indexed.address, size})) return std::nullopt;
         // The submission and PS share one upload. Never scan an UMA pointer
         // or re-read guest indices after validating their range.

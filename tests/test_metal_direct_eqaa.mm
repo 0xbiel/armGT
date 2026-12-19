@@ -885,17 +885,20 @@ constexpr auto stbase = zbase + max_bytes * 2;
 constexpr auto htile = stbase + max_bytes;
 constexpr auto map_size = htile + kPs4PageSize - base;
 
-std::vector<U> Commands(U w, U h, bool z) {
+// color_rows: stored CB rows (default: the 128-aligned depth rows). GT7's
+// 500x280 course map stores 320 color rows over a 384-row Depth2DThin128.
+std::vector<U> Commands(U w, U h, bool z, U color_rows = 0) {
     auto packet = z ? blend::DepthCommands(true) : blend::BlendCommands(6, 1);
     const auto source = std::ranges::find(packet, 0x318u);
     const auto depth = std::ranges::find(packet, 0xa0102007u);
     ARMGT_CHECK(source != packet.end() && depth != packet.end());
     const U rows = (h + 127) & ~127u;
+    const U crows = color_rows ? color_rows : rows;
     source[1] = U(color >> 8);
     source[2] = ((pitch / 8 - 1) << 20) | (pitch / 8 - 1);
-    source[3] = source[11] = pitch * rows / 64 - 1;
+    source[3] = source[11] = pitch * crows / 64 - 1;
     source[8] = U(cmask >> 8);
-    source[9] = pitch * rows / 16384 - 1;
+    source[9] = pitch * crows / 16384 - 1;
     source[10] = U(fmask >> 8);
     source[16] = w | (h << 16);
     depth[2] = depth[4] = U(zbase >> 8);
@@ -914,11 +917,11 @@ std::vector<U> Commands(U w, U h, bool z) {
     return packet;
 }
 
-void CheckExtent(U w, U h) {
+void CheckExtent(U w, U h, U color_rows = 0) {
     GuestMemoryMap map;
     Init(map, 0, blend::reversed_pixel, blend::reversed_vertex, map_size);
     for (bool z : {false, true}) {
-        const auto decoded = MetalGraphicsPm4Decoder{}.Decode(Commands(w, h, z));
+        const auto decoded = MetalGraphicsPm4Decoder{}.Decode(Commands(w, h, z, color_rows));
         const auto* draws = std::get_if<std::vector<MetalGuestDraw>>(&decoded);
         ARMGT_CHECK(draws && draws->size() == (z ? 1 : 2));
         const auto& d = draws->front();
@@ -966,17 +969,19 @@ void CheckExtent(U w, U h) {
     }
 }
 
-void Draw(U w, U h) {
+void Draw(U w, U h, U color_rows = 0) {
     GuestMemoryMap map;
     Init(map, 0, blend::reversed_pixel, blend::reversed_vertex, map_size);
     DirectMetalBackend backend;
     Start(backend, map);
-    const U count = pitch * ((h + 127) & ~127u);
-    std::vector<U> data(2 * count);
+    const U depth_count = pitch * ((h + 127) & ~127u);
+    const U color_count = color_rows ? pitch * color_rows : depth_count;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     for (bool z : {true, false}) {
-        const auto draw = Commands(w, h, z);
+        const auto draw = Commands(w, h, z, color_rows);
         const auto address = z ? zbase : color;
+        const U count = z ? depth_count : color_count;
+        std::vector<U> data(2 * count);
         // A 512 by 512 two-sample plane exceeds the 21-bit DMA count by one byte.
         const U span = count * sizeof(U);
         const auto cursor = map.RendererWriteSequence();
@@ -1008,9 +1013,9 @@ void Draw(U w, U h) {
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
         if (z) {
-            ARMGT_CHECK(!map.WrittenSince(cursor, {color, count * 8}));
-            ARMGT_CHECK(!map.WrittenSince(cursor, {cmask, count / 128}));
-            ARMGT_CHECK(!map.WrittenSince(cursor, {fmask, count}));
+            ARMGT_CHECK(!map.WrittenSince(cursor, {color, color_count * 8}));
+            ARMGT_CHECK(!map.WrittenSince(cursor, {cmask, color_count / 128}));
+            ARMGT_CHECK(!map.WrittenSince(cursor, {fmask, color_count}));
         }
     }
     ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
@@ -1193,6 +1198,118 @@ void Draw(bool single) {
     ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
     backend.Shutdown();
 }
+
+// Stencil-only alpha-blended sample-rate overlays on 128x128 EQAA:
+// prim=4 count=9 (course-map car arrows) and prim=2 count=6 (map lines).
+std::vector<U> OverlayPacket(bool lines) {
+    auto words = Packet(true);
+    const auto reg = [&](U offset) {
+        const auto cursor = std::ranges::find(words, offset);
+        ARMGT_CHECK(cursor != words.end());
+        return cursor;
+    };
+    // Rebind color/dest/cmask/fmask to blend::'s 128x128 EQAA layout so it
+    // matches the 128x128 2-sample stencil macrotile.
+    const auto source = std::ranges::find(words, 0x318u);
+    const auto resolved = std::ranges::find(words, 0x327u);
+    ARMGT_CHECK(source != words.end() && resolved != words.end());
+    source[1] = U(blend::color >> 8);
+    source[8] = U(blend::cmask >> 8);
+    source[10] = U(blend::fmask >> 8);
+    source[12] = blend::reverse_clear;
+    resolved[1] = U(blend::dest >> 8);
+    source[3] = source[11] = resolved[3] = width * blend::height / 64 - 1;
+    source[16] = resolved[16] = width | (blend::height << 16);
+    reg(0x1e0)[1] = 0x65000504u;
+    reg(0x200)[1] = lines ? 0x2002e5u : 0x7007e5u;
+    if (lines) {
+        const auto prim = std::ranges::find(words, 0xc0017900u);
+        ARMGT_CHECK(prim != words.end() && prim[1] == 0x242u);
+        prim[2] = 2u;
+    }
+    reg(0xc0012d00u)[1] = lines ? 6u : 9u;
+    // Z disabled (Z_ENABLE=0, stale z_read_base/z_write_base left from prior pass),
+    // 2-sample stencil active at blend::stbase.
+    // Front/back stencil: pass=Replace (0x3) with ref=0 for lines (Equal 0) and ref=1 for arrows (Always).
+    const U stencil_ops = lines ? 0x0u : 0x00030003u;
+    const U ref = lines ? 0x00ff0000u : 0x00ffff01u;
+    words.insert(words.begin(), {
+        0xc0086900u, 0x010u, 0xa0102007u, 0x20102001u, U(blend::zbase >> 8), U(blend::stbase >> 8),
+        U(blend::zbase >> 8), U(blend::stbase >> 8), 0x780fu, 0xffu,
+        0xc0016900u, 0x005u, U(blend::htile >> 8),
+        0xc0016900u, 0x2afu, 8u,
+        0xc0036900u, 0x10bu, stencil_ops, ref, ref});
+    return words;
+}
+
+void CheckOverlay() {
+    GuestMemoryMap map;
+    Init(map, 0, interpolate, gradient, blend::map_size);
+    const MetalShaderInputMemory memory(map);
+    std::string error;
+    for (bool lines : {false, true}) {
+        const auto result = MetalGraphicsPm4Decoder{}.Decode(OverlayPacket(lines));
+        const auto* draws = std::get_if<std::vector<MetalGuestDraw>>(&result);
+        ARMGT_CHECK(draws && draws->size() == 2);
+        const auto& d = draws->front();
+        const auto pair = BuildDirectLink(memory, d, gradient, interpolate,
+                                          {.barycentrics=true, .allow_eqaa=true}, error);
+        if (!pair) std::fprintf(stderr, "Overlay link(%u) rejected: %s\n", unsigned(lines), error.c_str());
+        ARMGT_CHECK(pair && DirectEqaaBacking(map, d) && MatchesDirectLink(*pair, memory, d));
+        ARMGT_CHECK(pair->raster_samples == 2 && pair->io.samples == 2);
+        auto native = CompileMetalDirectVertex(gradient, d.state, memory, *pair, error, interpolate);
+        auto f = CompileMetalDirectFragment(interpolate, d.state, error,
+                                            {&memory, std::make_shared<const DirectLink>(*pair)});
+        ARMGT_CHECK(native && f && f->info && f->info->abgr_source_alpha);
+        MetalRasterColorLayout colors{};
+        colors[0] = {MTLPixelFormatRGBA8Unorm, {0x65000504u, 0x9028, 15}};
+        const auto topo = lines ? MTLPrimitiveTopologyClassLine : MTLPrimitiveTopologyClassTriangle;
+        ARMGT_CHECK(DirectPipelineKey::Make({}, *f, colors, MTLPixelFormatInvalid, true, true, &*native, topo));
+        ARMGT_CHECK(!DirectPipelineKey::Make({}, *f, colors, MTLPixelFormatDepth32Float, true, true, &*native, topo));
+        // Negative: bad count, Z enabled, or missing stencil read base must reject.
+        auto bad = d;
+        bad.count = lines ? 5u : 8u;
+        ARMGT_CHECK(!DirectEqaaBacking(map, bad));
+        bad = d;
+        bad.state.depth.control |= 2u;
+        ARMGT_CHECK(!DirectEqaaBacking(map, bad));
+        bad = d;
+        bad.state.depth.stencil_read_base = 0;
+        ARMGT_CHECK(!DirectEqaaBacking(map, bad));
+    }
+    std::puts("Overlay sample-rate EQAA arrow and line checks passed");
+}
+
+void DrawOverlay(bool lines) {
+    GuestMemoryMap map;
+    Init(map, 0, interpolate, gradient, blend::map_size);
+    DirectMetalBackend backend;
+    Start(backend, map);
+    const auto commands = OverlayPacket(lines);
+    const auto read = [&](auto address, auto& output) {
+        const std::array dma{0xc0055000u,0u,U(address),U(address>>32),U(blend::copy),U(blend::copy>>32),U(sizeof(output))};
+        backend.SubmitGfx(dma.data(), dma.size(), nullptr, 0);
+        backend.SynchronizeGuestMemory();
+        if (backend.GetTelemetry().graphics_submissions_rejected)
+            std::fprintf(stderr, "Rejected overlay(%u) draw %s\n", unsigned(lines), backend.LastError().c_str());
+        ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+        ARMGT_CHECK(map.ReadNonFaulting(blend::copy, output.data(), sizeof(output)));
+    };
+    blend::Pixels resolved{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    for (;;) {
+        backend.SubmitGfx(commands.data(), commands.size(), nullptr, 0);
+        read(blend::dest, resolved);
+        if (std::ranges::count(resolved, blend::reverse_clear) != resolved.size()) break;
+        ARMGT_CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    const auto changed = resolved.size() - std::ranges::count(resolved, blend::reverse_clear);
+    std::printf("overlay lines=%u changed=%zu resolved=%zu\n", unsigned(lines), changed, resolved.size());
+    ARMGT_CHECK(changed > 0);
+    ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
+    backend.Shutdown();
+}
 } // namespace sampled
 
 
@@ -1208,17 +1325,21 @@ int main(int argc, char** argv) {
     const bool test_blend = argc == 2 && std::strcmp(argv[1], "--eqaa-blend") == 0;
     const bool cpu = argc == 2 && std::strcmp(argv[1], "--cpu-only") == 0;
     ARMGT_CHECK(argc == 1 || sample || defer || padded_test || test_z || test_blend || cpu);
-    ARMGT_CHECK(!setenv("ARMGT_DIRECT_EQAA_BLEND", (padded_test || test_z || test_blend || cpu) ? "1" : "0", 1));
+    ARMGT_CHECK(!setenv("ARMGT_DIRECT_EQAA_BLEND", (padded_test || test_z || test_blend || sample || cpu) ? "1" : "0", 1));
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_DEFER_EMPTY_RESOLVE", defer ? "1" : "0", 1));
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_EQAA_DEPTH", (padded_test || test_z || cpu) ? "1" : "0", 1));
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_RASTER_DEPTH", (padded_test || test_z || cpu) ? "1" : "0", 1));
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_EQAA_SAMPLE", (sample || cpu) ? "1" : "0", 1));
     @autoreleasepool {
         if (sample || cpu) sampled::Check(true);
+        if (cpu) sampled::CheckOverlay();
         if (sample) {
             if (!MetalDirectAvailable()) return 77;
             sampled::Draw(false);
             sampled::Draw(true);
+            sampled::CheckOverlay();
+            sampled::DrawOverlay(false);
+            sampled::DrawOverlay(true);
             return 0;
         }
         if (argc == 1) sampled::Check(false);
@@ -1226,6 +1347,7 @@ int main(int argc, char** argv) {
             padded::CheckExtent(400, 220);
             padded::CheckExtent(400, 240);
             padded::CheckExtent(500, 480);
+            padded::CheckExtent(500, 280, 320);
         }
         if (padded_test || test_z || cpu) blend::CheckDisabledColor();
         if (padded_test || test_z || test_blend || cpu) {
@@ -1240,6 +1362,7 @@ int main(int argc, char** argv) {
             padded::Draw(400, 220);
             padded::Draw(400, 240);
             padded::Draw(500, 480);
+            padded::Draw(500, 280, 320);
             return 0;
         }
         if (test_z) {

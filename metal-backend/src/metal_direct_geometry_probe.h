@@ -37,6 +37,13 @@ public:
         if (root.empty()) return;
         if constexpr (Patch) {
             if (s.primitive != 9 || s.stage_enable != 0x45 || s.color_target_mask != 0xff) return;
+            if (const auto* filter129=std::getenv("ARMGT_BLUE_PATCH_PROBE"); filter129 && *filter129=='1') {
+                if (s.ls_hs_config!=0x1160a && s.ls_hs_config!=0x1120d && s.ls_hs_config!=0x11809) return;
+                if (s.shaders.ps_input_addr!=0xb01 || s.color.info!=0x42718) return;
+                const auto v129 = s.Program(MetalGuestGraphicsStage::Vs).Resources1();
+                const auto p129 = s.Program(MetalGuestGraphicsStage::Ps).Resources1();
+                if ((v129!=0x32c0317 && v129!=0x32c0313) || (p129!=0x2c0314 && p129!=0x2c030f)) return;
+            }
         } else if (s.primitive != 2 || s.stage_enable != 0xb0) return;
         const auto ticket = attempts.fetch_add(1, std::memory_order_relaxed);
         if (ticket >= 32 && (ticket % 4096 || ticket > 32 * 4096)) return;

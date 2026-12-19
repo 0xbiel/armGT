@@ -89,7 +89,7 @@ void check_direct_memory(char* peer) {
     assert(memory.unmap(address, page) == 0);
     assert(*reinterpret_cast<uint32_t*>(alias + 4) == 0x2a2a6a2a);
     assert(memory.release(offset,3*page,true) == 0);
-    assert(memory.unmap(alias,page) != 0);
+    assert(memory.unmap(alias,page) == 0);
     assert(memory.unmap(base,page) == 0);
     assert(memory.unmap(base+4*page,page) == 0);
     memory.set_observers({}, {});
@@ -142,11 +142,15 @@ void check_mapping_edits(armgt::aot::DirectMemory& memory) {
     assert(memory.protect(at(1), 3 * page, 0x33) == EINVAL);
     assert(memory.query_virtual(at(2), true, info) && info.start == at(3));
     assert(memory.query_virtual(at(6), true, info) && info.start == at(7));
-    assert(memory.unmap(at(3), 4 * page) == EINVAL);
-    check(4, 4, 6, 4, 0x31);
-    assert(memory.unmap(at(3), 2 * page) == 0);
-    check(5, 5, 6, 5, 0x31);
-    assert(memory.query_virtual(at(2), true, info) && info.start == at(5));
+    // Sparse unmap across the released hole at at(6) unmaps [at(3), at(6))
+    // without disturbing at(7), matching Orbis munmap / BatchMap OP_UNMAP.
+    assert(memory.unmap(at(3), 4 * page) == 0);
+    assert(!memory.query_virtual(at(3), false, info));
+    assert(!memory.query_virtual(at(4), false, info));
+    assert(!memory.query_virtual(at(5), false, info));
+    assert(!memory.query_virtual(at(6), false, info));
+    check(7, 7, 8, 7, 0x33);
+    assert(memory.query_virtual(at(2), true, info) && info.start == at(7));
     assert(memory.release(physical, 8 * page, false) == 0);
     for (unsigned i = 0; i < 8; ++i) assert(!memory.query_virtual(at(i), false, info));
 

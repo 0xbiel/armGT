@@ -1,5 +1,6 @@
 #include "metal_guest_texture_upload.h"
 #include "metal_direct_cube.h"
+#include "metal_direct_reflection_atlas.h"
 #include "metal_msl_library.h"
 #import <objc/runtime.h>
 
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <numeric>
+#include "armgt/metal_guest_depth.hpp"
 #include <utility>
 
 #ifdef ARMGT_HAS_XXHASH
@@ -86,6 +89,7 @@ bool IsComputeCopyableFloatFormat(MTLPixelFormat format) noexcept {
     }
 }
 
+template<bool Raw>
 id<MTLComputePipelineState> GetArrayCopyComputePipeline(id<MTLDevice> device) {
     static std::mutex mutex;
     static id<MTLDevice> cached_device = nil;
@@ -93,9 +97,10 @@ id<MTLComputePipelineState> GetArrayCopyComputePipeline(id<MTLDevice> device) {
     std::scoped_lock lock{mutex};
     if (cached_device == device && cached_pso != nil) return cached_pso;
     static const MetalMslSource program{
-        .source = R"msl(
+        .source = std::string(R"msl(
 #include <metal_stdlib>
 using namespace metal;
+using CopyScalar = )msl") + (Raw ? "uint" : "float") + R"msl(;
 
 struct CopyArrayParams {
     uint src_slice;
@@ -105,15 +110,15 @@ struct CopyArrayParams {
     uint height;
 };
 
-kernel void copy_tex2d_array_f(texture2d_array<float, access::read> src [[texture(0)]],
-                               texture2d_array<float, access::write> dst [[texture(1)]],
-                               constant CopyArrayParams& p [[buffer(0)]],
-                               uint3 gid [[thread_position_in_grid]]) {
+kernel void copy_tex2d_array(texture2d_array<CopyScalar, access::read> src [[texture(0)]],
+                             texture2d_array<CopyScalar, access::write> dst [[texture(1)]],
+                             constant CopyArrayParams& p [[buffer(0)]],
+                             uint3 gid [[thread_position_in_grid]]) {
     if (gid.x >= p.width || gid.y >= p.height) return;
     dst.write(src.read(gid.xy, p.src_slice + gid.z, p.src_level), gid.xy, p.dst_slice + gid.z);
 }
 )msl",
-        .entry_point = "copy_tex2d_array_f",
+        .entry_point = "copy_tex2d_array",
     };
     std::string err;
     id<MTLFunction> fn = CompileMetalFunction(device, program, "Metal 2DArray copy", err);
@@ -161,7 +166,8 @@ bool EncodeComputeCopy2DArray(id<MTLCommandBuffer> commands, id<MTLTexture> src,
                               MTLPixelFormat format, NSUInteger src_slice, NSUInteger src_level,
                               NSUInteger dst_slice, NSUInteger dst_level,
                               NSUInteger slice_run, NSUInteger level_run) {
-    id<MTLComputePipelineState> pso = GetArrayCopyComputePipeline(commands.device);
+    id<MTLComputePipelineState> pso = format == MTLPixelFormatR32Uint
+        ? GetArrayCopyComputePipeline<true>(commands.device) : GetArrayCopyComputePipeline<false>(commands.device);
     if (!pso) return false;
     id<MTLTexture> base_src = UnwrapIdentityBacking(src, format);
     id<MTLTexture> base_dst = UnwrapIdentityBacking(dst, format);
@@ -288,6 +294,81 @@ bool EncodeChunkedTextureBlit(id<MTLCommandBuffer> commands, id<MTLBlitCommandEn
 
 } // namespace
 
+// Use the guest layout implementation itself to make the immutable
+// permutations. No copy of an in-flight UMA slice ever reaches the CPU.
+bool EncodeDirectShadowSlice(id<MTLCommandBuffer> commands, id<MTLBuffer> src, NSUInteger offset,
+                             id<MTLTexture> depth, unsigned slice) {
+    constexpr unsigned side = 256, count = side*side, bytes = count*4, layers = kMetalDirectShadowLayers;
+    if (!commands || !commands.retainedReferences || commands.status > MTLCommandBufferStatusEnqueued ||
+        !src || !depth || src.device != commands.device || depth.device != commands.device ||
+        src.hazardTrackingMode == MTLHazardTrackingModeUntracked ||
+        depth.hazardTrackingMode == MTLHazardTrackingModeUntracked ||
+        offset % 4 || offset > src.length || bytes > src.length-offset ||
+        depth.textureType != MTLTextureType2DArray || depth.pixelFormat != MTLPixelFormatDepth32Float ||
+        depth.width != side || depth.height != side || depth.sampleCount != 1 || depth.isSparse ||
+        slice >= layers || slice >= depth.arrayLength) return false;
+    static std::mutex lock;
+    static id<MTLComputePipelineState> pipeline;
+    static id<MTLBuffer> map;
+    const auto device = commands.device;
+    id<MTLBuffer> indices;
+    id<MTLComputePipelineState> pso;
+    {
+        std::scoped_lock guard(lock);
+        if (!pipeline || pipeline.device != device) {
+            static const MetalMslSource program{
+                .source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+kernel void gather_shadow(device const uint* tiled [[buffer(0)]], device const ushort* indices [[buffer(1)]],
+                          device uint* linear [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    linear[i] = tiled[indices[i]];
+}
+)msl", .entry_point = "gather_shadow"};
+            std::string error;
+            auto fn = CompileMetalFunction(device,program,"Direct shadow detile",error);
+            if (!fn) return false;
+            auto compiled = [device newComputePipelineStateWithFunction:fn error:nullptr];
+            if (!compiled || compiled.maxTotalThreadsPerThreadgroup < 128) return false;
+            const auto layout = DescribeMetalDepthBacking({0x10000,side,side,MetalGuestTextureFormat::Depth32,0},bytes,layers);
+            auto table = [device newBufferWithLength:layers*count*2 options:MTLResourceStorageModeShared];
+            if (!layout || !table) return false;
+            std::vector<std::uint32_t> input(count), output(count);
+            std::iota(input.begin(),input.end(),0u);
+            auto* dst = static_cast<std::uint16_t*>(table.contents);
+            for (unsigned j=0; j<layers; ++j) {
+                if (!layout->Detile(layout->mips.front(),std::as_bytes(std::span(input)),
+                                    std::as_writable_bytes(std::span(output)),j)) return false;
+                for (auto v : output) {
+                    if (v >= count) return false;
+                    *dst++ = static_cast<std::uint16_t>(v);
+                }
+            }
+            pipeline = compiled;
+            map = table;
+        }
+        indices = map;
+        pso = pipeline;
+    }
+    auto linear = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!linear) return false;
+    auto enc = [commands computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:src offset:offset atIndex:0];
+    [enc setBuffer:indices offset:slice*count*2 atIndex:1];
+    [enc setBuffer:linear offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(count/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding];
+    auto copy = [commands blitCommandEncoder];
+    if (!copy) return false;
+    [copy copyFromBuffer:linear sourceOffset:0 sourceBytesPerRow:side*4 sourceBytesPerImage:bytes
+              sourceSize:MTLSizeMake(side,side,1) toTexture:depth destinationSlice:slice
+        destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [copy endEncoding];
+    return true;
+}
+
 MTLPixelFormat MetalGuestTexturePixelFormat(MetalGuestTextureFormat format) noexcept {
     const auto idx = static_cast<unsigned>(format);
     return idx < kFormats.size() ? kFormats[idx] : MTLPixelFormatInvalid;
@@ -410,7 +491,8 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
                             std::span<const MetalGuestTextureSliceSource> sources, std::uint32_t level_mask,
                             bool exact_ownership, std::span<const std::byte> snapshot = {},
                             std::optional<MetalGuestTextureLayers> layers = std::nullopt,
-                            std::optional<std::size_t> forced_first_level = std::nullopt) {
+                            std::optional<std::size_t> forced_first_level = std::nullopt,
+                            MetalMixedCpuTemplate* cpu_template = nullptr) {
     const auto format_index = static_cast<unsigned>(image.format);
     const auto type_index = static_cast<unsigned>(image.type);
     if (format_index >= kFormats.size() || type_index >= kTypes.size() || image.mips.empty()) {
@@ -552,15 +634,61 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
     std::vector<std::byte> gpu_staging;
     const bool stage_on_gpu = commands && !sources.empty() && snapshot.empty() &&
         image.type != MetalGuestTextureType::Texture3D;
+    // Keep at most one completed template per atlas class. Never wait for
+    // it and never retain the command buffer (or its other resources).
+    MetalMixedCpuTemplate seed;
+    bool build_seed = false, reuse_seed = false;
+    if (cpu_template) cpu_template->reused = 0;
+    if (cpu_template && stage_on_gpu && exact_ownership && !all_sources_gpu && !first_level &&
+        !layers && image.type == MetalGuestTextureType::Texture2DArray &&
+        format == MTLPixelFormatRG11B10Float && !(usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) &&
+        image.mips.size() <= 8 && level_mask == (1u << image.mips.size()) - 1 && charge <= (96u << 20)) {
+        const auto status = cpu_template->status ? cpu_template->status->load(std::memory_order_acquire)
+                                                 : MTLCommandBufferStatusError;
+        build_seed = status == MTLCommandBufferStatusError || cpu_template->image != image ||
+                     cpu_template->texture.device != device;
+        reuse_seed = !build_seed && status == MTLCommandBufferStatusCompleted;
+        if (build_seed) {
+            seed.image = image;
+            seed.offsets.assign(sources.size(), UINT32_MAX);
+        }
+    }
     for (NSUInteger level = first_level; level < image.mips.size(); ++level) {
         if (!(level_mask & (1u << level))) continue;
         const NSUInteger dst_level = level - first_level;
         const auto& mip = image.mips[level];
         const auto layer_bytes = image.GuestLayerBytes(mip);
         const auto region = MTLRegionMake3D(0, 0, 0, mip.width, mip.height, mip.depth);
+        NSUInteger checked_end = range.first;
         for (NSUInteger layer = range.first; layer < range.first + range.count; ++layer) {
             if (!sources.empty() && sources[level * image.layers + layer].texture) continue;
             const auto address = image.address + mip.guest_offset + layer * layer_bytes;
+            // Validate contiguous CPU planes in place. A failed comparison
+            // (including any ownership change) falls back to the individual
+            // reads below. Do not retry every suffix of a mismatching run.
+            if (reuse_seed && layer >= checked_end && mip.depth == 1 && layer_bytes &&
+                !IsSparsePrtLayout(image.layout)) {
+                const auto idx = level * image.layers + layer;
+                const auto off = cpu_template->offsets[idx];
+                if (off != UINT32_MAX) {
+                    const auto limit = std::min<NSUInteger>(range.first + range.count,
+                        layer + std::max<NSUInteger>(1, (1u << 20) / layer_bytes));
+                    checked_end = layer + 1;
+                    while (checked_end < limit) {
+                        const auto next = level * image.layers + checked_end;
+                        if (sources[next].texture || cpu_template->offsets[next] != off + (checked_end-layer)*layer_bytes)
+                            break;
+                        ++checked_end;
+                    }
+                    const auto count = checked_end-layer;
+                    const auto bytes = std::span<const std::byte>(cpu_template->bytes).subspan(off,count*layer_bytes);
+                    if (memory.MatchesCpuSnapshot(address,bytes,true)) {
+                        cpu_template->reused += count;
+                        layer = checked_end-1;
+                        continue;
+                    }
+                }
+            }
             std::span<const std::byte> guest;
             if (snapshot.empty()) {
                 staging.resize(layer_bytes);
@@ -595,6 +723,17 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
                 snapshot = snapshot.subspan(layer_bytes);
             }
             if (stage_on_gpu && mip.depth == 1) {
+                const auto idx = level * image.layers + layer;
+                if (build_seed) {
+                    seed.offsets[idx] = static_cast<std::uint32_t>(seed.bytes.size());
+                    seed.bytes.insert(seed.bytes.end(), guest.begin(), guest.end());
+                } else if (reuse_seed) {
+                    const auto off = cpu_template->offsets[idx];
+                    if (off != UINT32_MAX && !std::memcmp(cpu_template->bytes.data() + off, guest.data(), guest.size())) {
+                        ++cpu_template->reused;
+                        continue;
+                    }
+                }
                 const bool detile = image.MipLayout(mip) != MetalGuestTextureLayout::Linear || image.repack_11_11_10;
                 const NSUInteger row_bytes = detile ? static_cast<NSUInteger>(image.TightRowBytes(mip))
                                                     : static_cast<NSUInteger>(std::uint64_t{mip.pitch_blocks} * image.BytesPerBlock());
@@ -628,6 +767,28 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
                            bytesPerRow:std::uint64_t{mip.pitch_blocks} * image.BytesPerBlock()
                          bytesPerImage:mip.guest_slice_bytes];
             }
+        }
+    }
+    if (reuse_seed && cpu_template->reused) {
+        // A whole-array Metal blit expands to one copy per plane. Use a
+        // single grid per mip, with integer views to preserve packed HDR
+        // bits (including NaN payloads) before patching mutable planes.
+        bool copied = false;
+        if (CanComputeCopy2DArray(cpu_template->texture, texture, format, image.layers) &&
+            (cpu_template->texture.usage & texture.usage & MTLTextureUsagePixelFormatView)) {
+            auto src = [cpu_template->texture newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+            auto dst = [texture newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
+            copied = src && dst && EncodeComputeCopy2DArray(commands, src, dst, MTLPixelFormatR32Uint,
+                                                           0, 0, 0, 0, image.layers, image.mips.size());
+        }
+        if (!copied) {
+            id<MTLBlitCommandEncoder> clone = [commands blitCommandEncoder];
+            if (!clone) {
+                error = "Could not copy mixed atlas template";
+                return nil;
+            }
+            [clone copyFromTexture:cpu_template->texture toTexture:texture];
+            [clone endEncoding];
         }
     }
     if (!gpu_staged.empty()) {
@@ -809,6 +970,15 @@ id<MTLTexture> UploadTexture(id<MTLDevice> device, const GuestMemoryMap& memory,
         if (blit) [blit endEncoding];
     }
     remaining_bytes -= charge;
+    if (build_seed) {
+        seed.texture = texture;
+        const auto status = std::make_shared<std::atomic<MTLCommandBufferStatus>>(MTLCommandBufferStatusNotEnqueued);
+        seed.status = status;
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            status->store(cb.status, std::memory_order_release);
+        }];
+        *cpu_template = std::move(seed);
+    }
     if (need_post_swizzle_view) {
         id<MTLTexture> swizzled = [texture newTextureViewWithPixelFormat:format
                                                              textureType:descriptor.textureType
@@ -928,13 +1098,20 @@ std::size_t MetalSampledTextureCache::FastSlotFor(const MetalGuestTexture& image
 
 bool MetalSampledTextureCache::PeekCompleteGraphics(
     id<MTLDevice> device, const GuestMemoryMap& memory, const MetalGuestTexture& image,
-    __unsafe_unretained id<MTLTexture>& out) const {
+    __unsafe_unretained id<MTLTexture>& out, bool* out_write_watched) const {
     out = nil;
+    if (out_write_watched) *out_write_watched = false;
     if (!device || write_log_owner_ != &memory || !image.address || image.mips.empty() ||
         !image.layers || image.sample_count != 1 || image.min_lod_fixed) return false;
-    const auto found = index_.find(image);
-    if (found == index_.end()) return false;
-    const auto& entry = *found->second;
+    const Entry* entry_ptr = nullptr;
+    if (const auto& fast = fast_cache_[FastSlotFor(image)]; fast.it && (*fast.it)->image == image) {
+        entry_ptr = &*(*fast.it);
+    } else {
+        const auto found = index_.find(image);
+        if (found == index_.end()) return false;
+        entry_ptr = &*found->second;
+    }
+    const auto& entry = *entry_ptr;
     if (!entry.texture || entry.cached_device != device ||
         !(entry.write_watched || entry.validated_gfx_epoch == gfx_epoch_) ||
         !entry.index_ranges.empty() || entry.allow_sparse != IsSparsePrtLayout(image.layout)) return false;
@@ -957,6 +1134,7 @@ bool MetalSampledTextureCache::PeekCompleteGraphics(
     }
     if (memory.RendererWriteSequence() != writes) return false;
     out = entry.texture;
+    if (out_write_watched) *out_write_watched = entry.write_watched;
     return true;
 }
 
@@ -1002,11 +1180,10 @@ MetalSampledTextureCache::MetalSampledTextureCache(std::size_t max_bytes) : max_
 
 namespace {
 
-// A depth comparison can be the very first use of a partially resident
-// texture. It has no Z attachment to import. Cache its D16 view separately
-// from R16 color reads even though they have the same guest tiling.
-bool IsSparseDepthSnapshot(const MetalGuestTexture& image) {
-    if (image.format != MetalGuestTextureFormat::Depth16 ||
+// The shadow atlas can be read as D16 for depth compares, or as R16
+// when a compute kernel performs its own per-tap residency checks.
+bool IsSparseShadowSnapshot(const MetalGuestTexture& image) {
+    if ((image.format != MetalGuestTextureFormat::Depth16 && image.format != MetalGuestTextureFormat::R16Unorm) ||
         image.layout != MetalGuestTextureLayout::Depth2DThinPrt256 ||
         image.type != MetalGuestTextureType::Texture2D || image.layers != 1 || image.guest_first_layer ||
         image.sample_count != 1 || image.mips.size() != 1 || !image.address || image.address % 65536) return false;
@@ -1076,9 +1253,20 @@ id<MTLTexture> MetalSampledTextureCache::Upload(id<MTLDevice> device, const Gues
                                                GraphicsTicket* ticket) {
     if (ticket) *ticket = {};
     const std::size_t max_bytes = max_bytes_;
-    const bool depth_snapshot = IsSparseDepthSnapshot(image);
-    // The full 7168x7168 depth layout needs 98 MiB including nonresident pages.
-    const std::size_t max_snapshot = (depth_snapshot ? 128u : 64u) * 1024 * 1024;
+    const bool shadow_snapshot = IsSparseShadowSnapshot(image);
+    const bool depth_snapshot = shadow_snapshot && image.format == MetalGuestTextureFormat::Depth16;
+    // Both views cover 98 MiB at 7168², 288 MiB at 12288². Bound the
+    // extra room by both the 14-bit image shape and the shared cache budget.
+    std::size_t max_snapshot = shadow_snapshot ? std::min<std::size_t>(max_bytes / 2, 512u << 20) : 64u << 20;
+    // The 128px reflection atlas has ~69 MiB of logical data. Falling
+    // through to the uncached path loses the PixelFormatView usage needed
+    // for the cube array, so it cannot be sampled before its first GPU write.
+    if (image.repack_11_11_10 && !image.guest_first_layer && MetalDirectCubeArraysEnabled() &&
+        MetalDirectCubeBacking(image)) {
+        if (const auto atlas = metal::FindDirectReflectionAtlas(image.mips.front().width,
+                image.mips.size(), image.layers / 6))
+            max_snapshot = std::max(max_snapshot, atlas->max_snapshot_bytes);
+    }
     const auto slot_index = FastSlotFor(image);
     auto& fast_slot = fast_cache_[slot_index];
     const auto reuse = [&](const Entry& entry) {
@@ -1632,6 +1820,9 @@ void MetalSampledTextureCache::ReleaseSnapshotBytes(Entry& entry) noexcept {
 
 void MetalSampledTextureCache::Erase(List::iterator entry) {
     // Tickets can still name this entry even when a colliding lookup replaced the iterator.
+    if (on_entry_invalidate_ && entry->texture) {
+        on_entry_invalidate_((__bridge const void*)entry->texture);
+    }
     fast_cache_[FastSlotFor(entry->image)].Invalidate();
     KeepForBatch(entry->texture);
     DisarmWriteWatch(*entry);
@@ -1643,6 +1834,7 @@ void MetalSampledTextureCache::Erase(List::iterator entry) {
     used_bytes_ -= entry->charge;
     index_.erase(entry->image);
     entries_.erase(entry);
+    ++state_gen_;
 }
 
 void MetalSampledTextureCache::SetWriteWatch(ProtectFn protect, AckSeqFn ack_seq) {
@@ -1767,6 +1959,10 @@ void MetalSampledTextureCache::DisarmWriteWatch(Entry& entry) {
     if (!entry.watch_armed) return;
     entry.watch_armed = false;
     entry.write_watched = false;
+    ++state_gen_;
+    if (on_entry_invalidate_ && entry.texture) {
+        on_entry_invalidate_((__bridge const void*)entry.texture);
+    }
     std::vector<std::uint64_t> pages;
     for (const auto& range : entry.WatchedRanges()) {
         if (!range.size) continue;
@@ -1856,6 +2052,10 @@ void MetalSampledTextureCache::OnMemoryMappingChanged(std::uint64_t address, std
         entry->watch_armed = false;
         entry->write_watched = false;
         entry->watch_blocked = false;
+        ++state_gen_;
+        if (on_entry_invalidate_ && entry->texture) {
+            on_entry_invalidate_((__bridge const void*)entry->texture);
+        }
     });
 }
 
@@ -1907,6 +2107,8 @@ void MetalSampledTextureCache::SyncRendererWrites(const GuestMemoryMap& memory) 
             entry.write_watched = false;
             entry.watch_origin = Entry::WatchOrigin::SyncOverflow;
         }
+        ++state_gen_;
+        ++bulk_clear_gen_;
         AdvanceEpoch();
         return;
     }
@@ -1922,6 +2124,10 @@ void MetalSampledTextureCache::SyncRendererWrites(const GuestMemoryMap& memory) 
             entry->validated_gfx_layers.clear();
             entry->write_watched = false;
             entry->watch_origin = Entry::WatchOrigin::SyncOverlap;
+            ++state_gen_;
+            if (on_entry_invalidate_ && entry->texture) {
+                on_entry_invalidate_((__bridge const void*)entry->texture);
+            }
         });
     }
 }
@@ -1959,6 +2165,8 @@ void MetalSampledTextureCache::Clear() {
     entries_.clear();
     used_bytes_ = 0;
     write_log_owner_ = nullptr;
+    ++state_gen_;
+    ++bulk_clear_gen_;
 }
 
 id<MTLTexture> UploadMixedGuestTexture(id<MTLCommandBuffer> commands, const GuestMemoryMap& memory,
@@ -1966,7 +2174,8 @@ id<MTLTexture> UploadMixedGuestTexture(id<MTLCommandBuffer> commands, const Gues
                                             std::span<const MetalGuestTextureSliceSource> sources,
                                             std::size_t& remaining_bytes, std::string& error,
                                             bool exact_ownership, std::uint32_t level_mask, MTLTextureUsage usage,
-                                            std::optional<MetalGuestTextureLayers> layers) {
+                                            std::optional<MetalGuestTextureLayers> layers,
+                                            MetalMixedCpuTemplate* cpu_template) {
     if (!commands.device || commands.status > MTLCommandBufferStatusEnqueued || !commands.retainedReferences ||
         !image.address || image.type == MetalGuestTextureType::Texture3D ||
         image.type == MetalGuestTextureType::Texture2DMultisample || image.layers > kMaxMetalGuestArrayLayers ||
@@ -1975,7 +2184,7 @@ id<MTLTexture> UploadMixedGuestTexture(id<MTLCommandBuffer> commands, const Gues
         return nil;
     }
     return UploadTexture(commands.device, memory, image, remaining_bytes, error,
-                         usage, commands, sources, level_mask, exact_ownership, {}, layers);
+                         usage, commands, sources, level_mask, exact_ownership, {}, layers, {}, cpu_template);
 }
 
 id<MTLTexture> PatchMixedGuestTexture(id<MTLCommandBuffer> commands, const GuestMemoryMap& memory,

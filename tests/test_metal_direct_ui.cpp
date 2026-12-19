@@ -266,6 +266,61 @@ void CheckGeometryProbe() {
     CHECK(fs::remove_all(dir) == 24);
 }
 
+void CheckDirectColorAfterDepth() {
+    CHECK(DirectColorArchiveConflict(7, 7, true, true, true, false).empty());
+    CHECK(DirectColorArchiveConflict(7, 7, true, true, false, false) == "archive-dependencies");
+    CHECK(DirectColorArchiveConflict(7, 7, false, true, true, false) == "archive-unavailable");
+    CHECK(DirectColorArchiveConflict(7, 7, true, true, true, true) == "archive-alias");
+    CHECK(DirectColorArchiveConflict(8, 7, true, true, true, false) == "archive-order");
+    CHECK(DirectColorArchiveConflict(0, 7, true, true, true, false) == "archive-order");
+    {
+        // FP16 RGBA layers (UI composite sources). Swizzled order is refused.
+        MetalColorSurface target{0x7000000000, 80, 80, 128, MetalColorOrder::Rgba,
+                                  MetalColorEncoding::Rgba16Float, MetalColorTiling::RenderTiled, 14, 128 * 80};
+        const auto bytes = target.GuestBackingBytes();
+        const auto image = DescribeMetalColorBacking(target);
+        CHECK(image && bytes && DirectColorAfterDepthLayout(target, *image, *bytes));
+        auto swapped = target;
+        swapped.order = MetalColorOrder::Bgra;
+        CHECK(!DirectColorAfterDepthLayout(swapped, *image, *bytes));
+        auto masked = target;
+        masked.cmask = MetalColorMetadataRange{0x7100000000, 256};
+        CHECK(!DirectColorAfterDepthLayout(masked, *image, *bytes));
+        // Double-height FP16 UI target sampled as a top subregion (e.g. 80x160 -> 80x80).
+        MetalColorSurface tall{0x7000000000, 80, 160, 128, MetalColorOrder::Rgba,
+                               MetalColorEncoding::Rgba16Float, MetalColorTiling::RenderTiled, 14, 128 * 160};
+        const auto tall_bytes = tall.GuestBackingBytes();
+        CHECK(tall_bytes && !DirectColorAfterDepthLayout(tall, *image, *tall_bytes));
+        CHECK(tall_bytes && DirectColorAfterDepthLayout(tall, *image, *tall_bytes, true));
+        auto shifted = *image;
+        shifted.mips[0].guest_offset = 64;
+        CHECK(!DirectColorAfterDepthLayout(tall, shifted, *tall_bytes, true));
+    }
+    for (const auto encoding : {MetalColorEncoding::R16Float, MetalColorEncoding::Rg11b10Float}) {
+        MetalColorSurface target{0x7000000000, 480, 270, 512, MetalColorOrder::Rgba,
+                                  encoding, MetalColorTiling::RenderTiled, 14, 512 * 288};
+        const auto bytes = target.GuestBackingBytes();
+        const auto image = DescribeMetalColorBacking(target);
+        CHECK(image && bytes && DirectColorAfterDepthLayout(target, *image, *bytes));
+        CHECK(!DirectColorAfterDepthLayout(target, *image, *bytes - 1));
+        for (unsigned i = 0; i < 8; ++i) {
+            auto sample = *image;
+            auto surface = target;
+            switch (i) {
+            case 0: ++sample.address; break;
+            case 1: --sample.mips[0].width; break;
+            case 2: sample.format = MetalGuestTextureFormat::Rgba8Unorm; break;
+            case 3: sample.guest_first_layer = 1; break;
+            case 4: ++surface.slices.count; break;
+            case 5: ++surface.sample_count; break;
+            case 6: sample.mips.clear(); break;
+            case 7: sample.type = MetalGuestTextureType::Texture2DArray; break;
+            }
+            CHECK(!DirectColorAfterDepthLayout(surface, sample, *bytes));
+        }
+    }
+}
+
 void CheckDirectColorSeed() {
     constexpr std::uint64_t address = 0x7000000000;
     for (const MetalColorSurface& target : {
@@ -377,6 +432,51 @@ void CheckSingleColorSlice() {
             CHECK(!ready());
         }
     }
+    // Post-processing renders a strip and a triangle to relative layer zero
+    // of a two-slice packed HDR attachment. The other slice is not a fallback.
+    auto hdr = state;
+    hdr.color = {0x80118000u, 0x3fu, 0x11ffu, 0x2000u, 0x4171cu, 0x1ceu, 0x21c01e0u};
+    hdr.shaders.depth_shader_control = 0x10;
+    hdr.shaders.blend_control[0] = 0x25010501;
+    colors[0] = ResolveMetalColorTarget(hdr.color);
+    CHECK(colors[0] && colors[0]->slices.count == 2 && colors[0]->repack_11_11_10);
+    auto backing = *colors[0];
+    const MetalDepthSlices pair{0, 2}, six{0, 6}, high{1, 1};
+    const auto required = DirectArrayRequiredWrites(backing, pair);
+    CHECK((required == MetalDepthSlices{0, 1}));
+    CHECK(DirectArrayRequiredWrites(backing, six) == six);
+    CHECK(DirectArrayRequiredWrites(backing, high) == high);
+    auto unpacked = backing;
+    unpacked.repack_11_11_10 = false;
+    CHECK(DirectArrayRequiredWrites(unpacked, pair) == pair);
+    MetalDepthContents seen;
+    seen.Initialize({1, 1});
+    CHECK(!seen.Has(required));
+    seen.Invalidate({1, 1});
+    seen.Initialize({0, 1});
+    CHECK(seen.Has(required) && !seen.Has(pair));
+    for (unsigned prim : {4u, 5u}) {
+        hdr.primitive = prim;
+        const auto slice = DirectSingleColorSlice(hdr, colors, {});
+        CHECK(slice && slice->first == 0 && slice->count == 1 && *colors[0] == backing);
+        MetalDepthContents writes, pending;
+        writes.Initialize({1, 1});
+        CHECK(!DirectColorSliceReady(*colors[0], backing, writes, pending, false));
+        writes.Initialize({0, 1});
+        CHECK(DirectColorSliceReady(*colors[0], backing, writes, pending, false));
+        CHECK(!DirectColorSliceReady(*colors[0], backing, writes, pending, true));
+        pending.Initialize({0, 1});
+        CHECK(!DirectColorSliceReady(*colors[0], backing, writes, pending, false));
+        pending.Invalidate({0, 1});
+        auto wrong = backing;
+        wrong.slices.count = 1;
+        CHECK(!DirectColorSliceReady(*colors[0], wrong, writes, pending, false));
+        auto layered = hdr;
+        layered.shaders.vs_output_control = 0x1240000;
+        CHECK(!DirectSingleColorSlice(layered, colors, {}));
+    }
+    hdr.primitive = 3;
+    CHECK(!DirectSingleColorSlice(hdr, colors, {}));
     state.color.view = (5u << 13) | 2u;
     colors[0] = ResolveMetalColorTarget(state.color);
     CHECK(DirectSingleColorSlice(state, colors, {}));
@@ -438,6 +538,36 @@ void CheckPassStats() {
     stats.Record(DirectPassStats::Blocked, state, 3, 101);
     CHECK(blocked.size() == 2 && blocked.rbegin()->first.back() == 101 && blocked.rbegin()->second == 5);
     CHECK(blocked.begin()->first.back() == 0 && blocked.begin()->second == 3);
+
+    // Many tiny passes should not hide a single large scene draw.
+    DirectPassStats scene;
+    MetalGuestDraw draw{};
+    draw.count = 30;
+    draw.state.instances = 12;
+    draw.state.color.extent = 256u | (256u << 16);
+    scene.RecordMissing(draw);
+    CHECK(scene.scene_inputs.empty());
+    draw.state.color.extent = 1920u | (1080u << 16);
+    draw.indirect_args_address = 128;
+    scene.RecordMissing(draw);
+    CHECK(scene.scene_inputs.empty());
+    draw.indirect_args_address = 0;
+    scene.RecordMissing(draw);
+    draw.count = 60;
+    scene.RecordMissing(draw);
+    CHECK(scene.scene_inputs.size() == 1 && scene.scene_inputs.begin()->second == 1080);
+
+    draw.state.color_target_mask = 15;
+    draw.state.color.base = 0x10;
+    auto& shader = draw.state.programs[static_cast<unsigned>(MetalGuestGraphicsStage::Ps)];
+    shader.words[2] = 0x2c00c1;
+    scene.RecordMissing(draw);
+    DirectPassStats::Source src{128, 5, 720, 540, 1, 1, 0, 2, 0, 0, "no-local"};
+    scene.RecordOwnerMiss(src, 2, 0x1000, true, true);
+    scene.RecordOwnerMiss(src, 2, 0x2000, true, false);
+    CHECK(scene.missing_owners.size() == 2);
+    CHECK(scene.missing_owners.rbegin()->first.prior_ps[DirectPassStats::Missing] == shader.Resources1());
+    CHECK(scene.missing_owners.begin()->first.prior_ps[DirectPassStats::Missing] == 0);
 
     // High-volume offscreen failures cannot consume the display slots.
     DirectPassStats::ScreenSource miss{{491, 5, 960, 540, 1, 1, 1, 2, 0, 0, "not-written"},
@@ -526,6 +656,51 @@ void CheckFloatFans() {
     test(0xf, 1, 1, {0x40710});
 }
 
+void CheckR32Fan() {
+    MetalGuestDraw draw{};
+    draw.count = 4;
+    draw.initiator = 2;
+    auto& s = draw.state;
+    s.primitive = 5;
+    s.instances = 1;
+    s.color_target_mask = s.shaders.color_shader_mask = 15;
+    s.color_export = 9;
+    s.color.info = s.shaders.color_info[0] = 0x40710;
+    s.color.attrib = 0x108;
+    s.shaders.color_control = 0xcc0010;
+    s.shaders.depth_shader_control = 0x10;
+    s.shaders.ps_input_addr = s.shaders.ps_input_ena = 1;
+    s.shaders.num_interp = 2;
+    s.shaders.ps_inputs[1] = 1;
+    for (auto blend : {0x25010501u, 0x25010504u}) {
+        s.shaders.blend_control[0] = blend;
+        CHECK(DirectRasterTopology(draw) && DirectVertexOutput(s));
+        CHECK(DirectAssembly(s) == direct::TriangleAssembly::Fan);
+        const auto mask = DirectColors(s);
+        CHECK(mask && mask->Count() == 1 && mask->target == 15 && !mask->float_info[0]);
+    }
+    for (unsigned i = 0; i < 13; ++i) {
+        auto bad = draw;
+        auto& b = bad.state;
+        switch (i) {
+        case 0: b.primitive = 6; break;
+        case 1: b.color_target_mask = 0xff; break;
+        case 2: b.shaders.blend_control[0] |= 1u << 30; break;
+        case 3: b.shaders.color_info[0] ^= 1; break;
+        case 4: b.shaders.ps_inputs[1] |= 0x400; break;
+        case 5: b.color.view = 1; break;
+        case 6: b.color.attrib |= 1u << 12; break;
+        case 7: b.instances = 2; break;
+        case 8: b.shaders.aa_config = 0x20c002; break;
+        case 9: bad.count = 6; break;
+        case 10: b.shaders.color_shader_mask = 1; break;
+        case 11: b.color.info = b.shaders.color_info[0] = 0x40714; break;
+        case 12: b.shaders.depth_shader_control = 0x50; break;
+        }
+        CHECK(!DirectRasterTopology(bad));
+    }
+}
+
 void CheckInactiveHtile() {
     // The guest may reset the Z and stencil registers after a pass and
     // leave DB_HTILE_* untouched. This creates no guest depth attachment.
@@ -549,13 +724,158 @@ void CheckInactiveHtile() {
     }
 }
 
+void SceneResolvePriority() {
+    MetalGuestDraw d{};
+    auto& s = d.state;
+    s.instances = 1;
+    s.color.extent = 1920u | (1080u << 16);
+    s.color.info = 0x42718;
+    s.color_target_mask = 0xff;
+    s.primitive = 4;
+    d.count = 3;
+    s.shaders.ps_input_addr = 2;
+    s.depth.control = 0x2002e0;
+    CHECK(DirectResolveDemand(d));
+    for (unsigned i = 0; i < 12; ++i) {
+        auto bad = d;
+        switch (i) {
+        case 0: bad.indices.emplace(); break;
+        case 1: bad.state.depth.control |= 1; break;
+        case 2: bad.count = 4; break;
+        case 3: bad.state.stage_enable = 1; break;
+        case 4: bad.state.instances = 2; break;
+        case 5: bad.indirect_args_address = 128; break;
+        case 6: bad.state.color.info = 0x40718; break;
+        case 7: bad.state.color_target_mask = 15; break;
+        case 8: bad.state.shaders.ps_input_addr = 0; break;
+        case 9: bad.state.color.extent = 960u | (540u << 16); break;
+        case 10: bad.state.primitive = 5; break;
+        case 11: bad.resolved_indirect = true; break;
+        }
+        CHECK(!DirectResolveDemand(bad));
+    }
+    s.primitive = 5;
+    d.count = 4;
+    s.color.info = 0x40718;
+    s.color_target_mask = 7;
+    CHECK(DirectResolveDemand(d));
+}
+
+void MaskPriority() {
+    MetalGuestDraw d{};
+    auto& s = d.state;
+    s.instances = 1;
+    s.primitive = 5;
+    d.count = 4;
+    s.color.extent = 1212u | (64u << 16);
+    s.color.info = 0x9028;
+    s.color_target_mask = 0xf;
+    s.depth.control = 0x7007e0;
+    s.shaders.blend_control[0] = 0x21000504;
+    CHECK(DirectUiMaskDemand(d) && !DirectResolveDemand(d));
+    s.primitive = 4;
+    d.count = 30;
+    CHECK(!DirectUiMaskDemand(d));
+    s.shaders.blend_control[0] = 0x65010504;
+    CHECK(DirectUiMaskDemand(d));
+    for (unsigned i = 0; i < 8; ++i) {
+        auto bad = d;
+        switch (i) {
+        case 0: bad.state.color.extent = 1024u | (1024u << 16); break;
+        case 1: bad.state.depth.control |= 2; break;
+        case 2: bad.count = 99; break;
+        case 3: bad.state.color.extent = 128u | (64u << 16); break;
+        case 4: bad.state.instances = 2; break;
+        case 5: bad.indirect_args_address = 128; break;
+        case 6: bad.state.color.info = 0x40718; break;
+        case 7: bad.state.color_target_mask = 0xff; break;
+        }
+        CHECK(!DirectUiMaskDemand(bad));
+    }
+}
+
+void SurfacePriority() {
+    MetalGuestDraw d{};
+    auto& s = d.state;
+    d.indices = MetalIndexBuffer{0x80000, 65536};
+    d.count = 32768;
+    s.stage_enable = 0x45;
+    s.primitive = 9;
+    s.instances = 1;
+    s.color.info = 0x42718;
+    s.color_target_mask = 0xff;
+    s.color.extent = 1280u | (720u << 16);
+    s.depth.control = 0x7007e7;
+    CHECK(DirectSurfaceDemand(d) && !DirectResolveDemand(d));
+    for (unsigned i = 0; i < 12; ++i) {
+        auto bad = d;
+        switch (i) {
+        case 0: bad.indices.reset(); break;
+        case 1: bad.state.depth.control &= ~2u; break;
+        case 2: bad.count -= 4; break;
+        case 3: bad.state.stage_enable = 0; break;
+        case 4: bad.state.instances = 2; break;
+        case 5: bad.indirect_args_address = 128; break;
+        case 6: bad.state.color.info = 0x40718; break;
+        case 7: bad.state.color_target_mask = 15; break;
+        case 8: bad.first_instance = 1; break;
+        case 9: bad.state.color.extent = 960u | (540u << 16); break;
+        case 10: bad.state.primitive = 4; break;
+        case 11: bad.resolved_indirect = true; break;
+        }
+        CHECK(!DirectSurfaceDemand(bad));
+    }
+    d.count = 56540;
+    s.color.extent = 1920u | (1080u << 16);
+    CHECK(DirectSurfaceDemand(d));
+}
+
+void AuxiliaryResolvePriority() {
+    MetalGuestDraw d{};
+    auto& s=d.state;
+    d.count=4;
+    s.instances=1;
+    s.primitive=5;
+    s.color.extent=480u|(540u<<16);
+    s.color.info=0x4171c;
+    s.color_target_mask=15;
+    s.shaders.ps_input_addr=2;
+    CHECK(DirectAuxiliaryResolveDemand(d) && !DirectResolveDemand(d));
+    for (unsigned i=0;i<10;++i) {
+        auto bad=d;
+        switch (i) {
+        case 0: bad.indices.emplace(); break;
+        case 1: bad.state.depth.control|=1; break;
+        case 2: bad.count=3; break;
+        case 3: bad.state.stage_enable=1; break;
+        case 4: bad.state.instances=2; break;
+        case 5: bad.indirect_args_address=128; break;
+        case 6: bad.state.color.info=0xf028; break;
+        case 7: bad.state.color_target_mask=0; break;
+        case 8: bad.state.shaders.ps_input_addr=0; break;
+        case 9: bad.state.color.extent=0; break;
+        }
+        CHECK(!DirectAuxiliaryResolveDemand(bad));
+    }
+    s.primitive=4;
+    d.count=3;
+    s.shaders.ps_input_addr=0x302;
+    CHECK(DirectAuxiliaryResolveDemand(d));
+}
+
 int main() {
+    SceneResolvePriority();
+    MaskPriority();
+    SurfacePriority();
+    AuxiliaryResolvePriority();
     CheckInactiveHtile();
     CheckFloatFans();
+    CheckR32Fan();
     CheckPolygon();
     CheckPassStats();
     CheckSingleColorSlice();
     CheckDirectColorSeed();
+    CheckDirectColorAfterDepth();
     CheckGeometryProbe();
     {
         const float rows[][4] = {{0,-1}, {0,0}, {0,1}, {0,2}, {0,3}, {0,std::numeric_limits<float>::quiet_NaN()}};
@@ -581,6 +901,12 @@ int main() {
     DirectTargetLayers unusual;
     CHECK(!unusual.Include(0, 0) && !unusual.Include(2047, 2));
     CHECK(unusual.Include(0, 3) && !unusual.Ready(true, true));
+    for (const auto len : {3u, 5u}) {
+        DirectTargetLayers depth_prefix, color_prefix;
+        CHECK(depth_prefix.Include(0, len, true) && depth_prefix.Ready(true, true));
+        CHECK(!depth_prefix.Ready(false, true) && !depth_prefix.Ready(true, false));
+        CHECK(color_prefix.Include(0, len) && !color_prefix.Ready(true, true));
+    }
     for (const auto first : {1u, 2u}) {
         DirectTargetLayers depth, color, wrong_end;
         CHECK(depth.Include(first, 4 - first, true) && depth.Ready(true, true));

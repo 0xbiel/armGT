@@ -1,3 +1,4 @@
+#include "metal_direct_columns.h"
 #include "metal_direct_buffers.h"
 #include "metal_direct_vertex_bindings.h"
 #include "metal_direct_triangle.h"
@@ -62,6 +63,40 @@ void TestDrawCapture(GuestMemoryMap& map) {
     metal::DirectPixelTrace stats;
     metal::DirectBufferBudget budget{4096, 6};
     const auto ready = [](GuestMemoryRange) { return true; };
+    for (const Word length : {4096u, 16384u}) {
+        // Many terrain draws can use the same large read-only table. A
+        // full-size scene view must pin its exact extent, not snapshot it
+        // twice per draw or relax the hazard checks on its storage.
+        ARMGT_CHECK(kPs4PageSize >= length);
+        auto block = buffer(0, length);
+        block.words[0].value = Word(base);
+        FragmentInfo test{};
+        test.outputs = 1;
+        test.uses_parameters = true;
+        test.bindings = {{block, 1}};
+        const std::array<MetalTessellationBinding, 2> args{rows[0], rows.back()};
+        const auto run = [&](metal::DirectBufferBudget& local, Word limit, bool allow) {
+            calls.clear();
+            return metal::CaptureDirectBuffers(memory, {}, test, args, local,
+                [allow, length](GuestMemoryRange r) { return allow && r.address == base && r.size == length; },
+                limit, nullptr, {}, &shared);
+        };
+        auto scene = metal::DirectBufferBudget::SceneReads();
+        scene.SelectTarget(true, true);
+        const auto copied = run(scene, 0, true);
+        ARMGT_CHECK(copied && copied->views.empty() && calls.size() == 1);
+        const auto before = scene.bytes;
+        const auto view = run(scene, length, true);
+        ARMGT_CHECK(view && view->views.size() == args.size() && calls.empty());
+        ARMGT_CHECK(view->views[0].address == base && view->views[0].size == length &&
+                    !view->slices[0].length && !view->views[1].size && view->slices[1].length);
+        ARMGT_CHECK(before - scene.bytes < length);
+        ARMGT_CHECK(!run(scene, length, false) && calls.empty());
+        scene.SelectTarget(false, true);
+        const auto main = run(scene, length, true);
+        ARMGT_CHECK(main && main->views.empty() && calls.size() == 1);
+    }
+    calls.clear();
     const auto original = metal::CaptureDirectBuffers(memory, {}, info, rows, budget, ready);
     ARMGT_CHECK(original && calls.size() == 5 && !budget.copies);
     calls.clear();
@@ -247,20 +282,66 @@ void TestFetchSnapshot(const char* file) {
     const auto fresh = trial(address+12,true);
     ARMGT_CHECK(fresh && attempts==2 && fresh->words[3]==0x2006f3ac);
     const auto start = map.RendererWriteSequence();
-    ARMGT_CHECK(metal::StableFetchDescriptor(map,start,*fresh,users));
+    ARMGT_CHECK(metal::StableRootDescriptor(map,start,*fresh,users));
     auto mixed = *fresh;
     mixed.provenance.words[2].value += 1;
-    ARMGT_CHECK(!metal::StableFetchDescriptor(map,start,mixed,users));
-    ARMGT_CHECK(!metal::StableFetchDescriptor(map,start,*fresh,std::span{users}.first(3)));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,mixed,users));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,*fresh,std::span{users}.first(3)));
     map.MarkGpuWritten(address,16);
-    ARMGT_CHECK(!metal::StableFetchDescriptor(map,start,*fresh,users));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,*fresh,users));
     map.ClearGpuWritten(address,16);
-    ARMGT_CHECK(!metal::StableFetchDescriptor(map,start,*fresh,users));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,*fresh,users));
     const auto cursor = map.RendererWriteSequence();
     for (unsigned i=0; i<33; ++i)
         ARMGT_CHECK(map.PublishDmaWrite({base,std::as_bytes(std::span{words})}));
-    ARMGT_CHECK(!metal::StableFetchDescriptor(map,cursor,*fresh,users));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,cursor,*fresh,users));
     ARMGT_CHECK(!trial(address+16,false,true,true) && issue=="mapping");
+}
+
+void TestTextureSnapshot(const char* file) {
+    GuestMemoryMap map;
+    ARMGT_CHECK(map.MapRegion(0,base,kPs4PageSize,0,3,file,false)==Status::Ok);
+    constexpr auto table = base + 1024, address = table + 160;
+    constexpr std::array<Word,8> users{0,0,0,0,0,0,Word(table),Word(table>>32)};
+    constexpr std::array<Word,8> words{Word((base+4096)>>8),10u<<20,63u|(63u<<14),0x90800facu,0,0,0,0};
+    Resource image{ResourceKind::Image,8};
+    for (Word i=0; i<8; ++i) image.words[i] = {WordSource::RootWord,40+i,6};
+    BindingReader reader;
+    reader.extent = [](auto,auto,auto,auto) { return std::optional<std::uint64_t>{256}; };
+    reader.read = [&](auto,auto,std::uint64_t addr,std::span<Word> dst) {
+        bool gpu = false;
+        ARMGT_CHECK(addr==address && dst.size()==8);
+        ARMGT_CHECK(map.ReadSubresource(addr,dst.data(),dst.size_bytes(),&gpu) && !gpu);
+        return dst.size();
+    };
+    unsigned calls{};
+    bool raced{};
+    const auto trial = [&](std::uint64_t write, bool once=false) {
+        calls = 0;
+        ARMGT_CHECK(map.PublishDmaWrite({address,std::as_bytes(std::span{words})}));
+        return metal::ReadStableImageDescriptor(map,true,nullptr,[&]() -> std::optional<ResolvedResource> {
+            const auto one = ResolveBinding(image,users,reader);
+            ARMGT_CHECK(one);
+            if (++calls==1 || !once) {
+                const Word update=7;
+                ARMGT_CHECK(map.PublishDmaWrite({write,std::as_bytes(std::span{&update,1})}));
+            }
+            return one.resources.at(0);
+        },&raced,users);
+    };
+    ARMGT_CHECK(trial(address-4) && !raced && calls==1);
+    ARMGT_CHECK(trial(address+32) && !raced && calls==1);
+    ARMGT_CHECK(!trial(address) && raced && calls==2);
+    ARMGT_CHECK(!trial(address+28) && raced && calls==2);
+    const auto fresh = trial(address+28,true);
+    ARMGT_CHECK(fresh && !raced && calls==2 && fresh->words[7]==7);
+    const auto start = map.RendererWriteSequence();
+    auto mixed = *fresh;
+    mixed.provenance.words[2].value += 1;
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,mixed,users));
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,*fresh,std::span{users}.first(7)));
+    map.MarkGpuWritten(address,32);
+    ARMGT_CHECK(!metal::StableRootDescriptor(map,start,*fresh,users));
 }
 
 void TestImageSnapshot(const char* file) {
@@ -335,6 +416,72 @@ void TestEmptyReflection() {
     ARMGT_CHECK(!metal::CanDropDirectFragmentInfo(info));
     info.bindings.clear();
     ARMGT_CHECK(metal::CanDropDirectFragmentInfo(info));
+}
+
+void TestLargeNativeTriangle() {
+    constexpr unsigned count = 159222;
+    constexpr auto bytes = count * sizeof(Word);
+    constexpr auto vertices = base + (1u << 20);
+    GuestMemoryMap map;
+    auto path = (std::filesystem::temp_directory_path() / "armgt_triangle_XXXXXX").string();
+    const auto fd = ::mkstemp(path.data());
+    ARMGT_CHECK(fd >= 0 && !::ftruncate(fd, 2u << 20));
+    ARMGT_CHECK(map.MapRegion(1, base, 2u << 20, 0, 3, path.c_str(), false) == Status::Ok);
+    ARMGT_CHECK(!::close(fd) && !::unlink(path.c_str()));
+
+    constexpr triangle::Link link{2, 4, {22, 23, 32}};
+    constexpr std::array<Word, 4> words{
+        Word(vertices), Word(vertices >> 32) | (32u << 16), 4, triangle::IdentityUS8x4};
+    BindingPlan native;
+    auto& v = native.resources.emplace_back();
+    v.provenance = Resource{ResourceKind::Buffer, 4};
+    v.provenance.formatted = true;
+    for (unsigned j = 0; j < 4; ++j) {
+        v.provenance.words[j] = {WordSource::RootWord, 4+j, 2};
+        v.words[j] = words[j];
+    }
+    v.slot = 7;
+    v.word_count = 4;
+    v.buffer = DecodeBuffer(words);
+    ARMGT_CHECK(v.buffer);
+    v.byte_length = v.buffer->byte_length;
+    v.address = v.buffer->address;
+    std::array<MetalTessellationBinding,1> rows{{{Kind::StorageBuffer, 0, 0, 7, {}, 1}}};
+    MetalGuestDraw guest{};
+    guest.state.primitive = 4;
+    guest.state.index_type = 1;
+    guest.count = count;
+    guest.indices = MetalIndexBuffer{base, count};
+    guest.state.programs[static_cast<unsigned>(MetalGuestGraphicsStage::Vs)].words[3] = 4u << 1;
+    unsigned reads = 0;
+    MetalShaderInputMemory memory{map, [&](std::uint64_t a, std::span<std::byte> out) {
+        ++reads;
+        return map.ReadSubresource(a, out.data(), out.size(), nullptr);
+    }, 7, map.RendererWriteSequence()};
+    std::vector<std::byte> slab(bytes+16);
+    auto grab = [&](std::size_t available, bool allow = true) {
+        metal::DirectBufferBudget budget{available, 1};
+        auto result = metal::CaptureDirectTriangle(memory, guest, link, {}, rows, 24, budget,
+            [&](GuestMemoryRange r) { return allow && r.address == base && r.size == bytes; },
+            [&](std::size_t n) { ARMGT_CHECK(n == bytes); return std::span<std::byte>(slab); }, &native);
+        if (result) ARMGT_CHECK(!budget.copies && budget.bytes == available-bytes);
+        return result;
+    };
+    ARMGT_CHECK(!grab(bytes-1) && !grab(bytes, false) && !reads);
+    map.MarkGpuWritten(base+bytes-4, 4);
+    ARMGT_CHECK(!grab(bytes) && !reads);
+    map.ClearGpuWritten(base+bytes-4, 4);
+    Word last = 3;
+    ARMGT_CHECK(map.WriteDirect(base + bytes - 4, &last, 4));
+    auto result = grab(bytes);
+    ARMGT_CHECK(result && reads == 1 && result->draw.index_offset == 16);
+    last = 4;
+    ARMGT_CHECK(map.WriteDirect(base + bytes - 4, &last, 4));
+    const auto p = result->Prepare(0, 128, 128);
+    ARMGT_CHECK(p && p->first == 4 && p->index_size == 4);
+    ARMGT_CHECK(triangle::VertexIndex(*p, result->draw.index_snapshot, count-1) == 3);
+    result = grab(bytes);
+    ARMGT_CHECK(result && reads == 2 && !result->Prepare(0, 128, 128));
 }
 
 void TestTriangle(GuestMemoryMap& map, const MetalShaderInputMemory& memory) {
@@ -465,6 +612,85 @@ void TestTriangle(GuestMemoryMap& map, const MetalShaderInputMemory& memory) {
 } // namespace
 
 int main() {
+    for (unsigned mode : {0,1,2}) {
+        // Two unaligned overlapping views in reverse order, one disjoint.
+        std::array<Word,9> dst{};
+        metal::DirectSurfaceColumns cols(dst);
+        ARMGT_CHECK(cols.Add({base+5,36,12,3},0,3,1,4));
+        ARMGT_CHECK(cols.Add({base,36,12,3},0,3,0,1,1));
+        ARMGT_CHECK(cols.Add({base+80,36,12,3},0,3,2,4));
+        ARMGT_CHECK(!cols.Add({base,24,12,3},0,3,0,1));
+        ARMGT_CHECK(!cols.Add({base,36,12,3},0,3,2,5));
+        ARMGT_CHECK(!cols.Add({base,36,12,3},0,3,0,4,9));
+        ARMGT_CHECK(!cols.Add({(1ull<<40)-24,36,12,3},0,3,0,1));
+        auto budget = metal::DirectBufferBudget::SceneReads();
+        const auto initial = budget;
+        const bool ok = cols.Gather([&](auto a,auto size) {
+            if (mode == 2 && a == base+5) return false; // original view hazard
+            return mode != 1 || size <= 28; // union crosses mapping boundary
+        }, [&](auto a,std::span<std::byte> bytes) {
+            if (!budget.Take(bytes.size())) return false;
+            for (auto& b : bytes) b = std::byte(a++-base);
+            return true;
+        });
+        if (mode == 2) {
+            ARMGT_CHECK(!ok && budget.bytes == initial.bytes);
+            continue;
+        }
+        ARMGT_CHECK(ok && initial.bytes-budget.bytes == (mode ? 81 : 60));
+        ARMGT_CHECK(initial.copies-budget.copies == (mode ? 3 : 2));
+        for (unsigned i=0;i<3;++i) {
+            ARMGT_CHECK(dst[3*i] == 1+12*i);
+            ARMGT_CHECK(dst[3*i+1] == 0x08070605u + 0x0c0c0c0cu*i);
+            ARMGT_CHECK(dst[3*i+2] == 0x53525150u + 0x0c0c0c0cu*i);
+        }
+    }
+    // A nested draw cannot alias the outer snapshot. When the outer draw
+    // releases it, reuse the allocation but never the old descriptor bytes.
+    {
+        const std::byte* storage{};
+        {
+            metal::DirectBufferUpload outer;
+            outer.bytes.resize(4096, std::byte{0xfb});
+            storage = outer.bytes.data();
+            {
+                metal::DirectBufferUpload nested;
+                nested.bytes.resize(128, std::byte{0xb7});
+                ARMGT_CHECK(nested.bytes.data() != storage);
+                ARMGT_CHECK(outer.bytes[127] == std::byte{0xfb});
+            }
+        }
+        metal::DirectBufferUpload next;
+        next.bytes.resize(4096);
+        ARMGT_CHECK(next.bytes.data() == storage);
+        ARMGT_CHECK(std::ranges::all_of(next.bytes, [](std::byte value) { return value == std::byte{0}; }));
+    }
+    {
+        auto b = metal::DirectBufferBudget::SceneReads();
+        b.SelectTarget(true,true);
+        metal::DirectSurfaceBudget first{b};
+        const auto copies = b.copies;
+        ARMGT_CHECK(first.Read(16) && first.Allocate(4096));
+        ARMGT_CHECK(first.Read(3072) && first.Read(2048));
+        ARMGT_CHECK(!first.prepaid && b.bytes == (48u<<20)-5136 && b.copies == copies-4);
+        metal::DirectSurfaceBudget second{b};
+        ARMGT_CHECK(!second.Allocate(b.patch_bytes+1) && second.Allocate(b.patch_bytes));
+        ARMGT_CHECK(second.Read(second.prepaid) && !second.Read(1));
+        ARMGT_CHECK(b.offscreen_bytes == (32u<<20) && b.Take(31u<<20));
+        b.SelectTarget(false,true);
+        ARMGT_CHECK(b.Take(3u<<20) && !b.Take(1));
+    }
+    using Work = metal::DirectQuadWorkspace;
+    for (std::size_t stride : {656u,704u,768u,832u,896u}) {
+        for (std::size_t count : {1u,2827u,4096u}) {
+            ARMGT_CHECK(Work::Fits(count, stride));
+            ARMGT_CHECK(count * stride <= Work::kFactorOffset);
+            ARMGT_CHECK(Work::kFactorOffset + count * 12 <= Work::kCapacity);
+        }
+    }
+    ARMGT_CHECK(!Work::Fits(0, 704) && !Work::Fits(4097, 704));
+    ARMGT_CHECK(!Work::Fits(1, 0) && !Work::Fits(1, 897) && !Work::Fits(1, 701));
+    ARMGT_CHECK(!Work::Fits(SIZE_MAX, SIZE_MAX) && !Work::Fits(4096, SIZE_MAX));
     TestEmptyReflection();
     {
         // A burst of probe draws must not crowd out the scene or final UI.
@@ -482,9 +708,52 @@ int main() {
             };
             fill(bytes ? 6144 : 22528);
             budget.SelectTarget(true, true);
-            fill(bytes ? 1536 : 6144);
+            fill(bytes ? 5600 : 6016);
+            budget.SelectTarget(true, false, true);
+            ARMGT_CHECK(!budget.Take(n));
+            budget.SelectTarget(true, true, true);
+            fill(bytes ? 32 : 128);
             budget.SelectTarget(false, true);
             fill(bytes ? 512 : 4096);
+        }
+        // A full-size scene can consume all regular offscreen uploads.
+        // Small HDR passes can then still feed the final full-size resolve,
+        // but cannot consume its last 64 KiB / 64 copies or the UI reserve.
+        for (bool bytes : {false,true}) {
+            auto b=metal::DirectBufferBudget::SceneReads();
+            if (bytes) b.offscreen_bytes=128u<<10;
+            else b.offscreen_copies=128;
+            b.SelectTarget(true,false);
+            ARMGT_CHECK(!b.Take(1));
+            b.SelectTarget(true,false,false,true);
+            for (unsigned i=0;i<64;++i) ARMGT_CHECK(b.Take(1024));
+            ARMGT_CHECK(!b.Take(1));
+            b.SelectTarget(true,true,true);
+            for (unsigned i=0;i<64;++i) ARMGT_CHECK(b.Take(1024));
+            ARMGT_CHECK(!b.Take(1));
+            b.SelectTarget(false,true);
+            ARMGT_CHECK(b.Take(1024));
+        }
+        // The pause mask still fits after scene and resolve exhaustion.
+        // Re-selecting it cannot renew its allowance, and no display work
+        // can exceed the existing per-frame cap.
+        for (const auto n : {256u, 1024u}) {
+            auto b = metal::DirectBufferBudget::SceneReads();
+            b.SelectTarget(true, false, false, false, true);
+            ARMGT_CHECK(b.Take(128) && b.mask_copies == 128 && b.mask_bytes == 65536);
+            b.SelectTarget(true, true, true);
+            ARMGT_CHECK(b.Take(b.offscreen_bytes));
+            const auto before = b;
+            const auto count = std::min(128u,65536u/n);
+            for (unsigned i = 0; i < count; ++i) {
+                b.SelectTarget(true, false, false, false, true);
+                ARMGT_CHECK(b.Take(n));
+            }
+            ARMGT_CHECK(!b.Take(1) && b.bytes == before.bytes - count*n && b.copies == before.copies - count);
+            b.SelectTarget(true, false);
+            ARMGT_CHECK(!b.Take(1));
+            b.SelectTarget(false, true);
+            ARMGT_CHECK(b.Take(b.bytes) && !b.Take(1));
         }
         auto legacy = metal::DirectBufferBudget::SmallReads();
         legacy.SelectTarget(true, false);
@@ -525,6 +794,7 @@ int main() {
     };
     TestInlineImageSnapshot(file.c_str());
     TestFetchSnapshot(file.c_str());
+    TestTextureSnapshot(file.c_str());
     TestImageSnapshot(file.c_str());
     attach(0, base);
     TestDrawCapture(map);
@@ -648,16 +918,27 @@ int main() {
     {
         // The explicit root and embedded buffer descriptor must share a
         // single immutable read even when the root comes last in reflection.
+        const auto shape = metal::DirectPixelShapeProof::Build(info, rows);
+        ARMGT_CHECK(shape.Matches(info, rows) && shape.RootExtent(0) == 16 && !shape.RootExtent(2));
+        const auto unrelated = info;
+        auto unrelated_rows = rows;
+        unrelated_rows[1].writable = true;
+        ARMGT_CHECK(!shape.Matches(unrelated, rows) && !shape.Matches(info, unrelated_rows));
+        ARMGT_CHECK(!metal::DirectPixelShapeProof::Build(info, unrelated_rows).Matches(info, unrelated_rows));
         unsigned reads = 0;
-        const auto merged = [&](std::size_t copies = 3) {
+        const auto merged = [&](std::size_t copies = 3, bool trusted = true) {
             metal::DirectBufferBudget budget{4096, copies};
             return metal::CaptureDirectBuffers(memory, ps, info, rows, budget,
                 [&](GuestMemoryRange range) {
                     if (range.address == base) { ++reads; ARMGT_CHECK(range.size == 16); }
                     return allow;
-                }, 0, nullptr, {.batch_adjacent_words = true});
+                }, 0, nullptr, {.batch_adjacent_words = true}, nullptr, nullptr, trusted ? &shape : nullptr);
         };
+        const auto legacy = merged(3, false);
+        ARMGT_CHECK(legacy && reads == 1);
+        reads = 0;
         const auto together = merged();
+        ARMGT_CHECK(together && together->bytes == legacy->bytes);
         ARMGT_CHECK(together && reads == 1 && Read<Word>(*together, 2) == Word(data) &&
                     Read<Word>(*together, 0) == 10 && Read<Parameters>(*together, 1).bytes[7] == 16);
         ARMGT_CHECK(!merged(2));
@@ -717,6 +998,7 @@ int main() {
     const auto zero = capture();
     ARMGT_CHECK(zero && Read<Word>(*zero, 0) == 0 && !Read<Parameters>(*zero, 1).bytes[7]);
     TestTriangle(map, memory);
+    TestLargeNativeTriangle();
     attach(1, base + 4 * kPs4PageSize);
     ARMGT_CHECK(!capture());
     ::unlink(file.c_str());

@@ -9,6 +9,9 @@ using I = std::int32_t;
 inline constexpr U IdentityUS8x4 = 0x20052facu;
 inline constexpr U SingleUS8 = 0x2000a204u;
 inline constexpr U Absent = 128;
+// P0-only reads share PARAM components with normal interpolants. The paired
+// native VS can export one extra flat copy in an otherwise unused location.
+inline constexpr U FirstVertexSlot = 31;
 inline constexpr U IndexSlot = 28, VertexSlot = 29, ParamsSlot = 30;
 
 // This is a shader interface, never a draw or buffer snapshot. Construct

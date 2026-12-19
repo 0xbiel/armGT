@@ -66,6 +66,24 @@ void RejectAt(U pos, U word) {
     Reject(code);
 }
 
+void InPlaceFlag() {
+    // The destination may be the status register itself. After AND 1
+    // this register contains only the defined low fault bit.
+    auto code=Shader();
+    code[7]=(27u<<25) | (6u<<17) | (6u<<9) | 129u;
+    code[8]=0x7c000000u | (197u<<17) | (6u<<9) | 128u;
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    auto broken=code;
+    broken[7]=(code[7]&~511u)|130u;
+    Reject(broken);
+    broken=code;
+    broken[14]=Export(8,9,5,9);
+    Reject(broken);
+    broken=code;
+    broken[8]^=1u<<9;
+    Reject(broken);
+}
+
 void InactiveFeedback() {
     auto code = Shader();
     code[10] = Choose(V(5),242); // exactly +1.0 on a fault
@@ -102,6 +120,93 @@ void InactiveFeedback() {
     }
 }
 
+void ScheduledDepth() {
+    // The guest scheduler can fill the image latency with independent
+    // ALU operations. The waited status may still only select its fallback.
+    auto code=Shader();
+    code.insert(code.begin()+6,{Mov(1,128),Mov(2,V(1))});
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    auto bad=code;
+    bad[6]=Mov(1,V(5));
+    Reject(bad);
+    bad=code;
+    bad[7]=Mov(6,128);
+    Reject(bad);
+    bad=code;
+    bad[6]=Pair(4,126,16);
+    Reject(bad);
+    bad=code;
+    bad[8]|=1u;
+    Reject(bad);
+    bad=code;
+    bad.insert(bad.begin()+3,0xbf880004u);
+    Reject(bad);
+    auto inactive=State();
+    inactive.resolve_image=[](const Resource&,bool,bool) {
+        return ImageView{ImageKind::D2,ImageScalar::Depth,false,false,false,InactiveImage::EmptyDescriptor};
+    };
+    Reject(code,inactive); // 0.5 is still not the verified inactive fallback.
+    code[12]=Choose(V(5),242);
+    assert(CompileFragment(code,inactive) && air::Build(code,inactive));
+
+    // Both arms of the inner EXECZ branch must restore the mask known to
+    // cover the original sample before its registers can be overwritten.
+    code=Shader();
+    code.insert(code.begin()+3,{Pair(36,16,126),0xbf880008u});
+    code.insert(code.begin()+13,{Pair(4,126,16),Pair(36,18,106),0xbf880001u,
+                                Mov(1,128),Pair(4,126,18),Mov(5,128),Mov(6,128)});
+    code[23]=Export(8,9,5,6);
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    bad=code;
+    bad[15]=0xbf880002u;
+    Reject(bad); // taken edge skips the restore
+    bad=code;
+    bad[16]=Pair(4,18,128);
+    Reject(bad); // saved mask clobbered in one arm
+    bad=code;
+    bad[16]=Mov(1,V(5));
+    Reject(bad);
+    bad=code;
+    bad[17]=Pair(4,126,20);
+    Reject(bad);
+    // VCC can also hold the saved EXEC. The branch can join just before
+    // an unrelated scalar move that is common to both paths.
+    code[14]=Pair(36,106,106);
+    code[17]=Pair(4,126,106);
+    code.insert(code.begin()+17,Pair(3,10,128));
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    code[17]=Pair(3,107,128);
+    Reject(code);
+}
+
+void BranchProof() {
+    // Both arms still carry the untrusted words to a common overwrite.
+    auto code = Shader();
+    code.insert(code.begin()+3, {Pair(36,16,126),0xbf880008u});
+    code.insert(code.begin()+13, {Pair(4,126,16),0xbf870001u,
+                                Mov(1,128),Mov(5,128),Mov(6,128)});
+    code[21] = Export(8,9,5,6);
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    auto bad = code;
+    bad[14] = 0xbf870002u;
+    Reject(bad); // taken branch bypasses the data overwrite
+    bad = code;
+    bad[15] = Pair(4,126,20);
+    Reject(bad); // just one arm loses coverage
+    bad = code;
+    bad.insert(bad.begin()+8,Pair(4,16,128));
+    ++bad[4];
+    Reject(bad); // the scheduled scalar clobbers the saved mask before WAITCNT
+
+    // A scalar loop cannot change which lanes reach the overwrites.
+    code.erase(code.begin()+14, code.begin()+16);
+    code.insert(code.begin()+14, {Pair(3,20,130),0x81148114u,0xbf85fffeu});
+    assert(CompileFragment(code,State()) && air::Build(code,State()));
+    code.insert(code.begin()+15, Mov(8,V(6)));
+    code[17] = 0xbf85fffdu;
+    Reject(code); // status consumed by the body
+}
+
 void MaskProof() {
     auto code = Shader();
     // Restrict EXEC and skip the sample on inactive lanes. A subsequent
@@ -136,6 +241,7 @@ int main(int argc, char** argv) {
     if (!msl) std::fprintf(stderr,"sample failed %u at %u %s\n",
                            U(msl.failure),msl.error_pc,msl.reason.c_str());
     assert(msl && msl.msl.find(".sparse_sample_compare(") != std::string::npos);
+    assert(msl.msl.find(", level(0.0f))") != std::string::npos);
     assert(msl.msl.find("uint(!tap.resident())") != std::string::npos);
     const auto mod = air::Build(code,state);
     assert(mod && mod.ir.find("air.sample_compare_depth_2d.f32") != std::string::npos);
@@ -158,6 +264,9 @@ int main(int argc, char** argv) {
     RejectAt(14,Export(8,9,5,9));                 // later use of failed data
     RejectAt(14,Export(8,9,6,9));                 // later use of upper status bits
     MaskProof();
+    BranchProof();
+    ScheduledDepth();
+    InPlaceFlag();
     InactiveFeedback();
     if (argc == 2) {
         const std::string prefix = argv[1];

@@ -20,6 +20,7 @@ class MetalPassProbe {
     std::shared_ptr<FILE> payload;
     NSUInteger next_offset = 0;
     unsigned pass = 0;
+    bool frame_png_saved = false;
     std::set<std::size_t> programs;
     id<MTLLibrary> library = nil;
     NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* pipelines = nil;
@@ -27,7 +28,9 @@ class MetalPassProbe {
     void Image(id<MTLCommandBuffer> commands, id<MTLTexture> tex, unsigned slice, const char* role,
                unsigned slot, std::uint64_t guest) {
         if (!tex || next_offset >= 64u * 1024u * 1024u) return;
-        const bool depth = tex.pixelFormat == MTLPixelFormatDepth32Float || tex.pixelFormat == MTLPixelFormatDepth16Unorm;
+        const bool depth = tex.pixelFormat == MTLPixelFormatDepth32Float ||
+                           tex.pixelFormat == MTLPixelFormatDepth16Unorm ||
+                           tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
         NSString* name = nil;
         switch (tex.textureType) {
         case MTLTextureType2D: name = depth ? @"dep2" : @"col2"; break;
@@ -123,30 +126,80 @@ PROBE(depM,depth2d_ms,img.read(uv,0))
         return p;
     }
 
+    const std::filesystem::path& Root() const { return root; }
+    unsigned Passes() const { return pass; }
+    bool FramePngSaved() const { return frame_png_saved; }
+    void MarkFramePngSaved() { frame_png_saved = true; }
+
+    void RecordSkipped(const MetalGuestDraw& draw, std::size_t draw_count, const char* kind,
+                       unsigned site, std::string_view reason,
+                       const MetalVerifiedShaderStage* vs_stage = nullptr,
+                       const MetalVerifiedShaderStage* ps_stage = nullptr) {
+        if (!index || ++pass > 8192) return;
+        const auto& state = draw.state;
+        const auto vs = state.Program(MetalGuestGraphicsStage::Vs).Address();
+        const auto ps_addr = state.Program(MetalGuestGraphicsStage::Ps).Address();
+        const auto ps_hash = ps_stage && ps_stage->program.orb_hash ? *ps_stage->program.orb_hash : ps_addr;
+        const auto vs_hash = vs_stage && vs_stage->program.orb_hash ? *vs_stage->program.orb_hash : vs;
+        const auto vsw = vs_stage ? vs_stage->program.gcn.Get().size() : 0u;
+        const auto psw = ps_stage ? ps_stage->program.gcn.Get().size() : 0u;
+        std::fprintf(index.get(),
+            "skip %u %llx %llx %llx %u n=%zu %x %x %x %x kind=%s site=%u vsh=%llx vsw=%zu psw=%zu "
+            "cb=%x cm=%x/%x ce=%x prim=%u st=%x reason=%.*s",
+            pass, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps_addr),
+            static_cast<unsigned long long>(ps_hash), draw.count, draw_count,
+            state.depth.control, state.depth.render_control, state.shaders.color_control,
+            state.shaders.blend_control[0], kind ? kind : "skip", site,
+            static_cast<unsigned long long>(vs_hash), vsw, psw,
+            state.color.info, state.color_target_mask, state.shaders.color_shader_mask,
+            state.color_export, state.primitive, state.stage_enable,
+            static_cast<int>(reason.size()), reason.data());
+        if (state.primitive == 9) {
+            const auto& ls = state.Program(MetalGuestGraphicsStage::Ls);
+            const auto& hs = state.Program(MetalGuestGraphicsStage::Hs);
+            const auto& ds = state.Program(MetalGuestGraphicsStage::Vs);
+            std::fprintf(index.get(),
+                " lshs=%x tc=%x ls=%x/%x hs=%x/%x ds=%x/%x hs6=%x idx=%u itype=%u fidx=%u ioff=%u init=%x cap=%u rst=%u inst=%u",
+                state.ls_hs_config, state.tess_config, ls.Resources1(), ls.Resources2(),
+                hs.Resources1(), hs.Resources2(), ds.Resources1(), ds.Resources2(), hs.UserData()[6],
+                unsigned(draw.ExplicitlyIndexed()), state.index_type,
+                draw.indices ? draw.indices->first_index : 0u, state.index_offset,
+                draw.initiator, draw.indices ? draw.indices->capacity : 0u,
+                state.primitive_restart, state.instances);
+        }
+        std::fputc('\n', index.get());
+        std::fflush(index.get());
+    }
+
     void Record(id<MTLCommandBuffer> commands, const MetalGuestDraw& draw, const MetalRasterTarget& target,
                 const MetalVerifiedShaderStage* ps, std::span<const MetalTessellationResource> resources,
-                const char* kind = "raster", const MetalVerifiedShaderStage* vs_stage = nullptr) {
-        if (++pass > 4096) return;
+                const char* kind = "raster", const MetalVerifiedShaderStage* vs_stage = nullptr,
+                std::size_t draw_count = 1) {
+        if (++pass > 8192) return;
         const auto& state = draw.state;
         const auto vs = state.Program(MetalGuestGraphicsStage::Vs).Address();
         const auto ps_addr = state.Program(MetalGuestGraphicsStage::Ps).Address();
         const auto hash = ps && ps->program.orb_hash ? *ps->program.orb_hash : ps_addr;
         const auto vs_hash = vs_stage && vs_stage->program.orb_hash ? *vs_stage->program.orb_hash : vs;
-        std::fprintf(index.get(),"draw %u %llx %llx %llx %u %x %x %x %x kind=%s vsh=%llx poly=%x clip=%x dro=%x prim=%u po=%.4g/%.4g/%.4g/%.4g/%.4g\n",
+        const auto vsw = vs_stage ? vs_stage->program.gcn.Get().size() : 0u;
+        const auto psw = ps ? ps->program.gcn.Get().size() : 0u;
+        std::fprintf(index.get(),"draw %u %llx %llx %llx %u %x %x %x %x kind=%s vsh=%llx poly=%x clip=%x dro=%x prim=%u po=%.4g/%.4g/%.4g/%.4g/%.4g n=%zu vsw=%zu psw=%zu cb=%x cm=%x/%x ce=%x\n",
             pass,vs,ps_addr,hash,draw.count,
             state.depth.control,state.depth.render_control,state.shaders.color_control,state.shaders.blend_control[0],
             kind, static_cast<unsigned long long>(vs_hash), state.polygon_control, state.shaders.clipper_control,
             state.depth_render_override, state.primitive,
             state.poly_offset.front_offset, state.poly_offset.front_scale,
-            state.poly_offset.back_offset, state.poly_offset.back_scale, state.poly_offset.clamp);
+            state.poly_offset.back_offset, state.poly_offset.back_scale, state.poly_offset.clamp,
+            draw_count, vsw, psw, state.color.info, state.color_target_mask,
+            state.shaders.color_shader_mask, state.color_export);
         const bool new_shader = ps && programs.insert(hash).second;
-        if (new_shader) {
+        if (new_shader && !ps->program.spirv.empty()) {
             if (auto* file = std::fopen((root/(std::to_string(hash)+".spv")).c_str(),"wb")) {
                 std::fwrite(ps->program.spirv.data(),4,ps->program.spirv.size(),file);
                 std::fclose(file);
             }
         }
-        if (vs_stage && programs.insert(vs_hash ^ 0x56535653ull).second) {
+        if (vs_stage && programs.insert(vs_hash ^ 0x56535653ull).second && !vs_stage->program.spirv.empty()) {
             if (auto* file = std::fopen((root/("vs_"+std::to_string(vs_hash)+".spv")).c_str(),"wb")) {
                 std::fwrite(vs_stage->program.spirv.data(),4,vs_stage->program.spirv.size(),file);
                 std::fclose(file);
@@ -221,10 +274,10 @@ PROBE(depM,depth2d_ms,img.read(uv,0))
                        const MetalShaderStageInputs& inputs, const MetalShaderStageLayout& layout,
                        std::span<const MetalTessellationResource> resources,
                        const MetalVerifiedShaderStage* cs) {
-        if (++pass > 4096) return;
+        if (++pass > 8192) return;
         std::fprintf(index.get(), "cs %u %llx %llx %ux%ux%u %ux%ux%u\n", pass, shader_addr, hash,
                      dims[0], dims[1], dims[2], wg[0], wg[1], wg[2]);
-        if (cs && programs.insert(hash ^ 0xc5c5c5c5ull).second) {
+        if (cs && programs.insert(hash ^ 0xc5c5c5c5ull).second && !cs->program.spirv.empty()) {
             if (auto* file = std::fopen((root / ("cs_" + std::to_string(hash) + ".spv")).c_str(), "wb")) {
                 std::fwrite(cs->program.spirv.data(), 4, cs->program.spirv.size(), file);
                 std::fclose(file);

@@ -13,8 +13,6 @@ struct MetalGuestGraphicsProgram;
 
 [[nodiscard]] bool MatchMetalDirectImages(const direct::FragmentInfo&, const MetalShaderInputMemory&,
                                          const MetalGuestGraphicsProgram&);
-[[nodiscard]] bool MatchMetalDirectVertex(const direct::air::VertexEntry&, const MetalShaderInputMemory&,
-                                         const MetalGuestGraphicsProgram&);
 
 namespace metal {
 inline bool DirectRawAddressEnabled() {
@@ -64,6 +62,9 @@ struct MetalDirectFunctions {
 // No cache, dispatch, or draw work. Returns an empty pair on any failure.
 [[nodiscard]] MetalDirectFunctions TryMetalDirectCombined(id<MTLDevice> device,
     const MetalDirectAir& vertex, const MetalDirectAir& fragment, std::size_t max_library_bytes);
+
+[[nodiscard]] id<MTLFunction> LoadMetalDirectQuadKernel(id<MTLDevice> device,
+    const MetalDirectAir& air, std::string& error);
 
 // Assemble and load on a background pipeline worker only.
 [[nodiscard]] id<MTLFunction> LoadMetalDirectFunction(id<MTLDevice> device,

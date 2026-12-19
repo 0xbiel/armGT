@@ -6,6 +6,8 @@
 #include "metal_protected_pages.h"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <chrono>
 #include <functional>
 #include <list>
@@ -57,7 +59,8 @@ public:
     // target hazards. Borrow only until the next cache mutation.
     bool PeekCompleteGraphics(id<MTLDevice> device, const GuestMemoryMap& memory,
                               const MetalGuestTexture& image,
-                              __unsafe_unretained id<MTLTexture>& out) const;
+                              __unsafe_unretained id<MTLTexture>& out,
+                              bool* out_write_watched = nullptr) const;
     id<MTLTexture> ResolveGraphics(const GraphicsTicket& ticket, const GuestMemoryMap& memory);
     // Fast unretained variant when the caller already ran SyncRendererWrites(memory) in this stage.
     bool ResolveGraphicsSynced(const GraphicsTicket& ticket, __unsafe_unretained id<MTLTexture>& out) const noexcept;
@@ -91,6 +94,10 @@ public:
     void AdvanceComputeEpoch() noexcept { ++epoch_; }
     std::uint64_t Epoch() const noexcept { return epoch_; }
     std::uint64_t GfxEpoch() const noexcept { return gfx_epoch_; }
+    std::uint64_t StateGeneration() const noexcept { return state_gen_; }
+    std::uint64_t BulkClearGeneration() const noexcept { return bulk_clear_gen_; }
+    using EntryInvalidateFn = std::function<void(const void*)>;
+    void SetEntryInvalidateCallback(EntryInvalidateFn fn) { on_entry_invalidate_ = std::move(fn); }
     void Clear();
     // Graphics batches borrow pointers. A texture that bypasses or leaves
     // the cache still needs an owner until the batch has been encoded.
@@ -229,6 +236,9 @@ private:
     std::uint64_t gfx_epoch_ = 1;
     const GuestMemoryMap* write_log_owner_ = nullptr;
     std::uint64_t write_log_cursor_ = 0;
+    std::uint64_t state_gen_ = 1;
+    std::uint64_t bulk_clear_gen_ = 1;
+    EntryInvalidateFn on_entry_invalidate_;
     std::vector<GuestMemoryRange> write_log_scratch_;
     std::uint64_t hits_ = 0;
     std::uint64_t misses_ = 0;
@@ -266,6 +276,20 @@ struct MetalGuestTexturePatchSlice {
     MetalGuestTextureSliceSource source{};
 };
 
+// Read a tracked, tiled 256-square D32 slice after its graphics-queue writer.
+bool EncodeDirectShadowSlice(id<MTLCommandBuffer>, id<MTLBuffer>, NSUInteger offset, id<MTLTexture>, unsigned slice);
+
+// A single immutable, read-only atlas. Only CPU planes whose entire guest
+// representation still matches can be inherited. GPU planes are always refreshed.
+struct MetalMixedCpuTemplate {
+    MetalGuestTexture image{};
+    id<MTLTexture> texture = nil;
+    std::shared_ptr<std::atomic<MTLCommandBufferStatus>> status;
+    std::vector<std::uint32_t> offsets;
+    std::vector<std::byte> bytes;
+    unsigned reused = 0;
+};
+
 // Sources are indexed by mip * layer count + layer. A nil texture uses CPU guest memory.
 id<MTLTexture> UploadMixedGuestTexture(id<MTLCommandBuffer> commands, const GuestMemoryMap& memory,
                                             const MetalGuestTexture& image,
@@ -273,7 +297,8 @@ id<MTLTexture> UploadMixedGuestTexture(id<MTLCommandBuffer> commands, const Gues
                                             std::size_t& remaining_bytes, std::string& error,
                                             bool exact_ownership = false, std::uint32_t level_mask = ~0u,
                                             MTLTextureUsage usage = MTLTextureUsageShaderRead,
-                                            std::optional<MetalGuestTextureLayers> layers = {});
+                                            std::optional<MetalGuestTextureLayers> layers = {},
+                                            MetalMixedCpuTemplate* cpu_template = nullptr);
 
 // Clones `base` into `recycled_dst` (or a new texture matching `base`) and applies only `patches`
 // in GPU stream order using a single Metal blit encoder (GPU slice copies + staging buffer copies

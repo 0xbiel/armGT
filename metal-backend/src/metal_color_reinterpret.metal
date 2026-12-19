@@ -30,6 +30,7 @@ struct ColorReinterpretDetile {
     ColorReinterpretLayout layout;
     unsigned row_words;
     unsigned repack;
+    unsigned rgba16;
 };
 
 } // namespace armgt
@@ -51,7 +52,7 @@ static uint guest_texel_offset(uint2 xy, armgt::ColorReinterpretLayout layout) {
     }
 
     // Liverpool Thin2D distributes two 16-bit microtile rows per bank.
-    constexpr uint bank_height = 4 / Bytes;
+    constexpr uint bank_height = Bytes >= 4 ? 1 : 4 / Bytes;
     const uint macro = (y / (64 * bank_height)) * (layout.pitch / 128) + x / 128;
     const uint row = (y / 8) % bank_height;
     const uint offset = ((macro * bank_height + row) * 64 + morton) * Bytes;
@@ -101,6 +102,14 @@ kernel void armgt_color_reinterpret_detile(
     device uint* linear [[buffer(1)]],
     constant armgt::ColorReinterpretDetile& params [[buffer(2)]],
     uint2 xy [[thread_position_in_grid]]) {
+    if (params.rgba16) {
+        // Preserve the four half bit patterns, including signed zeros and NaNs.
+        const uint source = guest_texel_offset<8>(xy, params.layout) / 4;
+        const uint dst = xy.y * params.row_words + 2 * xy.x;
+        linear[dst] = guest[source];
+        linear[dst + 1] = guest[source + 1];
+        return;
+    }
     uint packed = guest[guest_texel_offset<4>(xy, params.layout) / 4];
     if (params.repack) {
         packed = (packed >> 21) | (((packed >> 10) & 0x7ffu) << 11) | ((packed & 0x3ffu) << 22);

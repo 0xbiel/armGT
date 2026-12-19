@@ -14,18 +14,20 @@ inline bool DirectFloatArrayEnabled() {
 // a missing sibling. Keep a typed D2Array and the original base slice.
 inline std::optional<MetalDirectImageRequirement> DirectFloatArrayLayer(
         const direct::FragmentInfo& info, std::size_t binding, const MetalDirectImageRequirement& req) {
-    constexpr std::uint64_t stride = 256 * 256 * sizeof(float);
     const auto& s = req.native;
     const auto first = req.first_layer;
+    const bool valid_side = s.width == s.height && (s.width == 64 || s.width == 128 || s.width == 256);
     if (binding >= info.bindings.size() || req.array || req.prt || req.status || req.lod_warning ||
         req.comparison || req.sparse_depth_status || req.first_cube_only ||
         req.backing != MetalGuestTextureType::Texture2DArray || s.kind != direct::ImageKind::D2Array ||
         s.format != MetalGuestTextureFormat::R32Float || s.scalar != direct::ImageScalar::Float ||
-        s.width != 256 || s.height != 256 || s.depth != 1 || s.levels != 1 || s.samples != 1 ||
+        !valid_side || s.depth != 1 || s.levels != 1 || s.samples != 1 ||
         first >= 6 || s.layers != 6 - first || req.backing_layers != s.layers ||
         (req.words[3] >> 28) != 13 || (req.words[3] & 0x01fff000u) ||
-        req.words[4] != ((255u << 13) | 5u) || req.words[5] != ((5u << 13) | first) ||
-        req.guest_bytes != 6 * stride || req.address > kLiverpoolGpuAddressLimit - req.guest_bytes)
+        req.words[4] != (((s.width - 1u) << 13) | 5u) || req.words[5] != ((5u << 13) | first))
+        return {};
+    const std::uint64_t stride = std::uint64_t{s.width} * s.height * sizeof(float);
+    if (req.guest_bytes != 6 * stride || req.address > kLiverpoolGpuAddressLimit - req.guest_bytes)
         return {};
     const auto& descriptor = info.bindings[binding];
     if (descriptor.metadata_only || descriptor.resource.kind != direct::ResourceKind::Image ||

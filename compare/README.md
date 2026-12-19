@@ -52,6 +52,8 @@ python3 -B scripts/armgt_compare.py run \
 
 Key options for `run` / `retest`: `--warmup`, `--iterations`, `--timeout`, `--feature ARMGT_DIRECT_FLAG=0|1`, `--atol`, `--rtol`, `--max-ulp`, and optional `--store`.
 
+For a rejected compute replay, pass `--feature ARMGT_DIRECT_TRACE=1` to the Direct worker and inspect its stderr for a bounded diagnostic. Leave tracing off for matched timing runs.
+
 ### Subcommands
 
 - **Replay & reporting:**

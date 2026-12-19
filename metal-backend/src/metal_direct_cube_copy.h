@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal_direct_compute.h"
+#include "metal_direct_reflection_atlas.h"
 #include "metal_direct_packed_filter.h"
 
 #include <armgt/guest_memory_map.hpp>
@@ -297,12 +298,18 @@ constexpr Layout kSource{256, 8, 1, false, true}, kTarget{256, 8, 3, false, true
 constexpr Layout kSmallTarget{32, 0, 3, false, false}, kSkyCopy{64, 6, 1, true, true};
 constexpr Layout kSkySmall{32, 0, 1, true, false};
 constexpr Layout kSky128{128, 7, 1, true, true};
-// A reflection atlas has 1,230 logical faces. Select projects six, but
-// the mip offsets still use the full 2,048-layer padded allocation.
-constexpr Layout kReflectionAtlas{64, 6, 205, true, true};
 constexpr Layout TargetLayout(Layout single, std::span<const U, 8> target) {
-    return single.reverse && single.side == kSkyCopy.side &&
-           (target[4] & 8191u) == kReflectionAtlas.cubes - 1 ? kReflectionAtlas : single;
+    if (single.reverse && single.cubes == 1) {
+        const U count = (target[4] & 8191u) + 1;
+        if (single.padded) {
+            if (const auto atlas = FindDirectReflectionAtlas(single.side, single.last + 1, count))
+                single.cubes = atlas->cubes;
+        } else if (single.side == 32 && single.last == 0 &&
+                   (FindDirectReflectionAtlas(64, 7, count) || FindDirectReflectionAtlas(128, 8, count))) {
+            single.cubes = count;
+        }
+    }
+    return single;
 }
 using Registers = std::span<const U, kUserWords>;
 using Shape = std::array<U, 3>;
@@ -339,7 +346,11 @@ inline std::optional<GuestMemoryRange> Select(std::span<U, 8> d, U cube, U level
     const auto& m = t->mips.front();
     if (m.width != (side >> level) || m.height != (side >> level) || m.depth != 1) return {};
     const GuestMemoryRange region{t->address + m.guest_offset, 6 * t->GuestLayerBytes(m)};
-    if (!region.size || region.size > (2u << 20)) return {};
+    // A six-face 256px weather target may be backed by 512-texel
+    // rows. Keep the padded range intact for ownership and alias checks.
+    const bool wide_sky = side == 256 && !last && cubes == 1 && reverse && !padded &&
+                          ((d[4] >> 13) & 16383u) == 511 && m.pitch_blocks == 512;
+    if (!region.size || region.size > ((wide_sky ? 3u : 2u) << 20)) return {};
     return region;
 }
 

@@ -1,17 +1,25 @@
 #include <armgt/direct/air_vertex.hpp>
+#include <armgt/direct/air_local.hpp>
+#include <armgt/direct/air_quad.hpp>
 
 #include <armgt/direct/air_buffer.hpp>
+#include <armgt/direct/air_image.hpp>
 #include <armgt/direct/air_scalar.hpp>
 #include <armgt/direct/air_vector.hpp>
 #include <armgt/direct/air_vertex_fetch.hpp>
 #include <armgt/direct/flow.hpp>
 #include <armgt/direct/vector.hpp>
+#include "resource_lane.hpp"
 #include "vertex_guard.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace armgt::direct::air {
@@ -62,7 +70,7 @@ struct Metadata {
             Add(flags,Node(flag));
         Named("llvm.module.flags",flags);
         Text options;
-        for (auto opt : {"denorms_disable","fast_math_disable","framebuffer_fetch_enable"})
+        for (auto opt : {"denorms_disable", "fast_math_disable", "framebuffer_fetch_enable"})
             Add(options,Node("!\"air.compile." + Text(opt) + "\""));
         Named("air.compile_options",options);
         Named("air.version",Node("i32 2, i32 9, i32 0"));
@@ -78,17 +86,28 @@ Text Location(U slot) {
 Text Memory(U slot) { return "%mem"+Num(slot); }
 Text Label(U block) { return "b"+Num(block); }
 
-Text Signature(Metadata& metadata,const VertexEntry& entry) {
+enum class EntryKind { Vertex, Local, Hull, Domain };
+Text Signature(Metadata& metadata,const VertexEntry& entry,EntryKind kind,Text* parameters=nullptr) {
+    const bool kernel=kind==EntryKind::Local || kind==EntryKind::Hull;
     Text args,params,types,outputs;
     U index=0;
     auto add=[&](const Text& type,const Text& name,const Text& fields) {
         Add(types,type);
-        Add(params,type+" %"+name);
+        const bool ro_ptr = fields.find("!\"air.buffer\"") != Text::npos &&
+                            fields.find("!\"air.read\"") != Text::npos;
+        Add(params,type+(ro_ptr ? " nocapture readonly %" : " %")+name);
         Add(args,metadata.Node("i32 "+Num(index++)+", "+fields+
                               ", !\"air.arg_name\", !\""+name+"\""));
     };
-    add("i32","vid","!\"air.vertex_id\", !\"air.arg_type_name\", !\"uint\"");
-    add("i32","iid","!\"air.instance_id\", !\"air.arg_type_name\", !\"uint\"");
+    if (kernel) {
+        add("i32","vid","!\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\"");
+    } else if (kind==EntryKind::Domain) {
+        add("i32","vid","!\"air.patch_id\", !\"air.arg_type_name\", !\"uint\"");
+        add("<2 x float>","uv","!\"air.position_in_patch\", !\"air.arg_type_name\", !\"float2\"");
+    } else {
+        add("i32","vid","!\"air.vertex_id\", !\"air.arg_type_name\", !\"uint\"");
+        add("i32","iid","!\"air.instance_id\", !\"air.arg_type_name\", !\"uint\"");
+    }
     if (entry.uses_parameters) {
         const auto layout=metadata.Node("i32 0, i32 4, i32 16, !\"uint\", !\"user\", "
             "i32 64, i32 4, i32 31, !\"uint\", !\"bytes\", "
@@ -100,29 +119,98 @@ Text Signature(Metadata& metadata,const VertexEntry& entry) {
             "!\"air.arg_type_name\", !\"DirectParameters\"");
     }
     for (const auto& binding:entry.bindings) {
+        if (binding.metadata_only) continue;
+        if (binding.resource.kind==ResourceKind::Image) {
+            const ImageBinding view{{},{},binding.image->kind,binding.image->scalar};
+            auto name=TextureType(view);
+            if (const auto n=name.find("access::");n!=Text::npos) name.erase(n,8);
+            add(ImageType(view),"tex"+Num(binding.slot),
+                "!\"air.texture\", "+Location(binding.slot)+
+                "!\"air.sample\", !\"air.arg_type_name\", !\""+name+"\"");
+            continue;
+        }
+        if (binding.resource.kind==ResourceKind::Sampler) {
+            add(SamplerType(),"samp"+Num(binding.slot),
+                "!\"air.sampler\", "+Location(binding.slot)+"!\"air.arg_type_name\", !\"sampler\"");
+            continue;
+        }
         add("i32 addrspace(1)*","mem"+Num(binding.slot),
             "!\"air.buffer\", "+Location(binding.slot)+
             "!\"air.read\", !\"air.address_space\", i32 1, "
             "!\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, "
             "!\"air.arg_type_name\", !\"uint\"");
     }
+    if (kind!=EntryKind::Vertex) {
+        const Text access=kind==EntryKind::Local ? "!\"air.read_write\"" : "!\"air.read\"";
+        add("i32 addrspace(1)*","rows","!\"air.buffer\", "+Location(kQuadRows)+access+
+            ", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, "
+            "!\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\"");
+    }
+    if (kind==EntryKind::Hull)
+        add("half addrspace(1)*","factors","!\"air.buffer\", "+Location(kQuadFactors)+
+            "!\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 2, "
+            "!\"air.arg_type_align_size\", i32 2, !\"air.arg_type_name\", !\"half\"");
     for (const auto& value:entry.output.output_metas) Add(outputs,metadata.Node(value));
     const auto out=metadata.Node(outputs),in=metadata.Node(args);
-    const auto& type=entry.output.result_type;
-    metadata.Named("air.vertex",metadata.Node(type+" ("+types+")* @"+entry.name+", "+out+", "+in));
+    const Text type=kernel ? "void" : entry.output.result_type;
+    Text info=type+" ("+types+")* @"+entry.name+", "+out+", "+in;
+    if (kind==EntryKind::Domain)
+        Add(info,metadata.Node("!\"air.patch\", !\"quad\", !\"air.patch_control_point\", i32 4"));
+    metadata.Named(kernel ? "air.kernel" : "air.vertex",metadata.Node(info));
+    if(parameters)*parameters=params;
     return "define "+type+" @"+entry.name+"("+params+") convergent nounwind {\n";
 }
 
-Text ModuleText(Builder& b,VertexEntry& entry) {
+// Read-only, direct, nonindexed lists only. The first invocation of each
+// triangle is the provoking vertex. Re-evaluate two legal IDs in that same
+// primitive so CIK MOV can read P0, P10 and P20 without screen gradients.
+// Nonprovoking invocations must also stay in range at the end of the draw.
+// Inlining lets the optimizer retain only the requested X on the copies.
+Text ReplayBody(const VertexEntry& entry,const Text& parameters) {
+    const auto& out=entry.output;
+    const auto& ty=out.result_type;
+    const auto field=Num(U(out.fields.size()-1));
+    const auto index=parameters.find("%vid");
+    const auto invoke=[&](const Text& id) {
+        Text args=parameters;
+        args.replace(index,4,id);
+        return "call "+ty+" @direct_triangle_vertex("+args+")\n";
+    };
+    Text code="  %rem = urem i32 %vid, 3\n"
+              "  %start = sub i32 %vid, %rem\n"
+              "  %v1 = add i32 %start, 1\n"
+              "  %v2 = add i32 %start, 2\n";
+    for(U i=0;i<3;++i) {
+        const auto lane=Num(i);
+        code+="  %r"+lane+" = "+invoke(i ? "%v"+lane : "%vid");
+        code+="  %p"+lane+" = extractvalue "+ty+" %r"+lane+", "+field+"\n";
+        code+="  %x"+lane+" = extractelement <4 x float> %p"+lane+", i32 0\n";
+        if(i)code+="  %d"+lane+" = fsub float %x"+lane+", %x0\n";
+    }
+    code+="  %a = insertelement <4 x float> %p0, float %d1, i32 1\n"
+          "  %b = insertelement <4 x float> %a, float %d2, i32 2\n"
+          "  %o = insertvalue "+ty+" %r0, <4 x float> %b, "+field+"\n"
+          "  ret "+ty+" %o\n}\n\n";
+    code+="define internal "+ty+" @direct_triangle_vertex("+parameters+") alwaysinline convergent nounwind {\n";
+    return code;
+}
+
+Text ModuleText(Builder& b,VertexEntry& entry,EntryKind kind=EntryKind::Vertex) {
     if (entry.uses_parameters)
         b.Declare("%struct.DirectParameters = type { [16 x i32], [31 x i32], [31 x i32] }");
     Metadata metadata;
-    const auto signature=Signature(metadata,entry);
+    Text parameters;
+    const auto signature=Signature(metadata,entry,kind,&parameters);
     metadata.Finish();
     Text result(header);
     result+=b.Declarations();
     result+='\n';
     result+=signature;
+    if(entry.output.state.replay_endpoints) {
+        if(kind!=EntryKind::Vertex || !entry.output.state.first_vertex_param ||
+           entry.output.fields.empty() || parameters.find("%vid")==Text::npos)return {};
+        result+=ReplayBody(entry,parameters);
+    }
     result+=b.TakeBody();
     result+="}\n\n";
     auto& layout=entry.sections;
@@ -149,64 +237,57 @@ Text ModuleText(Builder& b,VertexEntry& entry) {
 // arbitrary V_READLANE as dynamic. Only retry when a lane is a snapshot of
 // one unconditional, immediate SMRD from an unchanged user pointer.
 //
-// For provenance analysis only, the restore is equivalent to loading that
-// same root word. Preserve roots in otherwise unused analysis registers.
-// All instruction widths and branch deltas are unchanged. No extra memory
-// read is emitted. The writer independently verifies lane liveness and
-// restores the saved SSA value, even after the pointer has been clobbered.
+// Propagate the original root directly through the resource analysis on
+// the original CFG. This does not read memory again or require spare SGPRs.
+// The writer independently checks liveness and restores the saved SSA value.
 bool ResolveLaneDescriptors(std::span<const U> code,const Program& program,
                             U users,ResourcePlan& result) {
-    struct Word { U root=kNoSgpr,offset{}; };
-    struct Restore { U index,dest; Word word; };
-    std::vector<Restore> restores;
+    using Word=detail::RestoredWord;
+    std::vector<Word> restores(program.instructions.size());
     std::array<Word,104> loaded{};
     std::array<Word,64> saved{};
-    std::bitset<104> occupied,written;
+    std::bitset<104> written;
     U spill=kNoCall,through=0;
-    const auto use=[&](U reg,U count=1) {
-        for (U j=0;j<count && reg+j<104;++j) occupied.set(reg+j);
-    };
+    bool restored=false;
     const auto write=[&](U reg,U count=1) {
-        use(reg,count);
         for (U j=0;j<count && reg+j<104;++j) {
             written.set(reg+j);
             loaded[reg+j]={};
         }
     };
-    use(0,users);
     for (U i=0;i<program.instructions.size();++i) {
         const auto& ins=program.instructions[i];
-        const U x=ins.lo&255,y=(ins.lo>>8)&255,d=(ins.lo>>16)&127,op=ins.opcode;
+        const U x=ins.lo&255,d=(ins.lo>>16)&127,op=ins.opcode;
         const bool mandatory=i>=through;
         through=std::max(through,program.control[i].target);
         switch (ins.format) {
         case Format::Sop1: case Format::Sop2: case Format::Sopk: case Format::Sopc: {
-            const bool unary=ins.format==Format::Sop1;
-            const bool pair=unary?(op==4 || op==8 || op==36):
-                            ins.format==Format::Sop2 && (op==11 || (op>=15 && op<=29 && (op&1)));
-            if (ins.format==Format::Sopk && op==7) {
-                use(d); // S_CMPK_LT_I32 reads SDST and writes only SCC.
-                break;
-            }
-            if (ins.format!=Format::Sopk) use(x,pair?2:1);
-            if (!unary && ins.format!=Format::Sopk) use(y,pair?2:1);
+            if (ins.format==Format::Sopk && op==7) break; // S_CMPK_LT_I32 writes only SCC.
+            const bool pair=ins.format==Format::Sop1?
+                (op==4 || op==6 || op==8 || op==10 || op==12 || (op>=36 && op<=43) || op==45):
+                ins.format==Format::Sop2 && (op==11 || (op>=15 && op<=37 && (op&1)) || op==41 || op==42);
             if (ins.format!=Format::Sopc) write(d,pair?2:1);
             break;
         }
         case Format::Smrd: {
             const U root=((ins.lo>>9)&63)*2,dst=(ins.lo>>15)&127,count=1u<<(op&7);
             if (dst+count>104) return false;
-            use(root,op<8?2:4);
-            if (!(ins.lo&256)) use(x);
-            const bool eligible=mandatory && op<=4 && (ins.lo&256) && x+count<=256 &&
+            const bool immediate=(ins.lo&256) || x==255;
+            const U offset=(ins.lo&256) ? x : ins.hi;
+            const bool eligible=mandatory && op<=4 && immediate && offset<=0x40000000u-count &&
                                 root+1<users && !written[root] && !written[root+1];
             write(dst,count);
-            if (eligible) for (U j=0;j<count;++j) loaded[dst+j]={root,x+j};
+            if (eligible) for (U j=0;j<count;++j) loaded[dst+j]={root,offset+j};
+            break;
+        }
+        case Format::Mimg: {
+            const auto image=DecodeImage(ins);
+            if (!image || (image->opcode!=39 && image->opcode!=47) || image->r128 || image->tfe || image->lwe) return false;
+            const U dst=kV+image->vdata;
+            if (spill>=dst && spill<dst+4) saved.fill({});
             break;
         }
         case Format::Mubuf: {
-            use(((ins.hi>>16)&31)*4,4);
-            use(ins.hi>>24);
             const U dst=kV+((ins.hi>>8)&255);
             if (spill>=dst && spill<dst+4) saved.fill({});
             break;
@@ -221,18 +302,16 @@ bool ResolveLaneDescriptors(std::span<const U> code,const Program& program,
                 if (v->form==VectorForm::WriteLane) {
                     if (src>=104 || loaded[src].root==kNoSgpr ||
                         (spill!=kNoCall && dst!=spill)) return false;
-                    use(src);
                     spill=dst;
                     saved[lane]=loaded[src];
                 } else {
                     if (src!=spill || saved[lane].root==kNoSgpr || dst>=104) return false;
                     write(dst);
-                    restores.push_back({i,dst,saved[lane]});
+                    restores[i]=saved[lane];
+                    restored=true;
                 }
             } else {
                 if (v->form!=VectorForm::Normal) return false;
-                for (U j=0;j<v->count;++j) use(v->src[j]);
-                use(v->mask_src,2);
                 write(v->mask_dst,2);
                 if (dst==spill) saved.fill({});
             }
@@ -242,32 +321,9 @@ bool ResolveLaneDescriptors(std::span<const U> code,const Program& program,
         default: return false;
         }
     }
-    if (restores.empty()) return false;
-
-    std::array<U,16> copies{};
-    std::vector<U> proof;
-    for (const auto& r:restores) {
-        U& copy=copies[r.word.root];
-        if (copy) continue;
-        copy=102;
-        while (copy && (occupied[copy] || occupied[copy+1])) copy-=2;
-        if (!copy) return false;
-        use(copy,2);
-        proof.push_back(0xbe800400u|(copy<<16)|r.word.root); // S_MOV_B64
-    }
-    const auto prefix=proof.size();
-    if (prefix+code.size()>kMaxProgramWords) return false;
-    proof.insert(proof.end(),code.begin(),code.end());
-    for (const auto& r:restores) {
-        const auto pc=program.instructions[r.index].pc;
-        proof[prefix+pc]=0xc0000100u|(r.dest<<15)|(copies[r.word.root]<<8)|r.word.offset;
-    }
-    const auto flow=AnalyzeFlow(proof);
-    if (!flow || flow.instructions.size()!=program.instructions.size()+prefix) return false;
-    auto plan=AnalyzeResources(proof,flow.instructions,users);
+    if (!restored) return false;
+    auto plan=detail::AnalyzeLaneResources(code,program.instructions,users,restores);
     if (!plan) return false;
-    plan.uses.erase(plan.uses.begin(),plan.uses.begin()+prefix);
-    for (const auto& r:restores) plan.uses[r.index]=ResourceUse{.reachable=true};
     result=std::move(plan);
     return true;
 }
@@ -278,6 +334,18 @@ struct Block {
     Registers regs{};
     std::bitset<512> uniform;
     std::bitset<128> mask;
+    // A nested SAVEEXEC can save a lane that is active by the incoming
+    // branch, not by a literal -1. Only a complete, unchanged pair can
+    // recover that fact after the inner EXECZ join.
+    std::bitset<64> saved_active;
+    void WriteMask(U reg,bool value) {
+        saved_active.reset(reg/2);
+        mask.set(reg,value);
+    }
+    // One fixed-lane scratch VGPR. Its raw vector value is never readable.
+    std::bitset<104> scalar_loads;
+    std::array<Text,64> lanes{};
+    U spill=kNoCall;
     U active_save{kNoCall}; // pair saved from a proven active lane just before EXECZ
     std::vector<Text> taken_vgprs; // only valid on the complementary EXECZ taken edge
     bool merge_inactive{};
@@ -291,6 +359,7 @@ struct Writer {
     const VertexState& state;
     Builder b;
     VertexEntry entry;
+    std::vector<ImageUse> image_uses;
     vertex::OutputValues values;
     Program program;
     ResourcePlan resources;
@@ -298,19 +367,24 @@ struct Writer {
     std::vector<U> owner;
     std::array<Text,kBufferSlots> lengths{},strides{};
     std::array<U,kBufferSlots> controls{};
-    // Only support explicit scalar spills into one VGPR, with constant
-    // lane indices, unconditional writes and reads, and no aliasing.
-    std::bitset<104> scalar_loads;
     std::vector<std::pair<Text,VertexEntry::LayerLoad>> layer_words;
-    std::array<Text,64> lanes{};
     std::optional<vertex::PixelGuards> pixel_guards;
     std::array<U,2> guarded_branch{kNoCall,kNoCall};
     struct OptionalValue { U reg{},bit{}; Text value; };
     std::vector<OptionalValue> partial;
     U selector_branch=kNoCall;
-    U spill=kNoCall;
     U call=kNoCall;
     U pc{};
+
+    EntryKind kind=EntryKind::Vertex;
+    QuadGroups::Group group{};
+    bool indexed_domain{};
+    U ls_hs_config{IndexedQuad::config};
+    std::optional<IndexedMesh> domain_mesh;
+    std::vector<QuadTransfer> transfers;
+    std::size_t next_transfer{};
+    Text row_base;
+    std::array<Text,6> factors{};
 
     explicit Writer(const VertexState& state):state(state) {}
 
@@ -419,31 +493,268 @@ struct Writer {
         entry.requires_selector_guard=true;
     }
 
+    // An in-program triangle table: byte address = GETPC + a literal,
+    // lane offset = vertex ID << 4. No other instruction may observe the
+    // address registers or carry; the descriptor gets rebased at draw time.
+    void LowerProgramTable(std::span<U> code) {
+        const bool rooted=state.user_sgprs==2;
+        if ((!rooted && state.user_sgprs) || !state.fetch.words.empty() || code.size()<12) return;
+        const U prefix=code[0]==0xbeeb03ffu ? 2 : 0; // optional compiler header
+        const U p=prefix+1;
+        // A separate root pointer uses s[0:1], moving the vertex V# to s[4:7].
+        const U base=rooted ? 4 : 0;
+        const U dst=base<<16, pair=dst|(base<<8);
+        if (code.size()<p+10 || code[prefix]!=0x34000084u || // V_LSHLREV_B32 v0,4,v0
+            code[p]!=(0xbe801f00u|dst) || code[p+1]!=(0x800000ffu|pair) ||
+            code[p+3]!=(0x82010180u|pair) || code[p+4]!=(0xbe8203b0u|dst) ||
+            code[p+5]!=(0xbe8303ffu|dst) || code[p+6]!=0x2000c004u ||
+            code[p+7]!=0xebf31000u || code[p+8]!=(0x80000000u|(base<<14))) return;
+        const auto offset=std::uint64_t(p+1)*4+code[p+2];
+        if ((offset&3) || offset<code.size_bytes() || offset>UINT32_MAX-48) return;
+
+        U at=p+9;
+        if (rooted) {
+            // A static root read into s2, wait, CMP_LG_U32 and forward
+            // CBRANCH_SCC1. The compare kills the carry from the old ADDC.
+            if (at+4>=code.size() || (code[at]&~255u)!=0xc0010100u ||
+                code[at+1]!=0xbf8c007fu || code[at+2]!=0xbf070280u ||
+                (code[at+3]&0xffff8000u)!=0xbf850000u) return;
+            at+=4;
+        }
+        for (;at<code.size();) {
+            const auto op=Decode(code,at);
+            if (!op) return;
+            const auto source=op->lo&511;
+            const bool constant=op->format==Format::Vop1 && op->opcode==1 &&
+                ((source>=128 && source<=208) || (source>=240 && source<=248));
+            const bool barrier=op->format==Format::Sopp && op->opcode==12;
+            const bool end=op->lo==0xbf810000u && at+1==code.size();
+            // Optional root scales: S_LOAD_DWORDX2 s[0:1] via s[0:1],
+            // convert s0/s1, multiply VGPRs. None observes s[4:7].
+            const bool scale=rooted && ((op->lo&~255u)==0xc0400100u ||
+                (op->format==Format::Vop1 && op->opcode==6 && source<2) ||
+                (op->format==Format::Vop2 && op->opcode==8 && source>=256));
+            if (!(constant || barrier || end || op->format==Format::Exp || scale)) return;
+            at+=op->words;
+        }
+        code[p]=0xbe8003ffu|dst; // S_MOV_B32 s[base], byte displacement
+        code[p+1]=U(offset);
+        code[p+2]=0xbe8103ffu|dst;
+        code[p+3]=0;
+        // MTBUF supplies identity FLOAT4 itself, independent of the raw V#.
+        code[p+7]=0xe0381000u; // BUFFER_LOAD_DWORDX4 OFFEN
+        entry.program_relative=true;
+    }
+
+    // A general in-program constant table: S_GETPC_B64 s[n:n+1]; S_ADD_U32 sn,
+    // literal, sn; S_ADDC_U32 sn+1, 0, sn+1; S_MOV_B32 of constants into sn+2
+    // and sn+3; then only typed or raw buffer loads through s[n:n+3]. Rewrite
+    // the address into a constant byte displacement (same instruction width)
+    // and each typed load into the bit-identical raw load. The runtime rebases
+    // the all-constant V# onto the live program address for every draw.
+    void LowerProgramConstants(std::span<U> code) {
+        if (entry.program_relative) return;
+        std::vector<Instruction> ins;
+        for (U at=0;at<code.size();) {
+            const auto op=Decode(code,at);
+            if (!op || !op->words) return;
+            ins.push_back(*op);
+            at+=op->words;
+        }
+        std::size_t getpc=ins.size();
+        for (std::size_t k=0;k<ins.size();++k)
+            if (ins[k].format==Format::Sop1 && ins[k].opcode==31) {
+                if (getpc!=ins.size()) return; // one table only
+                getpc=k;
+            }
+        if (getpc+2>=ins.size()) return;
+        const U n=(ins[getpc].lo>>16)&127u;
+        if (n%4 || n+4>state.sgprs || (ins[getpc].lo&0xffu) ||
+            ins[getpc+1].words!=2 || ins[getpc+1].lo!=(0x800000ffu|(n<<16)|(n<<8)) ||
+            ins[getpc+2].lo!=(0x82000080u|((n+1)<<16)|((n+1)<<8))) return;
+        const auto offset=std::uint64_t(ins[getpc].pc+1)*4+ins[getpc+1].hi;
+        if ((offset&3) || offset<code.size_bytes() || offset>UINT32_MAX-4096) return;
+        // Conservative SGPR footprint of one instruction against [n, n+3].
+        const auto hits=[&](U r,U count) { return r<n+4 && r+count>n; };
+        const auto scalar=[&](U field) { return field<104; };
+        std::optional<U> records, control;
+        std::size_t constants_at=0;
+        std::vector<std::size_t> loads;
+        // A later S_LOAD that fully redefines s[n:n+3] (without reading it)
+        // ends the table's live range, provided no branch before it lands
+        // after it. Everything from there on sees identical registers.
+        std::size_t kill=ins.size();
+        for (std::size_t k=getpc+3;k<ins.size();++k) {
+            const auto& i=ins[k];
+            if (i.format!=Format::Smrd) continue;
+            const U count=1u<<std::min<U>(i.opcode&7u,4u), d=(i.lo>>15)&127u;
+            const U base=((i.lo>>9)&63u)*2;
+            if (d<=n && d+count>=n+4 && !hits(base,2) &&
+                ((i.lo&0x100u) || !scalar(i.lo&255u) || !hits(i.lo&255u,1))) { kill=k; break; }
+        }
+        // Code before S_GETPC cannot observe the table: GETPC/ADD/ADDC and the
+        // two later S_MOVs define all of s[n:n+3]. Only require that no early
+        // branch skips the definition (a later backedge fails flow analysis).
+        {
+            std::vector<U> index_of(code.size()+1,U(-1));
+            for (std::size_t k=0;k<ins.size();++k) index_of[ins[k].pc]=U(k);
+            for (std::size_t k=0;k<getpc;++k) {
+                const auto& i=ins[k];
+                if (i.format!=Format::Sopp || !((i.opcode>=2 && i.opcode<=10) && i.opcode!=3)) continue;
+                const auto target=std::int64_t(i.pc)+1+std::int16_t(i.lo&0xffffu);
+                if (target<0 || target>std::int64_t(code.size()) || index_of[target]==U(-1) ||
+                    index_of[target]>getpc) return;
+            }
+        }
+        if (kill<ins.size()) {
+            std::vector<U> index_of(code.size()+1,U(-1));
+            for (std::size_t k=0;k<ins.size();++k) index_of[ins[k].pc]=U(k);
+            for (std::size_t k=0;k<ins.size();++k) {
+                const auto& i=ins[k];
+                if (i.format==Format::Sop1 && (i.opcode==32 || i.opcode==33)) return; // setpc/swappc
+                if (i.format!=Format::Sopp || k>=kill || !((i.opcode>=2 && i.opcode<=10) && i.opcode!=3)) continue;
+                const auto target=std::int64_t(i.pc)+1+std::int16_t(i.lo&0xffffu);
+                if (target<0 || target>std::int64_t(code.size()) || index_of[target]==U(-1) ||
+                    index_of[target]>kill) return;
+            }
+        }
+        for (std::size_t k=0;k<kill;++k) {
+            if (k>=getpc && k<getpc+3) continue;
+            const auto& i=ins[k];
+            const U lo=i.lo, hi=i.hi;
+            if (k<getpc) {
+                // Pre-table reads and writes of s[n:n+3] are dead at GETPC.
+                // A buffer access through s[n:n+3] here is a different V#.
+                if ((i.format==Format::Mubuf || i.format==Format::Mtbuf) && ((hi>>16)&31u)*4==n) return;
+                continue;
+            }
+            bool touched=false;
+            switch (i.format) {
+            case Format::Sop1:
+                if (i.opcode==3 && ((lo>>16)&127u)>=n+2 && ((lo>>16)&127u)<n+4) {
+                    // S_MOV_B32 sn+2/sn+3 from an inline or literal constant, once each.
+                    const U src=lo&255u, d=(lo>>16)&127u;
+                    std::optional<U> value;
+                    if (src==255 && i.words==2) value=hi;
+                    else if (src>=128 && src<=192) value=src-128;
+                    auto& slot=d==n+2 ? records : control;
+                    if (!value || slot || k<getpc) return;
+                    slot=value;
+                    constants_at=std::max(constants_at,k);
+                    continue;
+                }
+                touched=hits((lo>>16)&127u,2) || (scalar(lo&255u) && hits(lo&255u,2));
+                break;
+            case Format::Sop2:
+                touched=hits((lo>>16)&127u,2) || (scalar(lo&255u) && hits(lo&255u,2)) ||
+                        (scalar((lo>>8)&255u) && hits((lo>>8)&255u,2));
+                break;
+            case Format::Sopk: touched=hits((lo>>16)&127u,2); break;
+            case Format::Sopc:
+                touched=(scalar(lo&255u) && hits(lo&255u,2)) || (scalar((lo>>8)&255u) && hits((lo>>8)&255u,2));
+                break;
+            case Format::Sopp: break;
+            case Format::Smrd: {
+                const U count=1u<<std::min<U>(i.opcode&7u,4u);
+                touched=hits((lo>>15)&127u,count) || hits(((lo>>9)&63u)*2,2) ||
+                        (!(lo&0x100u) && scalar(lo&255u) && hits(lo&255u,1));
+                break;
+            }
+            case Format::Vop1: case Format::Vop2: case Format::Vopc: {
+                // V_READFIRSTLANE_B32 / V_READLANE_B32 write an SGPR in VDST.
+                const bool sdst=(i.format==Format::Vop1 && i.opcode==2) ||
+                                (i.format==Format::Vop2 && i.opcode==1);
+                touched=(scalar(lo&511u) && hits(lo&511u,2)) || (sdst && hits((lo>>17)&255u,1));
+                break;
+            }
+            case Format::Vop3: {
+                const bool compare=i.opcode<256;
+                const bool carry=(i.opcode>=293 && i.opcode<=298) || i.opcode==365 || i.opcode==366;
+                const bool lane=i.opcode==257 || i.opcode==386;
+                touched=((compare || lane) && hits(lo&255u,2)) || (carry && hits((lo>>8)&127u,2)) ||
+                        (scalar(hi&511u) && hits(hi&511u,2)) ||
+                        (scalar((hi>>9)&511u) && hits((hi>>9)&511u,2)) ||
+                        (scalar((hi>>18)&511u) && hits((hi>>18)&511u,2));
+                break;
+            }
+            case Format::Mubuf: case Format::Mtbuf:
+                if (((hi>>16)&31u)*4==n) {
+                    if (k<getpc || (scalar(hi>>24) && hits(hi>>24,1))) return;
+                    loads.push_back(k);
+                    continue;
+                }
+                touched=hits(((hi>>16)&31u)*4,4) || (scalar(hi>>24) && hits(hi>>24,1));
+                break;
+            case Format::Mimg:
+                touched=hits(((hi>>16)&31u)*4,8) || hits(((hi>>21)&31u)*4,4);
+                break;
+            case Format::Ds: case Format::Exp: case Format::Vintrp: break;
+            }
+            if (touched) return;
+        }
+        if (!records || !control || loads.empty() || !*records || *records>4096 ||
+            (*control&0xc0000000u) || ((*control>>19)&0xffu)) return;
+        // Every load must come after both constants and be a raw or typed
+        // FLOAT load whose read channels use identity selectors.
+        for (const auto k:loads) {
+            const auto& i=ins[k];
+            if (k<=constants_at) return;
+            if ((i.lo&0xc000u) || (i.hi&0x00e00000u)) return; // GLC/ADDR64, SLC/TFE
+            if (i.format==Format::Mubuf) {
+                if (i.opcode<12 || i.opcode>15 || (i.lo&0x00010000u)) return; // raw only, no LDS
+                continue;
+            }
+            const U op=(i.lo>>16)&7u, dfmt=(i.lo>>19)&15u, lanes=op+1u;
+            constexpr std::array<U,4> formats{4u,11u,13u,14u};
+            constexpr std::array<U,4> raw{12u,13u,15u,14u};
+            if (op>3 || dfmt!=formats[op] || ((i.lo>>23)&7u)!=7u) return;
+            const U select=(1u<<(3*lanes))-1u;
+            if ((*control&select)!=(0xfacu&select)) return;
+            code[i.pc]=0xe0000000u|(raw[op]<<18)|(i.lo&0x3fffu);
+        }
+        const auto& g=ins[getpc];
+        code[g.pc]=0xbe8003ffu|(n<<16);     // S_MOV_B32 sn, displacement
+        code[g.pc+1]=U(offset);
+        code[g.pc+2]=0xbe800380u|((n+1)<<16); // S_MOV_B32 sn+1, 0
+        code[g.pc+3]=0xbf800000u;             // S_NOP
+        entry.program_relative=true;
+        entry.program_table_bytes=*records;
+    }
+
     bool Prepare(std::span<const U> input) {
         if (input.empty() || input.size()>kMaxProgramWords || !state.vgprs ||
             state.vgprs>256 || state.vgpr_comp_count>3 || state.sgprs>104 || state.user_sgprs>16 ||
             state.user_sgprs>state.sgprs)
             return Fail(Failure::State,"invalid vertex program or register count");
         std::vector<U> code(input.begin(),input.end());
+        LowerProgramTable(code);
+        LowerProgramConstants(code);
         std::vector<U> float4_reads;
         // Lower exactly one verified ABI fetch call. Replacing the call by
         // an equal-width NOP keeps PC and branch offsets unchanged during
         // generic flow and descriptor analysis. The body emits the fetch.
         U index=0;
         for (pc=0;pc<code.size();++index) {
-            const auto i=Decode(input,pc);
+            const auto i=Decode(code,pc);
             if (!i) return Fail(Failure::Control,"invalid vertex instruction");
             if (i->format==Format::Mtbuf) {
                 // Preserve the address register(s), SGPR group, destinations and PC.
                 // The explicit float4 format is bit-preserving only for the
                 // identity selectors, verified below and on every live draw.
-                constexpr U load_both=(0x3au<<26)|(7u<<23)|(14u<<19)|(3u<<16)|0x3000u; // IDXEN=1, OFFEN=1
-                constexpr U load_idx =(0x3au<<26)|(7u<<23)|(14u<<19)|(3u<<16)|0x2000u; // IDXEN=1, OFFEN=0
-                const bool offen = i->lo == load_both;
-                if (i->words!=2 || (!offen && i->lo!=load_idx) || (i->hi&0xffe00000u)!=0x80000000u ||
-                    (i->hi&255u)+(offen ? 1u : 0u)>=state.vgprs || ((i->hi>>8)&255u)+4>state.vgprs)
+                // TBUFFER_LOAD_FORMAT_{X,XY,XYZ,XYZW} with FLOAT and the matching
+                // 32-bit-per-channel DATA_FORMAT (4, 11, 13, 14) is a raw dword load
+                // of the same width. Any IDXEN/OFFEN mode, no immediate offset.
+                const U op=(i->lo>>16)&7u, dfmt=(i->lo>>19)&15u, lanes=op+1u;
+                constexpr std::array<U,4> formats{4u,11u,13u,14u};
+                constexpr std::array<U,4> raw{12u,13u,15u,14u}; // BUFFER_LOAD_DWORD{,X2,X3,X4}
+                const bool idxen=i->lo&0x2000u, offen=i->lo&0x1000u;
+                if (i->words!=2 || op>3 || dfmt!=formats[op] || ((i->lo>>23)&7u)!=7u ||
+                    (i->lo&0xc000u) || (i->lo&0xfffu) || (!idxen && !offen) ||
+                    (i->hi&0xffe00000u)!=0x80000000u ||
+                    (i->hi&255u)+(idxen && offen ? 1u : 0u)>=state.vgprs ||
+                    ((i->hi>>8)&255u)+lanes>state.vgprs)
                     return Fail(Failure::Buffer,"unsupported explicit vertex format or address");
-                code[pc]=offen ? 0xe0383000u : 0xe0382000u; // BUFFER_LOAD_DWORDX4 IDXEN [OFFEN]
+                code[pc]=0xe0000000u|(raw[op]<<18)|(i->lo&0x3000u);
                 float4_reads.push_back(index);
             }
             if (i->format==Format::Sop1 && i->opcode==33) {
@@ -460,39 +771,113 @@ struct Writer {
         pc=0;
         if ((call==kNoCall)!=state.fetch.words.empty())
             return Fail(Failure::Interface,"vertex fetch program mismatch");
-        program=AnalyzeFlow(code);
+        if (kind==EntryKind::Vertex) {
+            program=AnalyzeFlow(code);
+        } else {
+            if (code.size()!=input.size() || !std::equal(code.begin(),code.end(),input.begin()) ||
+                call!=kNoCall || state.user_sgprs!=(kind==EntryKind::Hull || (indexed_domain && ls_hs_config==IndexedQuad::config) ? 10 : 8) ||
+                state.vgprs<4 || state.pixel_io || state.guarded_parameters)
+                return Fail(Failure::State,"unverified quad stage input");
+            Text error;
+            const auto stage=indexed_domain ? QuadStage::IndexedDomain :
+                kind==EntryKind::Hull ? QuadStage::Hull : QuadStage::Domain;
+            if (indexed_domain) domain_mesh=IndexedMesh::ForDomain(ls_hs_config,input);
+            auto checked=PlanQuadAccess(input,stage,group,error,ls_hs_config);
+            if (!checked) return Fail(Failure::Control,std::move(error));
+            program=std::move(checked->program);
+            transfers=std::move(checked->words);
+        }
         if (!program) {
             pc=program.error_pc;
+            if (pc == 27 && code.size() > 35) {
+                static std::atomic<unsigned> logged_pc27{0};
+                if (logged_pc27.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::fprintf(stderr,
+                        "[vs-pc27] size=%zu users=%u sgprs=%u fetch=%zu w[24..35]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                        code.size(), state.user_sgprs, state.sgprs, state.fetch.words.size(),
+                        code[24], code[25], code[26], code[27], code[28], code[29],
+                        code[30], code[31], code[32], code[33], code[34], code[35]);
+                }
+            }
             return Fail(Failure::Control,"unsupported control flow");
         }
         if (program.loops) return Fail(Failure::Control,"vertex backedge");
         entry.instruction_count=U(program.instructions.size());
-        auto output=vertex::PlanOutput(program.instructions,state.output);
-        if (!output) return Fail(Failure::Exports,"unsupported vertex exports");
-        entry.output=std::move(*output);
-        resources=AnalyzeResources(code,program.instructions,state.user_sgprs);
+        if (kind!=EntryKind::Hull) {
+            auto output=vertex::PlanOutput(program.instructions,state.output);
+            if (!output) return Fail(Failure::Exports,"unsupported vertex exports");
+            entry.output=std::move(*output);
+        }
+        resources=detail::AnalyzeLaneResources(code,program.instructions,state.user_sgprs,{},
+                                                kind==EntryKind::Hull);
         if (!resources && !(resources.error==ResourceError::Unresolved &&
                             ResolveLaneDescriptors(code,program,state.user_sgprs,resources))) {
             pc=resources.error_pc;
             return Fail(Failure::Resource,"invalid vertex descriptor provenance");
         }
-        if (resources.resources.size()>=kBufferSlots)
+        if (resources.resources.size()>=kBufferSlots ||
+            (kind!=EntryKind::Vertex && resources.resources.size()>=kQuadRows))
             return Fail(Failure::Limits,"vertex buffer slot limit");
         std::bitset<kBufferSlots> explicit_buffers;
+        std::array<U,kBufferSlots> explicit_bytes{};
         for (U i:float4_reads) {
             const auto id=resources.uses[i].resource;
             if (id>=resources.resources.size() || resources.resources[id].formatted)
                 return Fail(Failure::Buffer,"mixed explicit and descriptor vertex formats");
             explicit_buffers.set(id);
+            explicit_bytes[id]=std::max(explicit_bytes[id],resources.uses[i].width_bytes);
         }
         for (U i=0;i<resources.resources.size();++i)
             if (explicit_buffers[i]) resources.resources[i].formatted=true;
+        // A depth comparison changes both the AIR texture type and coordinate
+        // count. Resolve for the actual use rather than guessing from T# alone.
+        std::bitset<kBufferSlots> depth_samples;
+        for (U j=0;j<program.instructions.size();++j) {
+            const auto& ins=program.instructions[j];
+            if (ins.format==Format::Mimg && ins.opcode==47 && resources.uses[j].reachable) {
+                const U binding=resources.uses[j].resource;
+                if (binding>=resources.resources.size()) return Fail(Failure::Image,"invalid depth sample");
+                depth_samples.set(binding);
+            }
+        }
+        U images=0,samplers=0;
         for (const auto& r:resources.resources) {
-            if (r.kind!=ResourceKind::RootMemory && r.kind!=ResourceKind::Buffer)
-                return Fail(Failure::Resource,"unsupported vertex resource");
-            entry.bindings.push_back({r,U(entry.bindings.size()+1),std::nullopt});
+            if (r.kind==ResourceKind::Image) {
+                if (r.word_count!=8) return Fail(Failure::Image,"invalid vertex texture");
+                const bool comparison=depth_samples[entry.bindings.size()];
+                const auto view=state.image_view ? state.image_view(r,comparison) : std::nullopt;
+                const bool inactive=view && view->IsInactive();
+                const bool empty=state.allow_empty_image && !comparison && view &&
+                    view->kind==ImageKind::D2 && view->inactive==InactiveImage::EmptyDescriptor &&
+                    !view->null_depth_comparison && !view->known_zero_status;
+                if (!view || (inactive && !empty) || view->sparse_depth_status ||
+                    view->scalar!=(comparison?ImageScalar::Depth:ImageScalar::Float) ||
+                    (view->kind!=ImageKind::D2 && (comparison || (view->kind!=ImageKind::D2Array &&
+                     view->kind!=ImageKind::Cube && view->kind!=ImageKind::CubeArray))))
+                    return Fail(Failure::Image,"invalid vertex texture shape");
+                entry.bindings.push_back({r,images++,view,empty});
+            } else if (r.kind==ResourceKind::Sampler) {
+                if (samplers>=16) return Fail(Failure::Limits,"vertex sampler slot limit");
+                entry.bindings.push_back({r,samplers++,std::nullopt});
+            } else if (r.kind==ResourceKind::RootMemory || r.kind==ResourceKind::Buffer) {
+                entry.bindings.push_back({r,U(entry.bindings.size()+1),std::nullopt});
+            } else return Fail(Failure::Resource,"unsupported vertex resource");
         }
         entry.fetch_begin=U(entry.bindings.size());
+        if (state.allow_empty_image) {
+            std::bitset<kBufferSlots> inactive,live;
+            for (U i=0;i<program.instructions.size();++i) {
+                const auto& ins=program.instructions[i];
+                const auto& use=resources.uses[i];
+                if (ins.format!=Format::Mimg || !use.reachable || use.sampler==kNoResource) continue;
+                if (use.resource>=entry.fetch_begin || use.sampler>=entry.fetch_begin ||
+                    entry.bindings[use.sampler].resource.kind!=ResourceKind::Sampler)
+                    return Fail(Failure::Image,"invalid vertex sampler");
+                (entry.bindings[use.resource].metadata_only?inactive:live).set(use.sampler);
+            }
+            for (U j=0;j<entry.fetch_begin;++j)
+                if (inactive[j] && !live[j]) entry.bindings[j].metadata_only=true;
+        }
         if (call!=kNoCall) {
             Text error;
             entry.fetch=vertex::PlanFetch(state.fetch,state.user_sgprs,state.vgprs,state.sgprs,
@@ -534,6 +919,7 @@ struct Writer {
             controls[binding.slot]=*bits;
             const U flags=explicit_buffers[i] && entry.fetch_begin==1?GuardParameters():0;
             entry.buffer_controls.push_back({i,*bits,explicit_buffers[i],pixel_guards?0:flags});
+            if (explicit_buffers[i]) entry.buffer_controls.back().explicit_bytes=explicit_bytes[i];
         }
         GuardSelector(float4_reads);
         entry.uses_parameters=state.user_sgprs || !entry.bindings.empty();
@@ -604,8 +990,28 @@ struct Writer {
         blocks[0].mask.set(kExec).set(kExec+1);
         blocks[0].uniform.set(kExec).set(kExec+1);
         regs[kExec]=regs[kExec+1]="-1";
-        regs[kV]="%vid";
-        if (state.vgprs>3 && state.vgpr_comp_count==3) regs[kV+3]="%iid";
+        if (kind==EntryKind::Vertex) {
+            regs[kV]="%vid";
+            if (state.vgprs>3 && state.vgpr_comp_count==3) regs[kV+3]="%iid";
+        } else {
+            // %vid names a patch, not a vertex. The input buffer is dense
+            // across groups; the original address arithmetic sees a local ID.
+            const auto pid=b.Assign("urem i32 %vid, "+Num(group.capacity));
+            const auto index=b.Assign("zext i32 %vid to i64");
+            const auto& mesh=domain_mesh;
+            const auto stride=mesh ? mesh->PatchBytes() :
+                              indexed_domain ? IndexedQuad::patch_bytes : QuadGroups::patch_bytes;
+            row_base=b.Assign("mul i64 "+index+", "+Num(stride/4));
+            if (kind==EntryKind::Hull) {
+                regs[kV+1]=pid;
+            } else {
+                const auto uv=b.Assign("bitcast <2 x float> %uv to <2 x i32>");
+                regs[kV]=b.Assign("extractelement <2 x i32> "+uv+", i32 0");
+                regs[kV+1]=b.Assign("extractelement <2 x i32> "+uv+", i32 1");
+                regs[kV+2]=pid;
+                if (indexed_domain) regs[kV+3]="%vid"; // absolute primitive ID
+            }
+        }
         for (U i=0;i<entry.fetch_begin;++i) {
             const auto& x=entry.bindings[i];
             const auto slot=x.slot;
@@ -685,6 +1091,8 @@ struct Writer {
                 !pred.taken_vgprs[r-kV].empty()) return pred.taken_vgprs[r-kV];
             return pred.regs[r];
         };
+        block.saved_active=blocks[parents.front()].saved_active;
+        for (auto p:parents) block.saved_active&=blocks[p].saved_active;
         for (U r=0;r<block.regs.size();++r) {
             const auto& value=incoming(parents.front(),r);
             if (value.empty()) continue;
@@ -707,6 +1115,33 @@ struct Writer {
                 Text args;
                 for (auto p:parents) Add(args,"[ "+incoming(p,r)+", %"+Label(p)+" ]");
                 block.regs[r]=b.Assign(Text("phi ")+(r==kScc?"i1 ":"i32 ")+args);
+            }
+        }
+        // A uniform branch may select two different constant sources for
+        // a scalar spill. Like registers, slots must exist on every edge.
+        // Never leak a wave-wide scalar through an inactive-lane PHI.
+        const auto& first=blocks[parents.front()];
+        block.scalar_loads=first.scalar_loads;
+        block.spill=first.spill;
+        for (auto p:parents) {
+            block.scalar_loads&=blocks[p].scalar_loads;
+            if (blocks[p].spill!=block.spill) block.spill=kNoCall;
+        }
+        if (block.spill!=kNoCall) for (U j=0;j<block.lanes.size();++j) {
+            const auto& value=first.lanes[j];
+            if (value.empty()) continue;
+            bool valid=true,join=false;
+            for (auto p:parents) {
+                const auto& v=blocks[p].lanes[j];
+                if (v.empty()) { valid=false; break; }
+                join|=v!=value;
+            }
+            if (!valid || (join && block.merge_inactive)) continue;
+            if (!join) block.lanes[j]=value;
+            else {
+                Text args;
+                for (auto p:parents) Add(args,"[ "+blocks[p].lanes[j]+", %"+Label(p)+" ]");
+                block.lanes[j]=b.Assign("phi i32 "+args);
             }
         }
         block.active=active;
@@ -740,18 +1175,18 @@ struct Writer {
     void ForgetPartial(U r) {
         if (!partial.empty()) std::erase_if(partial,[&](const auto& p){return p.reg==r;});
     }
-    void Overwrite(U r) {
+    void Overwrite(Block& block,U r) {
         ForgetPartial(r);
-        if (r==spill) {
-            spill=kNoCall;
-            lanes.fill({});
+        if (r==block.spill) {
+            block.spill=kNoCall;
+            block.lanes.fill({});
         }
     }
 
     bool VectorWrite(Block& block,U r,const Text& value) {
         if (r<kV || r>=kV+state.vgprs || value.empty())
             return Fail(Failure::Register,"invalid vertex VGPR write");
-        Overwrite(r);
+        Overwrite(block,r);
         block.uniform.reset(r);
         auto& old=block.regs[r];
         if (block.active) old=value;
@@ -778,7 +1213,10 @@ struct Writer {
         const bool logical=binary && (op==11 || (op>=15 && op<=29 && (op&1)));
         const bool pair=save || copy || logical || (unary && op==8);
         const bool mx=IsMask(block,x),my=IsMask(block,y);
-        const bool as_mask=save || (copy && (mx || dst==kExec)) ||
+        // Complementing a proven wave mask still produces a mask. Its
+        // varying SCC cannot be consumed by a scalar branch.
+        const bool invert=unary && op==8 && mx && dst!=kExec;
+        const bool as_mask=save || invert || (copy && (mx || dst==kExec)) ||
                            (logical && (mx || my || dst==kExec));
         if (as_mask) {
             if (!(mx || x==128 || x==193) || (logical && !(my || y==128 || y==193)))
@@ -795,48 +1233,52 @@ struct Writer {
             return Fail(Failure::Scalar,"partial EXEC write");
         const bool same=!as_mask || (Uniform(block,x) && (!logical || Uniform(block,y)));
         const bool previous=block.uniform[kExec];
+        const bool proven=(save && block.active) || (copy && mx && block.saved_active[x/2]);
         const auto values=BuildScalar(b,ins,regs,std::bitset<512>().set());
         if (!values) return Fail(Failure::Scalar,"unsupported or undefined scalar input");
         bool exec=false;
         for (const auto& v:*values) {
             if ((v.dst<104 && v.dst>=state.sgprs) || v.dst>kScc || v.value.empty())
                 return Fail(Failure::Register,"invalid scalar destination");
-            if (v.dst<104) scalar_loads.reset(v.dst);
-            if (v.dst<128) block.mask.set(v.dst,as_mask);
+            if (v.dst<104) block.scalar_loads.reset(v.dst);
+            if (v.dst<128) block.WriteMask(v.dst,as_mask);
             const bool common=save?(v.dst==dst || v.dst==dst+1?previous:previous && same):same;
             block.uniform.set(v.dst,common);
             regs[v.dst]=v.value;
             if (as_mask && v.dst==kScc && !common) regs[v.dst].clear();
             exec|=v.dst==kExec || v.dst==kExec+1;
         }
-        if (exec) block.active=regs[kExec]=="-1" || regs[kExec+1]=="-1";
+        if (proven) block.saved_active.set(dst/2);
+        if (exec) block.active=block.saved_active[kExec/2] || regs[kExec]=="-1" || regs[kExec+1]=="-1";
         return true;
     }
 
     bool Lane(Block& block,const VectorOp& op) {
         const U selector=op.src[1];
-        if (!block.mandatory || selector<128 || selector>=192)
-            return Fail(Failure::Lane,"conditional or dynamic vertex spill");
+        if (selector<128 || selector>=192 ||
+            (!block.mandatory && (!block.active || !block.uniform[kExec])))
+            return Fail(Failure::Lane,"divergent or dynamic vertex spill");
         const U source=op.src[0],dest=op.dst;
-        auto& slot=lanes[selector-128];
+        auto& slot=block.lanes[selector-128];
         auto& regs=block.regs;
         if (op.form==VectorForm::WriteLane) {
-            if (source>=state.sgprs || !scalar_loads[source] || regs[source].empty() ||
-                dest<kV || dest>=kV+state.vgprs || (spill!=kNoCall && spill!=dest))
+            if (source>=state.sgprs || !block.scalar_loads[source] || !block.uniform[source] ||
+                regs[source].empty() || dest<kV || dest>=kV+state.vgprs ||
+                (block.spill!=kNoCall && block.spill!=dest))
                 return Fail(Failure::Lane,"unsupported vertex spill source");
             ForgetPartial(dest);
-            spill=dest;
+            block.spill=dest;
             slot=regs[source];
             // An ordinary vector reader cannot see a value for this register
             // until it has been overwritten by a full vector instruction.
             regs[dest].clear();
         } else {
-            if (source!=spill || dest>=state.sgprs || slot.empty())
+            if (source!=block.spill || dest>=state.sgprs || slot.empty())
                 return Fail(Failure::Lane,"uninitialized vertex spill lane");
             regs[dest]=slot;
-            block.mask.reset(dest);
+            block.WriteMask(dest,false);
             block.uniform.set(dest);
-            scalar_loads.reset(dest);
+            block.scalar_loads.reset(dest);
         }
         return true;
     }
@@ -872,19 +1314,30 @@ struct Writer {
             (v->mask_dst<104 && v->mask_dst+1u>=state.sgprs))
             return Fail(Failure::Register,"invalid comparison pair");
         if (v->mask_dst<104) {
-            scalar_loads.reset(v->mask_dst);
-            scalar_loads.reset(v->mask_dst+1);
+            block.scalar_loads.reset(v->mask_dst);
+            block.scalar_loads.reset(v->mask_dst+1);
         }
         Text flag=result->mask;
         if (!block.active) {
             const auto gate=Mask(regs,kExec);
             if (gate.empty()) return Fail(Failure::Register,"undefined comparison EXEC");
             if (v->dst==0xffff) flag=b.Assign("and i1 "+flag+", "+gate);
-            else return Fail(Failure::Vector,"masked carry output");
+            else {
+                // A masked integer add may be used solely for addressing.
+                // Keep its data result, but never invent the wave carry.
+                // Both words remain unavailable until a subsequent write.
+                for (U j=v->mask_dst;j<=v->mask_dst+1u;++j) {
+                    regs[j].clear();
+                    block.WriteMask(j,false);
+                    block.uniform.reset(j);
+                }
+                return true;
+            }
         }
         const auto bits=b.Assign("sext i1 "+flag+" to i32");
         regs[v->mask_dst]=regs[v->mask_dst+1]=bits;
-        block.mask.set(v->mask_dst).set(v->mask_dst+1);
+        block.WriteMask(v->mask_dst,true);
+        block.WriteMask(v->mask_dst+1,true);
         block.uniform.set(v->mask_dst,same).set(v->mask_dst+1,same);
         if (v->writes_exec) {
             regs[kExec]=regs[kExec+1]=bits;
@@ -931,14 +1384,56 @@ struct Writer {
             const auto ptr=b.Assign("getelementptr inbounds i32, i32 addrspace(1)* "+
                                     Memory(slot)+", i64 "+offset);
             auto value=b.Assign("load i32, i32 addrspace(1)* "+ptr+", align 4");
-            if (entry.output.layer && block.mandatory && (ins.opcode==0 || ins.opcode==2) && !use.dynamic &&
-                binding.resource.kind==ResourceKind::RootMemory)
+            const auto& source=binding.resource;
+            if (entry.output.layer && block.mandatory && !use.dynamic &&
+                (((ins.opcode==0 || ins.opcode==2) && source.kind==ResourceKind::RootMemory) ||
+                 (ins.opcode==8 && source.kind==ResourceKind::Buffer && !source.dynamic && !source.formatted)))
                 layer_words.emplace_back(value,VertexEntry::LayerLoad{use.resource,use.offset_bytes+4*j});
-            scalar_loads.set(dst+j,block.mandatory && ins.opcode<8 && !use.dynamic);
-            block.mask.reset(dst+j);
+            block.scalar_loads.set(dst+j,!use.dynamic);
+            block.WriteMask(dst+j,false);
             block.uniform.set(dst+j);
             regs[dst+j]=use.dynamic?b.Assign("select i1 "+ok+", i32 "+value+", i32 0"):value;
         }
+        return true;
+    }
+
+    bool SampleLevelZero(Block& block,const Instruction& ins,const ResourceUse& use) {
+        const auto image=DecodeImage(ins);
+        if (!image || (image->opcode!=39 && image->opcode!=47) || (ins.lo&0x02002000u) || !image->needs_sampler ||
+            (image->comparison && image->dmask!=1) ||
+            image->r128 || image->unorm || image->tfe || image->lwe || image->auxiliary_bit ||
+            image->vdata+U(std::popcount(image->dmask))>state.vgprs ||
+            use.resource>=entry.fetch_begin || use.sampler>=entry.fetch_begin)
+            return Fail(Failure::Image,"unsupported vertex sample");
+        const auto& tex=entry.bindings[use.resource];
+        const auto& smp=entry.bindings[use.sampler];
+        const bool plain=tex.image && tex.image->kind==ImageKind::D2;
+        if (!tex.image || smp.resource.kind!=ResourceKind::Sampler ||
+            image->comparison!=(tex.image->scalar==ImageScalar::Depth) ||
+            (!(plain && state.allow_plain_array_address) && image->da!=(tex.image->kind==ImageKind::D2Array)))
+            return Fail(Failure::Image,"invalid vertex sample binding");
+        if (tex.metadata_only) {
+            const auto count=InactiveResultCount(*image,*tex.image);
+            if (!count || count!=U(std::popcount(image->dmask)))
+                return Fail(Failure::Image,"unproven empty vertex image");
+            image_uses.push_back({use.resource,use.sampler,*image});
+            for (U j=0;j<count;++j)
+                if (!VectorWrite(block,kV+image->vdata+j,"0")) return false;
+            return true;
+        }
+        if (smp.metadata_only) return Fail(Failure::Image,"live vertex sampler missing");
+        const ImageBinding names{"%tex"+Num(tex.slot),"%samp"+Num(smp.slot),tex.image->kind,tex.image->scalar};
+        // The plain 2D descriptor ignores a supplied layer, but DA still
+        // occupies its original position in the guest address registers.
+        const U dimensions=plain ? 2u+unsigned(image->comparison)+unsigned(image->da) : 3u;
+        if (image->vaddr+dimensions>state.vgprs)
+            return Fail(Failure::Image,"invalid vertex sample coordinate range");
+        const auto args=std::span<const Text>(block.regs).subspan(kV+image->vaddr,dimensions);
+        const auto values=BuildImage(b,*image,names,args);
+        if (!values) return Fail(Failure::Image,"invalid vertex sample coordinates");
+        image_uses.push_back({use.resource,use.sampler,*image});
+        for (U j=0;j<U(std::popcount(image->dmask));++j)
+            if (!VectorWrite(block,kV+image->vdata+j,(*values)[j])) return false;
         return true;
     }
 
@@ -958,7 +1453,7 @@ struct Writer {
             if (count>4 || first+count>kV+state.vgprs)
                 return Fail(Failure::Buffer,"invalid typed vertex load");
             for (U i=0;i<count;++i) {
-                Overwrite(first+i);
+                Overwrite(block,first+i);
                 block.uniform.reset(first+i);
             }
             std::array<Text,4> old;
@@ -1007,6 +1502,44 @@ struct Writer {
         return it->value;
     }
 
+    bool PatchMemory(Block& block,U i) {
+        if (next_transfer>=transfers.size() || transfers[next_transfer].instruction!=i)
+            return Fail(Failure::Buffer,"unproved quad transfer");
+        while (next_transfer<transfers.size() && transfers[next_transfer].instruction==i) {
+            const auto& w=transfers[next_transfer++];
+            if (w.vgpr>=state.vgprs) return Fail(Failure::Register,"quad transfer outside VGPR range");
+            const auto reg=kV+w.vgpr;
+            if (w.op==QuadOp::RowLoad) {
+                const auto index=b.Assign("add i64 "+row_base+", "+Num(w.byte_offset/4));
+                const auto p=b.Assign("getelementptr inbounds i32, i32 addrspace(1)* %rows, i64 "+index);
+                const auto value=b.Assign("load i32, i32 addrspace(1)* "+p+", align 4");
+                if (!VectorWrite(block,reg,value)) return false;
+            } else if (w.op==QuadOp::FactorWrite) {
+                if (kind!=EntryKind::Hull || !block.active || !block.mandatory || block.regs[reg].empty())
+                    return Fail(Failure::Register,"undefined or conditional patch factor");
+                factors[w.byte_offset/4]=block.regs[reg];
+            }
+            // FactorMirror was proved to contain the same six SSA words.
+            // No DS read can address that region in a passthrough patch.
+        }
+        return true;
+    }
+
+    bool FinishHull() {
+        const auto id=b.Assign("zext i32 %vid to i64");
+        const auto base=b.Assign("mul i64 "+id+", 6");
+        for (U j=0;j<factors.size();++j) {
+            if (factors[j].empty()) return Fail(Failure::Exports,"missing patch factor");
+            const auto f=b.Assign("bitcast i32 "+factors[j]+" to float");
+            const auto h=b.Assign("fptrunc float "+f+" to half");
+            const auto index=b.Assign("add i64 "+base+", "+Num(j));
+            const auto p=b.Assign("getelementptr inbounds half, half addrspace(1)* %factors, i64 "+index);
+            b.Emit("store half "+h+", half addrspace(1)* "+p+", align 2");
+        }
+        b.Emit("ret void");
+        return true;
+    }
+
     bool InstructionAt(Block& block,U i) {
         const auto& ins=program.instructions[i];
         pc=ins.pc;
@@ -1018,7 +1551,10 @@ struct Writer {
                 return Fail(Failure::Interface,std::move(error));
             // The guest call writes its link pair and temporary descriptors.
             // Do not expose the stale incoming words as if they were live.
-            if (entry.fetch->adjust) block.mask.set(kVcc).set(kVcc+1);
+            if (entry.fetch->adjust) {
+                block.WriteMask(kVcc,true);
+                block.WriteMask(kVcc+1,true);
+            }
             block.regs[0].clear();
             block.regs[1].clear();
             for (const auto& a:entry.fetch->attributes)
@@ -1036,7 +1572,11 @@ struct Writer {
         case Format::Vop1: case Format::Vop2: case Format::Vop3: case Format::Vopc:
             return Vector(block,ins);
         case Format::Smrd: return ScalarLoad(block,ins,resources.uses[i]);
-        case Format::Mubuf: return ReadBuffer(block,ins,resources.uses[i]);
+        case Format::Ds: return PatchMemory(block,i);
+        case Format::Mubuf:
+            if (kind==EntryKind::Hull) return PatchMemory(block,i);
+            return ReadBuffer(block,ins,resources.uses[i]);
+        case Format::Mimg: return SampleLevelZero(block,ins,resources.uses[i]);
         case Format::Exp: {
             if (!block.active) return Fail(Failure::Exports,"masked vertex export");
             std::array<Text,4> words{};
@@ -1065,6 +1605,8 @@ struct Writer {
         const auto& ins=program.instructions[i];
         const auto& ctrl=program.control[i];
         if (ctrl.action==FlowAction::End) {
+            if (next_transfer!=transfers.size()) return Fail(Failure::Buffer,"incomplete quad memory plan");
+            if (kind==EntryKind::Hull) return FinishHull();
             const auto result=vertex::FinishOutput(b,entry.output,values);
             if (!result) return Fail(Failure::Exports,"incomplete vertex result");
             b.Emit("ret "+entry.output.result_type+" "+*result);
@@ -1177,7 +1719,14 @@ struct Writer {
             if (!Exit(id)) return false;
             if (b.Body().size()>(8u<<20)) return Fail(Failure::Limits,"vertex AIR too large");
         }
-        entry.name=kVertexEntry;
+        if (!image_uses.empty()) {
+            auto samples=std::make_shared<FragmentInfo>();
+            samples->bindings=entry.bindings;
+            samples->images=std::move(image_uses);
+            entry.samples=std::move(samples);
+        }
+        entry.name=kind==EntryKind::Hull ? kQuadHullEntry : kVertexEntry;
+        entry.quad_domain=kind==EntryKind::Domain;
         entry.error_pc=0;
         return true;
     }
@@ -1211,6 +1760,88 @@ VertexModule BuildVertex(std::span<const std::uint32_t> input,const VertexState&
     return result;
 }
 
+VertexModule BuildQuadLocal(std::span<const U> code,U r1,U r2,const vertex::VertexFetchState& input) {
+    VertexModule result;
+    auto& entry=result.entry;
+    try {
+        Text error;
+        auto local=PlanLocalRow(code,r1,r2,input,error);
+        if (!local || local->stride!=QuadGroups::row_bytes || local->fetch.bindings.size()>=kQuadRows) {
+            entry.failure=Failure::Interface;
+            entry.reason=error.empty() ? "unsupported quad vertex row" : std::move(error);
+            return result;
+        }
+        Builder b;
+        b.Label("entry");
+        const auto values=EmitLocalRow(b,*local,"%vid",error);
+        if (values.size()!=QuadGroups::row_bytes/4) {
+            entry.failure=Failure::Register;
+            entry.reason=std::move(error);
+            return result;
+        }
+        const auto id=b.Assign("zext i32 %vid to i64");
+        const auto base=b.Assign("mul i64 "+id+", "+Num(values.size()));
+        for (U j=0;j<values.size();++j) {
+            const auto off=b.Assign("add i64 "+base+", "+Num(j));
+            const auto p=b.Assign("getelementptr inbounds i32, i32 addrspace(1)* %rows, i64 "+off);
+            b.Emit("store i32 "+values[j]+", i32 addrspace(1)* "+p+", align 4");
+        }
+        b.Emit("ret void");
+        entry.fetch=std::move(local->fetch);
+        entry.bindings=entry.fetch->bindings;
+        entry.uses_parameters=true;
+        entry.name=kQuadLocalEntry;
+        // The fixed LS prologue contains a validated indirect fetch call,
+        // which intentionally isn't a normal intraprocedural control-flow edge.
+        // Four prologue operations, two-word DS stores, one S_ENDPGM.
+        entry.instruction_count=U(5+(code.size()-6)/2);
+        result.ir=ModuleText(b,entry,EntryKind::Local);
+    } catch (...) {
+        result={};
+        result.entry.failure=Failure::Unsupported;
+    }
+    return result;
+}
+
+static VertexModule BuildPatch(std::span<const U> code,const VertexState& state,QuadStage stage,
+                               std::optional<QuadGroups::Group> group,U config=IndexedQuad::config) {
+    VertexModule result;
+    try {
+        Writer writer(state);
+        writer.indexed_domain=stage==QuadStage::IndexedDomain;
+        writer.ls_hs_config=config;
+        if (!group || (!writer.indexed_domain && stage!=QuadStage::Hull && stage!=QuadStage::Domain)) {
+            result.entry.failure=Failure::State;
+            return result;
+        }
+        writer.kind=stage==QuadStage::Hull ? EntryKind::Hull : EntryKind::Domain;
+        writer.group=*group;
+        if (!writer.Prepare(code) || !writer.Graph() || !writer.Write()) {
+            result.entry.failure=writer.entry.failure;
+            result.entry.error_pc=writer.entry.error_pc;
+            result.entry.reason=std::move(writer.entry.reason);
+            return result;
+        }
+        result.ir=ModuleText(writer.b,writer.entry,writer.kind);
+        result.entry=std::move(writer.entry);
+    } catch (...) {
+        result={};
+        result.entry.failure=Failure::Unsupported;
+    }
+    return result;
+}
+
+VertexModule BuildQuadStage(std::span<const U> code,const VertexState& state,QuadStage stage,
+                            const QuadGroups& groups) {
+    return BuildPatch(code,state,stage,stage==QuadStage::IndexedDomain ? std::nullopt : groups.At(0));
+}
+
+VertexModule BuildIndexedDomain(std::span<const U> code,const VertexState& state,U config) {
+    const auto mesh=IndexedMesh::ForDomain(config,code);
+    const U capacity=mesh ? mesh->capacity : IndexedQuad::capacity;
+    return BuildPatch(code,state,QuadStage::IndexedDomain,QuadGroups::Group{0,capacity,capacity},config);
+}
+
 std::optional<std::string> CombineStages(std::string_view vs,const VertexEntry& entry,
                                           std::string_view ps) {
     // Inputs are the canonical single-entry modules from BuildVertex and
@@ -1235,7 +1866,8 @@ std::optional<std::string> CombineStages(std::string_view vs,const VertexEntry& 
         const auto& layout=entry.sections;
         if (layout.metadata>=vs.size() || layout.metadata<=header.size()) return {};
         Metadata original;
-        const auto signature=Signature(original,entry);
+        const auto kind=entry.quad_domain ? EntryKind::Domain : EntryKind::Vertex;
+        const auto signature=Signature(original,entry,kind);
         original.Finish();
         if (vs.substr(layout.metadata)!=original.data) return {};
 
@@ -1244,7 +1876,7 @@ std::optional<std::string> CombineStages(std::string_view vs,const VertexEntry& 
         // graph. Globally named module flags appear once on the fragment.
         Metadata stage;
         stage.counter=first;
-        if (Signature(stage,entry)!=signature) return {};
+        if (Signature(stage,entry,kind)!=signature) return {};
         Text merged;
         merged.reserve(vs.size()+ps.size());
         merged+=ps;

@@ -153,7 +153,7 @@ bool StaleAaWith1xRaster(const MetalGraphicsState& s) {
 // deliberately outside the accepted profile.
 bool Supported(const MetalGuestDraw& draw,const DirectColorMasks& colors,U raster_samples) {
     const bool eqaa=raster_samples==2;
-    if(raster_samples!=1 && (!eqaa || !DirectEqaaDraw(draw)))return false;
+    if(raster_samples!=1 && (!eqaa || (!DirectEqaaDraw(draw) && !DirectMsaa2HdrDraw(draw))))return false;
     const auto& s=draw.state;
     const auto& c=s.shaders;
     if(colors.DepthOnly()) {
@@ -190,6 +190,10 @@ bool Supported(const MetalGuestDraw& draw,const DirectColorMasks& colors,U raste
            NeedsReversedAlphaFetch(rt.info,c.blend_control[i]))return false;
     }
     return true;
+}
+
+bool FirstVertexRaster(const MetalGraphicsState& s) {
+    return s.primitive==4 && !s.primitive_restart && !(s.polygon_control&(1u<<19));
 }
 
 const char* TriangleRestriction(const MetalGuestDraw& d) {
@@ -235,6 +239,11 @@ constexpr std::array<U,2> base_adds{(37u<<25)|8u,(37u<<25)|(3u<<17)|(3u<<9)|9u};
 bool ZeroFetchBases(const MetalGraphicsState& s) {
     const auto& vs=s.Program(Stage::Vs);
     return ((vs.Resources2()>>1)&31)>=10 && !vs.UserData()[8] && !vs.UserData()[9];
+}
+
+bool ReplayEndpoints(const MetalGuestDraw& draw) {
+    return !TriangleRestriction(draw) && !draw.indices && !draw.resolved_indirect &&
+           draw.state.index_offset%3==0 && FirstVertexRaster(draw.state);
 }
 
 bool CaptureFetch(const MetalShaderInputMemory& memory,const MetalGraphicsState& s,
@@ -543,11 +552,12 @@ std::optional<DirectColorMasks> DirectColors(const MetalGraphicsState& s,bool al
 
 std::optional<DirectLink> BuildDirectLink(
     const MetalShaderInputMemory& memory,const MetalGuestDraw& draw,
-    Words vertex_gcn,Words pixel_gcn,DirectLinkCaps caps,std::string& error) {
+    Words vertex_gcn,Words pixel_gcn,DirectLinkCaps caps,std::string& error,
+    std::vector<std::uint32_t>* failed_triplet_fetch) {
     auto reject=[&](const char* reason)->std::optional<DirectLink>{error=reason;return {};};
     const auto& s=draw.state;
     const auto colors=DirectColors(s,caps.allow_rg_zero_alpha,caps.allow_depth_only);
-    const U samples=caps.allow_eqaa && DirectEqaaDraw(draw)?2:1;
+    const U samples=caps.allow_eqaa && (DirectEqaaDraw(draw) || DirectMsaa2HdrDraw(draw))?2:1;
     if(!colors || !Supported(draw,*colors,samples))return reject("Unsupported Direct graphics registers or color mask");
     if(s.shaders.z_export_format && !colors->DepthOnly() && !caps.allow_depth_export)
         return reject("Direct fragment depth export unavailable");
@@ -619,8 +629,25 @@ std::optional<DirectLink> BuildDirectLink(
     }
     if(link.passthrough_p0!=passthrough)
         return reject("Unproved Direct passthrough input");
+    // MOV selector 2 is the untouched P0 coefficient. A second flat varying
+    // preserves it per instance without recovering the other two endpoints.
+    if(triplet && caps.native_first_vertex && (samples==1 || DirectMsaa2HdrDraw(draw)) && FirstVertexRaster(s)) {
+        io.first_vertex_param=direct::FirstVertexParam(io,pixel);
+        if(!io.first_vertex_param && !calls_fetch && ReplayEndpoints(draw)) {
+            io.replay_endpoints=true;
+            io.first_vertex_param=direct::FirstVertexParam(io,pixel);
+            if(!io.first_vertex_param)io.replay_endpoints=false;
+        }
+        if(io.first_vertex_param)triplet=false;
+    }
     if(triplet) {
-        if(samples!=1 || !caps.allow_triplet || !caps.primitive_id)return reject("Direct triangle gather unavailable");
+        // The gather reads the three submitted vertices by primitive ID,
+        // which does not depend on the sample count. Besides single-sample
+        // targets, allow it on the 2x MSAA HDR scene (Home shore foam and car
+        // materials, R494), never on EQAA. The interior sky varied run to
+        // run (R487-R491) with and without it, so it is not a known cause.
+        const bool gather_samples=samples==1 || (caps.allow_msaa_triplet && DirectMsaa2HdrDraw(draw));
+        if(!gather_samples || !caps.allow_triplet || !caps.primitive_id)return reject("Direct triangle gather unavailable");
         if(!calls_fetch)return reject("Direct gather without fetch");
         if(const auto* reason=TriangleRestriction(draw))return reject(reason);
     }
@@ -631,7 +658,13 @@ std::optional<DirectLink> BuildDirectLink(
     }
     if(triplet) {
         io.triplet=direct::triangle::FindTriplet(Code(fetch).subspan(adjusted?2:0),vertex,pixel,io);
-        if(!io.triplet)return reject("Unproved Direct triangle dataflow");
+        if(!io.triplet) {
+            // Preserve the exact fetch already decoded for this failed link;
+            // rereading guest memory after the decline can observe another draw.
+            if(failed_triplet_fetch && link.fetch_words<=link.fetch.size())
+                failed_triplet_fetch->assign(link.fetch.begin(),link.fetch.begin()+link.fetch_words);
+            return reject("Unproved Direct triangle dataflow");
+        }
     }
     // Only a data-less export immediately after s_mov_b64 exec,0 on the
     // same path is a kill. The full compiler independently checks exits.
@@ -657,7 +690,7 @@ std::optional<DirectLink> BuildDirectLink(
 }
 
 bool VerifyDirectVertex(const DirectLink& link,const MetalMslSource& shader,std::string& error) {
-    if(Signature(link,shader))return true;
+    if(!link.io.first_vertex_param && Signature(link,shader))return true;
     error="Direct vertex signature does not match its native exports";
     return false;
 }
@@ -679,7 +712,10 @@ bool MatchesDirectLink(const DirectLink& link,const MetalShaderInputMemory& memo
        io.input_addr!=c.ps_input_addr || io.num_interp!=c.num_interp || io.baryc!=c.barycentric_control ||
        io.target_mask!=colors->target || io.spi_color_format!=colors->exports ||
        io.shader_mask!=colors->shader ||
-       (io.triplet && (TriangleRestriction(draw) || !link.fetch_words)))return false;
+       (io.first_vertex_param && (!FirstVertexRaster(s) || (link.raster_samples!=1 && !DirectMsaa2HdrDraw(draw)))) ||
+       (io.replay_endpoints && (!io.first_vertex_param || !ReplayEndpoints(draw) || link.fetch_words)) ||
+       (io.triplet && (TriangleRestriction(draw) || !link.fetch_words ||
+                       (link.raster_samples!=1 && !DirectMsaa2HdrDraw(draw)))))return false;
     for(U i=0;i<io.targets.size();++i)
         if(io.targets[i]!=(i<colors->Count()?direct::IoTarget::Float:direct::IoTarget::Absent))return false;
     for(U n=0;n<io.num_interp;++n) {
@@ -699,46 +735,97 @@ bool MatchesDirectLink(const DirectLink& link,const MetalShaderInputMemory& memo
 }
 // Probe only the layout consumed by the matched S_BUFFER_LOAD_DWORDs.
 // Never return an address, descriptor or unrestricted guest word.
-std::optional<DirectPatchLayout> InspectDirectPatchLayout(const MetalShaderInputMemory& memory,
-        const MetalGraphicsState& s, Words hs, Words vs) {
+static std::optional<DirectPatchLayout> PatchLayoutWords(const MetalShaderInputMemory& memory,
+        const MetalGraphicsState& s, Words hs, Words vs, bool authorize = false) {
     if (s.primitive!=9 || s.stage_enable!=0x45 || hs.size()<29 || vs.size()<6 ||
-        hs[0]!=0xbeeb03ff || vs[0]!=0xbeeb03ff || memory.HasReader()) return {};
+        hs[0]!=0xbeeb03ff || vs[0]!=0xbeeb03ff) return {};
     const U cp=(s.ls_hs_config>>8)&63, threads=(s.ls_hs_config>>14)&63;
     const bool quad=cp==4 && threads==1;
     const bool wide=cp==18 && threads==4;
-    if (quad) {
+    const bool compact=wide && hs[4]==0xc08a0318;
+    // Twenty-point patches occur in two physical layouts. Select the
+    // 32-byte LS form only via its distinct ten-entry profile below.
+    const auto kernel = direct::IndexedMesh::Packed(s.ls_hs_config);
+    if (kernel && (hs.size()!=kernel->hull_words || vs.size()!=(kernel->ShortRow()?990u:979u) ||
+                   hs[4]!=0xc0880310 || s.Program(Stage::Vs).Resources1()!=0x32c0313 ||
+                   s.Program(Stage::Hs).Resources1()!=(kernel->ShortRow()?0x2c030fu:0x2c030eu))) return {};
+    const bool packed=(kernel || cp==19 || (cp==20 && s.ls_hs_config!=0x1140a) ||
+                       s.ls_hs_config==0x1160b) && threads==4 &&
+                      (hs[4]==0xc0880310 || (cp==20 && hs[4]==0xc0880314));
+    U local_stride=quad?36u:compact?16u:24u;
+    if (compact || packed) {
+        if (hs[2]!=0xd2ba0000 || hs[3]!=0x04010006) return {};
+        const U moves=compact?0xbe900307:0xbe940307;
+        for(U i=0;i<4;i++) if(hs[i+5]!=moves+i*0x10001u)return {};
+        if(compact) {
+            constexpr std::array<U,7> prefix{0x084602f2,0xbe8c0406,0xbe8e0408,0xc2a40d03,0xbe8a0408,0xbe880406,0xc2030901};
+            if(vs.size()<9 || hs[12]!=0xc2071100 || hs[13]!=0xc2051102 ||
+               !std::ranges::equal(vs.subspan(2,7),prefix)) return {};
+        } else if (((kernel && kernel->ShortRow()) || s.ls_hs_config==0x1140c || s.ls_hs_config==0x1160b) &&
+                   (hs.size()==1244 || hs.size()==1223 || s.Program(Stage::Hs).Resources1()==0x2c030f)) {
+            if ((hs.size()!=1223 && (hs.size()!=1244 || s.ls_hs_config!=0x1140c)) || vs.size()!=990 || hs[12]!=0xc2051500 || hs[13]!=0xc2031502 ||
+                vs[2]!=0x087e02f2 || vs[3]!=0xc2040506 || vs[4]!=0xc2048503 ||
+                vs[5]!=0xc2030501 || s.Program(Stage::Hs).Resources1()!=0x2c030f) return {};
+        } else if(hs[12]!=0xc2051500 || hs[13]!=0xc2031502 ||
+                  vs[2]!=0x087602f2 || vs[3]!=0xc2048506 || vs[4]!=0xc2040503 || vs[5]!=0xc2030501)return {};
+    } else if (quad) {
         if(hs[2]!=0xd2900006 || hs[3]!=0x02210101 || hs[4]!=0xc2058500 || hs[28]!=0xc2030502 ||
            vs[2]!=0xc2040506 || vs[3]!=0xc2048503 || vs[4]!=0xc20d0501)return {};
     } else {
         // Match paired prologues, not individual loads from unrelated shaders.
-        // All four forms copy the unaligned user quartet to s[20:23].
+        // These forms copy the unaligned user quartet to s[20:23].
         struct Profile {
-            U points, lanes, table_load, layout_pc;
+            U points, lanes, table_load, layout_pc, stride;
             std::array<U,2> hull_loads;
             std::array<U,4> domain_prefix;
         };
         static constexpr Profile profiles[]{
-            {16,4,0xc0880310,12,{0xc2051500,0xc2031502},{0x087e02f2,0xc2040506,0xc2048503,0xc2030501}},
-            {8,3,0xc0880314,12,{0xc2071500,0xc2051502},{0x060c0300,0xc2280506,0xc2288503,0xc2290501}},
-            {8,4,0xc0880310,12,{0xc2031500,0xc2051502},{0x088002f2,0xc22e0506,0xc22e8503,0xc22f0501}},
-            {18,4,0xc0880314,9,{0xc2031500,0xc2051502},{0x08b402f2,0xc2040506,0xc2048503,0xc2020501}},
+            {18,4,0xc0880310,12,24,{0xc2051500,0xc2031502},{0x087e02f2,0xc2040506,0xc2048503,0xc2030501}},
+            {16,4,0xc0880310,12,24,{0xc2051500,0xc2031502},{0x087e02f2,0xc2040506,0xc2048503,0xc2030501}},
+            {8,3,0xc0880314,12,24,{0xc2071500,0xc2051502},{0x060c0300,0xc2280506,0xc2288503,0xc2290501}},
+            {8,4,0xc0880310,12,24,{0xc2031500,0xc2051502},{0x088002f2,0xc22e0506,0xc22e8503,0xc22f0501}},
+            {18,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x089c02f2,0xc22a0506,0xc22a8503,0xc22b0501}},
+            {18,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x08b402f2,0xc2040506,0xc2048503,0xc2020501}},
+            {18,4,0xc0880314,12,24,{0xc2051500,0xc2031502},{0x087602f2,0xc2048506,0xc2040503,0xc2030501}},
+            {22,4,0xc0880314,12,24,{0xc2051500,0xc2031502},{0x087602f2,0xc2048506,0xc2040503,0xc2030501}},
+            {22,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x089c02f2,0xc22a0506,0xc22a8503,0xc22b0501}},
+            {18,4,0xc0880310,12,24,{0xc2051500,0xc2031502},{0x087602f2,0xc2048506,0xc2040503,0xc2030501}},
+            {20,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x089c02f2,0xc22a0506,0xc22a8503,0xc22b0501}},
+            {20,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x06060300,0xc2120506,0xc2128503,0xc2130501}},
+            {16,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x08b002f2,0xc2040506,0xc2048503,0xc2020501}},
+        {22,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x08b002f2,0xc2040506,0xc2048503,0xc2020501}},
+        {24,4,0xc0880314,9,32,{0xc2031500,0xc2051502},{0x08b002f2,0xc2040506,0xc2048503,0xc2020501}},
+            {16,4,0xc0880310,10,32,{0xc2051500,0xc2031502},{0x06080300,0xc2040506,0xc2048503,0xc2030501}},
+        {20,4,0xc0880310,10,32,{0xc2051500,0xc2031502},{0x06080300,0xc2040506,0xc2048503,0xc2030501}},
+            {22,4,0xc0880310,10,32,{0xc2051500,0xc2031502},{0x06080300,0xc2040506,0xc2048503,0xc2030501}},
+            {24,4,0xc0880310,10,32,{0xc2051500,0xc2031502},{0x06080300,0xc2040506,0xc2048503,0xc2030501}},
+            {24,4,0xc0880310,10,32,{0xc2051500,0xc2031502},{0x089402f2,0xc2040506,0xc2048503,0xc2020501}},
         };
+        // The narrow 18-point kernel also has a short-row register allocation.
+        // Its domain prologue, HS register count and program lengths must agree.
+        if (cp==18 && threads==4 && hs[4]==0xc0880310 &&
+            (vs[2]==0x087e02f2 || hs.size()==1223 || s.Program(Stage::Hs).Resources1()==0x2c030f) &&
+            (s.ls_hs_config!=0x1120d || vs[2]!=0x087e02f2 || vs.size()!=990 ||
+             hs.size()!=1223 || s.Program(Stage::Hs).Resources1()!=0x2c030f)) return {};
         const auto profile=std::ranges::find_if(profiles,[&](const Profile& p) {
-            return p.points==cp && p.lanes==threads;
+            return p.points==cp && p.lanes==threads && hs[4]==p.table_load &&
+                   std::ranges::equal(hs.subspan(p.layout_pc,2),p.hull_loads) &&
+                   std::ranges::equal(vs.subspan(2,4),p.domain_prefix);
         });
-        if (profile==std::end(profiles) || hs[2]!=0xd2ba0000 || hs[3]!=0x04010006 ||
-            hs[4]!=profile->table_load || !std::ranges::equal(hs.subspan(profile->layout_pc,2),profile->hull_loads) ||
-            !std::ranges::equal(vs.subspan(2,4),profile->domain_prefix)) return {};
+        if (profile==std::end(profiles) || hs[2]!=0xd2ba0000 || hs[3]!=0x04010006) return {};
         if (profile->layout_pc==12 && (hs[9]!=0xbf8c007f || hs[10]!=0xe0042000 ||
             hs[11]!=(threads==3?0x80040800u:0x80040300u))) return {};
-        for (U i=0;i<4;++i) if(hs[5+i]!=0xbe940307u+0x10001u*i)return {};
+        const bool extra_load=profile->layout_pc==10;
+        if (extra_load && hs[5]!=0xc0d801ac) return {};
+        for (U i=0;i<4;++i) if(hs[5+extra_load+i]!=0xbe940307u+0x10001u*i)return {};
+        local_stride=profile->stride;
     }
     const auto& hull=s.Program(Stage::Hs);
     const auto& domain=s.Program(Stage::Vs);
-    const U start=quad?4:7;
-    if(((hull.Resources2()>>1)&31)<start+4 || ((domain.Resources2()>>1)&31)<8)return {};
+    const U start=quad?4:7, domain_start=compact?6:4;
+    if(((hull.Resources2()>>1)&31)<start+4 || ((domain.Resources2()>>1)&31)<domain_start+4)return {};
     const auto a=direct::DecodeBuffer(hull.UserData().subspan(start,4));
-    const auto b=direct::DecodeBuffer(domain.UserData().subspan(4,4));
+    const auto b=direct::DecodeBuffer(domain.UserData().subspan(domain_start,4));
     if (!a || !b || a->unbound || b->unbound || a->address!=b->address ||
         a->byte_length<12 || b->byte_length<28)return {};
     const auto& map=memory.map;
@@ -747,10 +834,46 @@ std::optional<DirectPatchLayout> InspectDirectPatchLayout(const MetalShaderInput
     const GuestMemoryRange range{a->address,sizeof(words)};
     if (map.RangeMayFileAlias(range.address,range.size) || !ReadFetch(memory,a->address,words) ||
         map.WrittenSince(before,range))return {};
-    // These are diagnostic observations, not authorization to dispatch.
-    if(words[0]!=(quad?36u:wide?32u:24u) || !words[1] || words[1]>1024 || !words[6] || words[6]>32768 ||
+    // Observation is weaker than validation: dispatch also requires the exact physical LDS layout.
+    if(words[0]!=local_stride || !words[1] || words[1]>1024 || !words[6] || words[6]>32768 ||
        !words[2] || words[2]>256 || words[3]>65536 || ((words[1]|words[3]|words[6])&3))return {};
-    return DirectPatchLayout{words[0],words[1],words[2],words[3],words[6]};
+    const DirectPatchLayout layout{words[0],words[1],words[2],words[3],words[6]};
+    if (authorize && direct::IndexedMesh::Find(s.ls_hs_config)) {
+        const auto mesh=direct::IndexedMesh::ForDomain(s.ls_hs_config,vs);
+        if (!mesh || !mesh->Paired(hs,vs,domain.Resources1()) ||
+            (mesh->Extra() && hull.Resources1() !=
+                ((mesh->config == 0x1100a || (mesh->config == 0x11609 && hs.size()==1255)) ? 0x2c0310u : 0x2c0311u))) return {};
+        if (s.ls_hs_config == 0x1100b && (hs.size()!=1282 || vs.size()!=1197 ||
+            hull.Resources1()!=0x2c0312 || domain.Resources1()!=0x32c0317)) return {};
+        if (mesh->Eight() && (hs.size()!=1276 || vs.size()!=1039 ||
+            hull.Resources1()!=0x2c030d || domain.Resources1()!=0x32c0318)) return {};
+        if ((s.ls_hs_config==0xbf31140c || s.ls_hs_config==0xc001140c) &&
+            (hs.size()!=1229 || vs.size()!=979 || hull.Resources1()!=0x2c030e ||
+             domain.Resources1()!=0x32c0313)) return {};
+        if (packed && (hs[4]!=0xc0880310 || hs[9]!=0xbf8c007f || hs[10]!=0xe0042000 ||
+                       hs[11]!=0x80040300)) return {};
+        if (compact || !mesh->Matches(layout) || words[4] != direct::QuadGroups::factor_bytes ||
+            words[5] != mesh->InputBytes() + mesh->capacity * mesh->PatchBytes() ||
+            words[5] + mesh->capacity * words[4] > 16384) return {};
+    }
+    if (authorize && s.ls_hs_config == direct::IndexedQuad::config &&
+        (!compact || !direct::IndexedQuad::Matches(layout, s.ls_hs_config,
+            direct::IndexedQuad::points, words[4], words[5]))) return {};
+    return layout;
+}
+
+std::optional<DirectPatchLayout> InspectDirectPatchLayout(const MetalShaderInputMemory& memory,
+        const MetalGraphicsState& s, Words hs, Words vs) {
+    if (memory.HasReader()) return {};
+    return PatchLayoutWords(memory, s, hs, vs);
+}
+
+std::optional<DirectPatchLayout> ReadDirectQuadLayout(const MetalShaderInputMemory& memory,
+        const MetalGraphicsState& s, Words hs, Words vs) {
+    if ((s.ls_hs_config != 0x4440 && s.ls_hs_config != direct::IndexedQuad::config &&
+         !direct::IndexedMesh::Find(s.ls_hs_config)) ||
+        s.tess_config != 0x4a) return {};
+    return PatchLayoutWords(memory, s, hs, vs, true);
 }
 
 std::vector<U> DirectLocalFetchCode(const MetalShaderInputMemory& memory, const MetalGraphicsState& s,
@@ -770,7 +893,7 @@ std::vector<U> DirectLocalFetchCode(const MetalShaderInputMemory& memory, const 
     if (!CaptureFetch(memory, s, link, code, false, adjusted, Stage::Ls)) return {};
     // Only consecutive s_load_dwordx4 groups rooted at s[2:3]. Never
     // publish a partial table or any pointer, record count or payload.
-    if (controls && (link.fetch_words == 10 || link.fetch_words == 14)) {
+    if (controls && (link.fetch_words == 6 || link.fetch_words == 10 || link.fetch_words == 14)) {
         const auto& ls = s.Program(Stage::Ls);
         const auto data = ls.UserData();
         const Address base = data[2] | (Address{data[3]} << 32);

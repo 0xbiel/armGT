@@ -125,6 +125,12 @@ void ScalarLaneSpills() {
                read(0,7),read(3,6),out,0x7e020207u},true,true);
         // Recycle v7 after a control-flow join, under proved whole-quad EXEC.
         check({wqm,load,wait,save(0,4),read(0,6),out,cmp,skip,nop,0x100e0006u,0x7e000307u},true);
+        // A full overwrite may also be MOV or a three-input ALU.
+        constexpr U fma7=0xd2820007u, args=6u|(256u<<9)|(256u<<18);
+        check({wqm,load,wait,save(0,4),read(0,6),out,cmp,skip,nop,0x7e0e0206u,0x7e000307u},true);
+        check({wqm,load,wait,save(0,4),read(0,6),out,cmp,skip,nop,fma7,args,0x7e000307u},true);
+        check({wqm,load,wait,save(0,4),read(0,6),out,0xbefe0480u,fma7,args,0x7e000307u},false);
+        check({wqm,load,wait,save(0,4),read(0,6),out,fma7,args|(7u<<9),0x7e000307u},false);
         check({entry,wqm,save(0,8),0xbe880380u,0x7e000280u,read(0,8),restore},true);
     }
     check({load,wait,save(0,4),read(1,6),out},false); // unwritten slot
@@ -242,6 +248,13 @@ void FragmentDepth() {
     const auto masked=air::Build(kill,state);
     assert(masked && masked.entries[0].writes_depth && masked.entries[0].may_discard);
     assert(masked.ir.find("call void @air.discard_fragment()")!=Text::npos);
+    auto early_state=state;
+    early_state.io.depth_shader_control=0x2011;
+    const auto early=air::Build(code,early_state);
+    assert(CompileFragment(code,early_state) && early && early.entries[0].writes_depth);
+    assert(!early.entries[0].may_discard && !early.entries[0].approximate);
+    assert(early.ir.find("!\"air.depth_qualifier\", !\"air.less\"")!=Text::npos);
+    assert(!CompileFragment(kill,early_state) && !air::Build(kill,early_state));
     kill[1]+=1; // bypass EXEC clear
     assert(!CompileFragment(kill,state) && !air::Build(kill,state));
 

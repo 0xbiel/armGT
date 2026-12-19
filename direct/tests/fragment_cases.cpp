@@ -13,6 +13,33 @@ using U = Word;
 constexpr U kZero = 128, kHalf = 240, kOne = 242, kTwo = 244, kLiteral = 255;
 constexpr U V(U n) { return n + 256; }
 
+struct PackBitsCase {
+    Case id;
+    const char* name;
+    std::array<U, 4> words;
+};
+constexpr std::array pack_bits_cases{
+    PackBitsCase{Case::PackSubnormal, "fp16-rtz-subnormal-and-normal-edges",
+        {0x337ffff0u, 0xb37ffff0u, 0x387ffff0u, 0xb87ffff0u}},
+    PackBitsCase{Case::PackFiniteLimit, "fp16-rtz-rounded-overflow-sign-and-normal",
+        {0x477fdff0u, 0xc77ffff0u, 0x477feff0u, 0xc0003ff0u}},
+    PackBitsCase{Case::PackSpecial, "fp16-rtz-infinity-quiet-nan-payload",
+        {0x7f7ffff0u, 0xff7ffff0u, 0x7f800010u, 0xffc7b000u}},
+    PackBitsCase{Case::PackNearZero, "fp16-rtz-negative-zero-and-rounding",
+        {0u, 0x80000000u, 0x3f8017f0u, 0xbf8017f0u}},
+};
+
+U ReferenceHalfRtz(U bits) {
+    const U sign = (bits >> 16) & 0x8000u;
+    const U m = bits & 0x7fffffffu;
+    if (m >= 0x7f800000u)
+        return sign | 0x7c00u | (m == 0x7f800000u ? 0u : (0x200u | ((m >> 13) & 1023u)));
+    if (m >= 0x47800000u) return sign | 0x7bffu;
+    if (m >= 0x38800000u) return sign | ((m - 0x38000000u) >> 13);
+    if (m < 0x33800000u) return sign;
+    return sign | (((m & 0x7fffffu) | 0x800000u) >> (126 - (m >> 23)));
+}
+
 // Synthetic Sea Islands instruction fields. These programs never access
 // guest addresses. Their resource descriptors are symbolic user SGPRs.
 struct Program {
@@ -181,6 +208,28 @@ std::vector<Fixture> Cases() {
         p.Float(2, 1.0f / 3.0f); p.Mov(3, kTwo);
         p.Binary(47, 4, V(0), 1); p.Binary(47, 5, V(2), 3);
         p.Export(4, 5, 0, 0, 0, true);
+        tests.push_back(p.Finish());
+    }
+    for (const auto& edge : pack_bits_cases) {
+        Program p(edge.id, edge.name);
+        p.Position();
+        p.Unary(7, 15, V(0));
+        for (U i = 0; i < 4; ++i) {
+            p.Literal(4 + i, edge.words[i]);
+            p.Binary(37, 4 + i, V(15), 4 + i);
+        }
+        p.Binary(47, 8, V(4), 5);
+        p.Binary(47, 9, V(6), 7);
+        // Export integer representations as exactly representable floats,
+        // not half color components that may flush or canonicalize on export.
+        for (U i = 0; i < 2; ++i) {
+            p.Binary(27, 4 + 2*i, kLiteral, 8 + i);
+            p.Put(0xffffu);
+            p.Binary(22, 5 + 2*i, 144, 8 + i);
+            p.Unary(6, 4 + 2*i, V(4 + 2*i));
+            p.Unary(6, 5 + 2*i, V(5 + 2*i));
+        }
+        p.Export(4, 5, 6, 7);
         tests.push_back(p.Finish());
     }
     {
@@ -389,6 +438,14 @@ Pixel Expected(Case id, U attachment, U x, U y) {
     case Case::Bitfield: return {243, -13, 26, 27};
     case Case::Carry: return {1, 1, 0, 1};
     case Case::Pack: return {1, -1, 0.333251953125f, 2};
+    case Case::PackSubnormal: case Case::PackFiniteLimit: case Case::PackSpecial: case Case::PackNearZero:
+        for (const auto& edge : pack_bits_cases) {
+            if (edge.id != id) continue;
+            const auto& w = edge.words;
+            return {float(ReferenceHalfRtz(w[0] + x)), float(ReferenceHalfRtz(w[1] + x)),
+                    float(ReferenceHalfRtz(w[2] + x)), float(ReferenceHalfRtz(w[3] + x))};
+        }
+        std::abort();
     case Case::MultipleTargets: return attachment ? Pixel{py, px, 1, 0.5f} : Pixel{px, py, 0.5f, 1};
     case Case::Branch: return {px, py, x < kSide / 2 ? 1.0f : 0.25f, 1};
     case Case::LoopBreak: return {0.75f, 0.25f, 3, 1};

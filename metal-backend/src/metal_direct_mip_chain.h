@@ -43,23 +43,26 @@ inline bool DirectMipSample(const direct::FragmentInfo& info, std::size_t descri
         req.first_cube_only || req.first_layer || req.backing_layers != 1 || !req.guest_bytes ||
         req.guest_bytes > DirectMipChain::kBytes || req.backing != MetalGuestTextureType::Texture2D ||
         s.kind != direct::ImageKind::D2 || s.scalar != direct::ImageScalar::Float ||
-        (s.format != Format::Rg16Float && s.format != Format::Rg11b10Float && s.format != Format::Rgba8Srgb && s.format != Format::Rgba8Unorm) ||
+        (s.format != Format::R32Float && s.format != Format::Rg16Float && s.format != Format::Rg11b10Float &&
+         s.format != Format::Rgba16Float && s.format != Format::Rgba8Srgb && s.format != Format::Rgba8Unorm) ||
         s.depth != 1 || s.layers != 1 || s.samples != 1 || s.levels < 2 || s.levels > DirectMipChain::kLevels ||
         (req.words[3] >> 28) != 9 || ((req.words[3] >> 12) & 255) != ((s.levels - 1) << 4))
         return false;
     const auto& b = info.bindings[descriptor];
     if (b.metadata_only || b.resource.kind != direct::ResourceKind::Image || b.resource.word_count != 8)
         return false;
-    if (s.format == Format::Rg16Float || (s.format == Format::Rgba8Unorm &&
-        b.resource.words[0].source == direct::WordSource::RootWord))
-        return DirectImplicitMipSample(info, descriptor, req);
+    if (s.format == Format::R32Float) return DirectSurfaceMipSample(info, descriptor, req);
+    if (s.format == Format::Rg16Float || s.format == Format::Rgba16Float ||
+        ((s.format == Format::Rgba8Unorm || s.format == Format::Rgba8Srgb) &&
+         b.resource.words[0].source == direct::WordSource::RootWord))
+        return DirectRootMipSample(info, descriptor, req);
     for (unsigned j = 0; j < 8; ++j)
         if (b.resource.words[j].source != direct::WordSource::UserSGPR) return false;
     bool seen = false;
     for (const auto& op : info.images) {
         if (op.resource != descriptor) continue;
         const auto& i = op.instruction;
-        if (i.opcode != 36 || (i.dmask != 15 && i.dmask != 7) || i.unorm || i.da != req.array ||
+        if ((i.opcode != 36 && i.opcode != 32) || (i.dmask != 15 && i.dmask != 7) || i.unorm || i.da != req.array ||
             !i.needs_sampler || i.tfe || i.r128 || i.lwe || op.sampler >= info.bindings.size()) return false;
         seen = true;
     }
@@ -105,15 +108,20 @@ inline std::optional<unsigned> CaptureDirectMipVertex(
     using Upload = DirectBufferUpload;
     const auto& s = draw.state;
     why = "draw";
-    if (draw.indices || draw.indirect_args_address || draw.first_instance || draw.count != 4 ||
-        draw.initiator != 2 || s.instances != 1 || s.index_offset || s.primitive != 5 ||
-        s.shaders.num_interp != 1 || s.shaders.ps_inputs[0] != 0 ||
-        s.shaders.ps_input_ena != 2 || s.shaders.ps_input_addr != 2 || s.shaders.barycentric_control ||
+    const auto& sh = s.shaders;
+    const bool fan = draw.count == 4 && s.primitive == 5 && sh.num_interp == 1 &&
+                     sh.ps_input_ena == 2 && sh.ps_input_addr == 2;
+    const bool pair = draw.count == 6 && s.primitive == 4 && sh.num_interp == 2 &&
+                      sh.ps_input_ena == 1 && sh.ps_input_addr == 1 && sh.ps_inputs[1] == 1;
+    if ((!fan && !pair) || draw.indices || draw.indirect_args_address || draw.first_instance ||
+        draw.initiator != 2 || s.instances != 1 || s.index_offset ||
+        sh.ps_inputs[0] != 0 || sh.barycentric_control ||
         !upload.plan || !upload.Stable(memory) || rows.size() != upload.slices.size() ||
         !vs.fetch || vs.fetch->adjust || vs.fetch_begin > upload.plan->resources.size()) return {};
     why = "flow";
-    const auto z = vertex_mip::Vertex(vertex);
-    if (!z || !vertex_mip::Taps(pixel, taps)) return {};
+    const auto layout = pair ? vertex_mip::Layout::TrianglePair : vertex_mip::Layout::Fan;
+    const auto z = vertex_mip::Vertex(vertex, layout);
+    if (!z || !vertex_mip::Taps(pixel, taps, layout)) return {};
     why = "fetch";
     const auto resources = std::span(upload.plan->resources).subspan(vs.fetch_begin);
     if (!direct::air::vertex::MatchesFetch(*vs.fetch, resources)) return {};
@@ -136,7 +144,7 @@ inline std::optional<unsigned> CaptureDirectMipVertex(
         return r.descriptor_binding == vs.fetch_begin + which;
     });
     if (row == rows.end() || upload.slices[row - rows.begin()].length) return {};
-    // The unindexed fan consumes only vertices [0,3]. Snapshot the whole
+    // Both layouts consume unindexed vertices from zero. Snapshot the whole
     // approved V# to keep Metal bounds and the constant parameters identical.
     why = "range";
     const std::size_t bytes = v.byte_length;
@@ -154,7 +162,7 @@ inline std::optional<unsigned> CaptureDirectMipVertex(
     if (!memory.ReadSubresource(v.address, snapshot.data(), bytes, &gpu) || gpu || !upload.Stable(memory))
         return {};
     why = "varying";
-    auto level = vertex_mip::Constant(a, *z, v.buffer->stride, std::span(snapshot).first(bytes));
+    auto level = vertex_mip::Constant(a, *z, v.buffer->stride, std::span(snapshot).first(bytes), layout);
     if (!level) return {};
     upload.bytes.resize(offset + bytes);
     std::memcpy(upload.bytes.data() + offset, snapshot.data(), bytes);
@@ -177,23 +185,46 @@ inline std::optional<MetalDirectImageRequirement> DirectVertexMip(
         plan.samplers.size() != 1 || plan.sampler_words.size() != 1) return {};
     const auto& req = plan.requirements.front();
     const auto resource = plan.images.front().descriptor_binding;
-    if (req.native.levels < 2 || req.native.format != MetalGuestTextureFormat::Rg11b10Float || req.array ||
+    if (req.native.levels < 2 ||
+        (req.native.format != MetalGuestTextureFormat::Rg11b10Float &&
+         req.native.format != MetalGuestTextureFormat::Rgba8Unorm) ||
         !DirectMipSample(info, resource, req)) return {};
     if (std::ranges::any_of(info.images, [&](const auto& op) {
         return op.resource != resource || op.sampler != plan.samplers.front().descriptor_binding ||
-               op.instruction.dmask != 7 || op.instruction.auxiliary_bit || op.instruction.offset;
+               op.instruction.opcode != 36 ||
+               (op.instruction.dmask != 15 && op.instruction.dmask != 7) ||
+               op.instruction.auxiliary_bit || op.instruction.offset;
     })) return {};
     why = "sampler";
     const auto sampler = DecodeMetalGuestSampler(plan.sampler_words.front(), false);
-    if (!sampler || sampler->depth_compare || sampler->anisotropy != 1 || sampler->min_linear != sampler->mag_linear ||
+    if (!sampler || sampler->depth_compare || sampler->anisotropy != 1 ||
         sampler->reduction != MetalGuestReduction::WeightedAverage || sampler->lod_bias ||
-        sampler->min_lod != 0 || !std::isfinite(sampler->max_lod) || (plan.sampler_words.front()[0] & (1u << 15)))
+        !std::isfinite(sampler->min_lod) || !std::isfinite(sampler->max_lod) ||
+        (plan.sampler_words.front()[0] & (1u << 15))) {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const auto& sw = plan.sampler_words.front();
+            std::fprintf(stderr,
+                "[vertex-mip-sampler] fmt=%u %ux%u lv=%u sw=%08x %08x %08x %08x ok=%u cmp=%u aniso=%u lin=%u/%u red=%u bias=%.3f lod=[%.3f,%.3f]\n",
+                unsigned(req.native.format), req.native.width, req.native.height, req.native.levels,
+                sw[0], sw[1], sw[2], sw[3], unsigned(bool(sampler)),
+                sampler ? unsigned(sampler->depth_compare.has_value()) : 0u,
+                sampler ? sampler->anisotropy : 0u,
+                sampler ? unsigned(sampler->min_linear) : 0u,
+                sampler ? unsigned(sampler->mag_linear) : 0u,
+                sampler ? unsigned(sampler->reduction) : 0u,
+                sampler ? sampler->lod_bias : 0.0f,
+                sampler ? sampler->min_lod : 0.0f,
+                sampler ? sampler->max_lod : 0.0f);
+        }
         return {};
+    }
     const auto level = capture(why);
     if (!level) return {};
     const auto l = *level;
     why = "bounds";
-    if (l >= req.native.levels || l > sampler->max_lod || (l && sampler->mip_filter == MetalGuestMipFilter::None))
+    if (l >= req.native.levels || l < sampler->min_lod || l > sampler->max_lod ||
+        (l && sampler->mip_filter == MetalGuestMipFilter::None))
         return {};
     why = "layout";
     auto result = req;
@@ -283,6 +314,8 @@ inline bool DirectMipStorage(id<MTLTexture> texture, MetalGuestTextureFormat for
         texture.sampleCount != 1 || texture.isSparse || !(texture.usage & MTLTextureUsageShaderRead))
         return false;
     const auto f = texture.pixelFormat;
+    if (format == MetalGuestTextureFormat::R32Float) return f == MTLPixelFormatR32Float;
+    if (format == MetalGuestTextureFormat::Rgba16Float) return f == MTLPixelFormatRGBA16Float;
     if (format == MetalGuestTextureFormat::Rg16Float) return f == MTLPixelFormatRG16Float;
     if (format == MetalGuestTextureFormat::Rg11b10Float) return f == MTLPixelFormatRG11B10Float;
     if (f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatRGBA8Unorm_sRGB) return false;

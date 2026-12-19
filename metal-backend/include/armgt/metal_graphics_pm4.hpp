@@ -127,6 +127,9 @@ struct MetalGraphicsState {
     std::uint32_t color_target_mask = 0;
     std::uint32_t blend_alpha_bits = 0;
     MetalGuestViewport viewport;
+    // CIK PA_CL_UCP_[0..5]_{X,Y,Z,W}, independent of shader CCDIST exports.
+    std::array<std::uint32_t, 24> user_clip_plane_words{};
+    std::uint32_t user_clip_plane_written{};
     MetalGuestScissorRegisters scissor;
     MetalGuestPolyOffset poly_offset;
     MetalGeometryRegisters geometry;
@@ -165,6 +168,13 @@ struct MetalGuestDraw {
     std::optional<MetalIndexBuffer> indices;
     std::uint64_t indirect_args_address = 0;
     std::uint32_t first_instance = 0;
+    // SET_BASE outlives the packet. Retain the origin even after the
+    // renderer has consumed and cleared the pending argument address.
+    bool resolved_indirect = false;
+
+    [[nodiscard]] bool ExplicitlyIndexed() const {
+        return indices.has_value() && !indirect_args_address && !resolved_indirect;
+    }
 };
 
 struct MetalGraphicsPm4LabelWrite {

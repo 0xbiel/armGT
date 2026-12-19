@@ -279,6 +279,12 @@ struct MetalDirectGeometryStages {
     std::shared_ptr<const metal::DirectGeometryPlan> plan;
 };
 
+struct MetalDirectQuadPrograms;
+struct MetalDirectQuadStages {
+    MetalVerifiedShaderProgram ls, hs;
+    std::shared_ptr<const MetalDirectQuadPrograms> programs;
+};
+
 struct MetalVerifiedRasterPrograms {
     MetalVerifiedShaderStage vertex;
     std::optional<MetalVerifiedShaderStage> fragment;
@@ -289,6 +295,7 @@ struct MetalVerifiedRasterPrograms {
     // Published only after a complete Direct pipeline passes reflection.
     std::shared_ptr<const MetalDirectRasterPipeline> direct{};
     std::shared_ptr<const MetalDirectGeometryStages> direct_geometry{};
+    std::shared_ptr<const MetalDirectQuadStages> direct_quad{};
 
     std::size_t FragmentHash() const { return fragment ? fragment->program.spirv.Hash() : 0; }
 };
@@ -397,6 +404,9 @@ struct MetalStoreCoverageInputs {
 struct MetalVerifiedComputeProgram {
     MetalVerifiedShaderStage stage;
     std::array<std::uint32_t, 3> workgroup_size{1, 1, 1};
+    // Metal threads per threadgroup when they differ from the guest
+    // workgroup, e.g. two guest lanes per thread in the generic translator.
+    std::optional<std::array<std::uint32_t, 3>> host_threads;
     std::uint32_t pgm_rsrc1 = 0;
     std::uint32_t pgm_rsrc2 = 0;
     // Descriptor bindings for a store-only guest output and its per-word coverage.
@@ -483,6 +493,10 @@ struct MetalGraphicsProgramCompilers {
     MetalDirectFragmentCompiler direct_fragment = nullptr;
     // A diagnostic backend with no guest SPIR-V compilers or seed caches.
     bool direct_only = false;
+    // Direct-only diagnostics. Separate *actual* omissions from first-use
+    // requests that can complete before a submission is encoded.
+    std::function<void(std::size_t)> direct_missing;
+    struct MetalDirectFirstUse* direct_first_use = nullptr;
 
     explicit operator bool() const { return raster || patch || geometry || (direct_only && direct_fragment); }
 };
@@ -637,6 +651,7 @@ public:
     void SubmitDone();
     bool SubmissionIdle() const;
     bool HasInFlightWork() const;
+    std::uint32_t IdleWaitReasonMask() const;
     void SetCompletionWakeCallback(std::function<void()> cb);
     void SynchronizeGuestMemory();
     void SynchronizeGuestMemoryRange(std::uint64_t address, std::uint64_t size,

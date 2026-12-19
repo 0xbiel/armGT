@@ -271,6 +271,38 @@ void bounded_open_ended() {
     row.resource.words[0].value+=2;
     fail(resolve(),Error::BadBuffer);
 }
+// A nonempty raw buffer shorter than its proven read prefix is accepted
+// only on request, marked short_padded, and authorized for its own range.
+void pad_short() {
+    Synthetic t;
+    constexpr BindingLimits padded{.pad_short_buffers=true};
+    auto r=constants(Kind::Buffer,{0x2000,0,48,0x2000c004u});
+    r.min_bytes=64;
+    fail(ResolveBinding(r,{},t.reader()),Error::ShortRange);
+    auto p=ResolveBinding(r,{},t.reader(),padded);
+    assert(p && p.resources[0].short_padded && p.resources[0].byte_length==48);
+    assert(p.resources[0].address==0x2000 && p.parameters.bytes[1]==48 && !p.resources[0].dummy);
+    t.space=40; // The mapping must still cover the real range.
+    fail(ResolveBinding(r,{},t.reader(),padded),Error::ShortRange);
+    t.space=256;
+    r.words[2].value=64; // Long enough: never marked.
+    p=ResolveBinding(r,{},t.reader(),padded);
+    assert(p && !p.resources[0].short_padded && p.resources[0].byte_length==64);
+    r.words[2].value=48;
+    r.formatted=true; // Typed loads are not covered.
+    fail(ResolveBinding(r,{},t.reader(),padded),Error::ShortRange);
+    r.formatted=false;
+    r.words[2].value=0; // An empty bound range reads all zeros (R494).
+    fail(ResolveBinding(r,{},t.reader()),Error::ShortRange);
+    p=ResolveBinding(r,{},t.reader(),padded);
+    assert(p && p.resources[0].short_padded && p.resources[0].dummy && !p.resources[0].byte_length);
+    assert(!p.resources[0].address && p.parameters.bytes[1]==0);
+    r.formatted=true;
+    fail(ResolveBinding(r,{},t.reader(),padded),Error::ShortRange);
+    auto null=constants(Kind::Buffer,{}); // A null descriptor is never padded.
+    null.min_bytes=4;
+    fail(ResolveBinding(null,{},{},padded),Error::ShortRange);
+}
 void buffers() {
     Synthetic t;
     auto buf=constants(Kind::Buffer,{0x2000,8u<<16,16,0});
@@ -489,10 +521,62 @@ void adjacent() {
     batch.read={};
     fail(ResolveBindings(resources,initial,batch), Error::NoReader);
 }
+void single_descriptor() {
+    for (U case_id = 0; case_id < 4096; ++case_id) {
+        const auto k = static_cast<Kind>(case_id % 4);
+        auto r = k == Kind::RootMemory ? root(0, 64, bool(case_id & 16)) :
+                 k == Kind::Buffer ? constants(k, {0x4000, 16u << 16, 16, 0x20027204}) :
+                 table(k, 0, (case_id >> 2) & 31);
+        auto users = initial;
+        if (case_id & 256) users[0] = 0x4002;
+        if (k != Kind::RootMemory && (case_id & 512))
+            r.words[0] = {Source::RootWord, 3, 2};
+        if (k != Kind::RootMemory && (case_id & 1024))
+            r.words[1] = {Source::UserSGPR, 1};
+        if ((case_id & 2048) && k == Kind::Image)
+            r.words[7] = {Source::RootWord, ~0u, 4};
+        const BindingLimits limits{case_id & 32 ? 512u : 192u, case_id & 64 ? 512u : 96u};
+        for (int mode = 0; mode < 5; ++mode) {
+            Synthetic slow_src, fast_src;
+            slow_src.space = fast_src.space = case_id & 128 ? 256 : 96;
+            auto slow_reader = slow_src.reader();
+            auto fast_reader = fast_src.reader();
+            slow_reader.batch_adjacent_words = fast_reader.batch_adjacent_words = case_id & 32;
+            if (mode == 1) slow_reader.extent = fast_reader.extent = {};
+            if (mode == 2) slow_reader.read = fast_reader.read = {};
+            if (mode == 3) slow_reader.read = fast_reader.read = [](U, U, Wide, std::span<U>) {
+                return std::size_t{};
+            };
+            if (mode == 4) slow_reader.read = fast_reader.read = [](U, U, Wide, std::span<U>) -> std::size_t {
+                throw std::runtime_error("synthetic");
+            };
+            const auto slow = ResolveBinding(r, users, slow_reader, limits);
+            Error error = Error::None;
+            const auto fast = ResolveSingleBinding(r, users, fast_reader, limits, &error);
+            assert(error == slow.error && bool(fast) == bool(slow));
+            assert(slow_src.checks == fast_src.checks && slow_src.reads == fast_src.reads);
+            if (!fast) continue;
+            const auto& a = slow.resources.front();
+            const auto& b = *fast;
+            assert(a.words == b.words && a.word_count == b.word_count && a.flat_dword == b.flat_dword);
+            assert(a.address == b.address && a.slot == b.slot && a.byte_length == b.byte_length &&
+                   a.dummy == b.dummy && a.bounded_open_ended == b.bounded_open_ended);
+            assert(a.provenance.words == b.provenance.words && a.provenance.kind == b.provenance.kind &&
+                   a.provenance.min_bytes == b.provenance.min_bytes);
+            assert(a.buffer.has_value() == b.buffer.has_value());
+            if (a.buffer)
+                assert(a.buffer->byte_length == b.buffer->byte_length && a.buffer->address == b.buffer->address &&
+                       a.buffer->num_records == b.buffer->num_records && a.buffer->stride == b.buffer->stride &&
+                       a.buffer->unbound == b.buffer->unbound);
+        }
+    }
+}
 int main() {
+    single_descriptor();
     adjacent();
     boundaries();
     bounded_open_ended();
+    pad_short();
     flat();sparse();bounds();buffers();liverpool_raw_buffers();callback_failures();invalid();
     std::puts("checked synthetic binding tests passed");
 }

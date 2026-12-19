@@ -53,6 +53,8 @@ With tracing enabled, `armgt-direct-screen-work` separates attempted and encoded
 
 `ARMGT_DIRECT_PASS_STATS=1` adds per-window summaries for offscreen work and failed image reads. `armgt-direct-target` reports up to eight frequent render states for each outcome. `armgt-direct-source` includes the dimensions and ownership checks for rejected inputs. Each group holds up to 256 rows. Overflow counts omitted events. A state can represent several shaders. `armgt-direct-depth-unavailable` identifies the first 16 distinct missing depth shapes and their binding slots. These counters do not require shader dumps.
 
+`armgt-direct-scene-missing` ranks missing full-resolution draw states by draw count. `armgt-direct-scene-inputs` ranks them by submitted elements (count times instances, not pixel coverage or elapsed time). `armgt-direct-owner-miss` identifies missing source slots and reports whether a render target at the same base appeared earlier in the reporting interval. These address matches are clues, not ownership proofs. A source rejected as `cpu-*` would conflict with another reader or writer even when the range has no recorded GPU writes.
+
 With the signal probe also enabled, `armgt-direct-composite-signal` samples up to four inputs to the observed 539-word and 573-word display programs. These can include the one-texel control and the 64³ color lookup table. The first four samples and every 120th sample are counted independently for each program. Match signal and candidate rows by `ps_words`, `seq` and `slot`. A successful draw queues the check for the end of its render pass. `armgt-direct-composite-end` includes other draws sharing that pass. The probe never splits a pass or saves an image. Treat a missing sample as unknown. An illuminated input alone does not establish that the scene is correct.
 
 `armgt-direct-composite-candidate` summarizes earlier large raster targets at the same base in the reporting interval. The columns count missing pipelines, blocked bindings and encoded draws. The last three values identify pixel program resource settings in that order. This narrows the search for missing inputs. Aliasing, compute writes and intervening copies can change the actual source.
@@ -105,7 +107,7 @@ These experimental switches accept `1`. Use them only with a separate test rende
 | `ARMGT_DIRECT_COMPUTE_REDUCTION` | Uses a verified 8 × 8 workgroup reduction for the packed 1920 × 1080 to 480 × 270 HDR filter. Requires safe math. |
 | `ARMGT_DIRECT_COMPUTE_DEPTH_COVERAGE` with `ARMGT_DIRECT_COMPUTE_DEPTH` | Skips initialization only for a proven complete depth conversion. Partial coverage still requires the previous contents. |
 | `ARMGT_DIRECT_COMPUTE_MIP_TAIL` | Enables the verified shared-memory filter for the last six levels of a mip chain. |
-| `ARMGT_DIRECT_COMPUTE_CUBE_COPY`, `ARMGT_DIRECT_COMPUTE_CUBE_FILTER` | Allow the recognized six-face copy and 32-tap cube filter. The filter requires safe math and cube-array support. |
+| `ARMGT_DIRECT_COMPUTE_CUBE_COPY`, `ARMGT_DIRECT_COMPUTE_CUBE_FILTER` | Allow the recognized six-face copy and 32-tap cube filter. Supported reflection atlases include 205 cubes at 64² and 137 at 128². Padding is not an extra cube. A partial update still needs a current source for all other visible faces and mips. The filter requires safe math and cube-array support. |
 | `ARMGT_DIRECT_VOLUME_SEED`, `ARMGT_DIRECT_VOLUME_LIGHT`, `ARMGT_DIRECT_VOLUME_FILTER` | Enable the supported packed 3D preparation, lighting and filtering kernels with safe math. The lighting variant with shadows enabled still requires separate support. |
 | `ARMGT_DIRECT_COMPUTE_VOLUME` with `ARMGT_DIRECT_VOLUME_ARCHIVE` | Allows a complete 3D compute write to supply sampled texels when earlier layouts still own the tile padding or invalidated depth slices still occupy the frame index. Live depth and stencil writes block sampling. A later overlapping writer invalidates the proof. |
 
@@ -124,6 +126,14 @@ Check the renderer log. The startup message confirms configuration. For evidence
 | `armgt-direct-decline` | A sampled reason a candidate could not use Direct. These lines are rate limited. |
 
 For a triangle gather, `lanes=1` denotes a verified R8 material ID and `lanes=3` denotes three byte channels. The fragment shader reads the same submitted triangle and vertex data as the vertex stage. Other channels on the same parameter can still use perspective interpolation. A missing descriptor, incompatible format or out-of-range index disqualifies that draw.
+
+In the Direct-only path, mixed P0 and interpolated channels can instead share a second, flat output from the vertex stage. This requires first-vertex triangle lists and a free auxiliary slot. Static scalar spills can select different memory sources across a uniform branch only if every path defines the restored lane. A descriptor saved in fixed lanes retains its root and dword offset even when all scalar register pairs are in use. The original memory load, save and restore must be unconditional, and the source pointer must still be intact at the load.
+
+Vertex level-zero texture samples require a proven 2D, 2D-array or cube shape. Vertex depth comparisons accept only single-channel level-zero reads from a proven 2D depth surface; the runtime must still resolve its current GPU producer. Changing the shape invalidates the specialization, and changing the source still requires fresh binding checks.
+
+A retry after descriptor churn can snapshot image shapes and vertex format selectors for a background compile. This requires proven, CPU-readable descriptor ranges. The snapshot does not grant access to a texture or a vertex buffer: the encoded draw must still match and bind its own live descriptors.
+
+Sparse shadow comparisons require a zero-initialized status, a completed image read, and a fallback selected only by the fault bit. The compiler tracks the original data and status separately through both branch arms and loops. A later write clears an untrusted word only when its EXEC mask covers all lanes sampled. A branch that bypasses the overwrite, clobbers the saved mask, or leaks either untrusted word still fails.
 
 The standard race warmup lists do not currently store Direct pipelines. Build counts alone cannot establish frame rate, visual parity or a smooth first lap. Measure displayed frames and skipped draws over the actual race.
 

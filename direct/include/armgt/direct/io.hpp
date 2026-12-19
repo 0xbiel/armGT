@@ -15,11 +15,11 @@ namespace armgt::direct {
 enum class IoTarget : std::uint8_t { Absent, Float, UInt, SInt };
 enum class TriangleAssembly : std::uint8_t { List, Strip, Fan };
 
-// CIK SPI_SHADER_32_R with DB_SHADER_CONTROL set to conservative less,
-// re-Z, kill enabled and a depth export. No stencil or sample mask export.
+// Conservative less, SPI_SHADER_32_R. Re-Z permits a killed tail;
+// early then late Z requires a complete depth export on every path.
 [[nodiscard]] constexpr bool IsLessDepthExport(std::uint32_t format,std::uint32_t control) {
-    constexpr auto less=1u<<13, re_z=2u<<4, kill=1u<<6, depth=1u;
-    return format==1 && control==(less|re_z|kill|depth);
+    constexpr auto less=1u<<13, early_late=1u<<4, re_z=2u<<4, kill=1u<<6, depth=1u;
+    return format==1 && (control==(less|re_z|kill|depth) || control==(less|early_late|depth));
 }
 
 // The depth-only path uses conservative greater and early-Z then late-Z.
@@ -86,6 +86,12 @@ struct IoState {
             shader_mask == 15 && targets[0] == IoTarget::Float);
     }
 
+    // Source PARAM of the duplicate flat VS output for ordinary V_INTERP_MOV P0.
+    std::optional<std::uint8_t> first_vertex_param{};
+    // For an aligned, nonindexed triangle list the VS can instead supply
+    // x, dx and dy of one PARAM.x in the duplicate flat output.
+    bool replay_endpoints{};
+
     // Metal has one raw barycentric argument. Fused interpolation uses
     // native varyings, so only raw VGPR reads constrain its qualifier.
     // Strips and fans must not observe triangle corner ordering.
@@ -96,6 +102,11 @@ struct IoState {
         return perspective && (!prefer_linear || !linear) ? perspective : linear;
     }
 };
+
+// All non-flat, non-constant MOVs must select P0 of the same exported PARAM.
+// The raster linker separately checks first-vertex provoking and native VS use.
+[[nodiscard]] std::optional<std::uint8_t> FirstVertexParam(
+    const IoState& state, std::span<const Instruction> code);
 
 inline constexpr std::uint16_t IoNoRegister = 0xffff;
 

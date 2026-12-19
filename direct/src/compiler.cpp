@@ -3,6 +3,7 @@
 #include "bindings.hpp"
 #include "full_exec.hpp"
 #include "quad_broadcast.hpp"
+#include "resource_lane.hpp"
 #include "root_alias.hpp"
 #include "sparse_status.hpp"
 #include "spills.hpp"
@@ -15,12 +16,22 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cstdlib>
+#include <optional>
 #include <utility>
 
 namespace armgt::direct {
 namespace {
 
 using namespace lower;
+
+bool PrefixLaneResourcesEnabled() {
+    static const bool enabled = [] {
+        const auto* flag = std::getenv("ARMGT_DIRECT_PS_PREFIX_LANE_RESOURCES");
+        return flag && std::string_view(flag) == "1";
+    }();
+    return enabled;
+}
 
 FragmentInfo Reject(Failure failure, U pc = 0, Text reason = {}) {
     FragmentInfo out;
@@ -135,8 +146,11 @@ struct ScalarLaneSpills {
             // masked overwrite is a kill only if EXEC covers every lane.
             U at=last_read+1;
             while (at<ops.size() && !a.pc[at].written[bank]) ++at;
-            if (at==ops.size() || !ops[at].masked || ops[at].writes.size()!=1 ||
-                p.instructions[at].format!=Format::Vop2) return false;
+            if (at==ops.size() || !ops[at].masked || ops[at].writes.size()!=1) return false;
+            const auto format=p.instructions[at].format;
+            // Only a pure, single-result vector operation. Liveness below
+            // must still prove the new value does not read the old bank.
+            if (format!=Format::Vop1 && format!=Format::Vop2 && format!=Format::Vop3) return false;
             std::vector<bool> required(ops.size());
             required[at]=true;
             if (!FullExecAt(p,ops,required)) return false;
@@ -390,16 +404,37 @@ bool ProveMaterialQuad(const Frontend& ir, U branch) {
 // pair but execute the material for all four helper lanes if any survives.
 // Only the final export can discard. A lane-local branch here breaks implicit
 // texture gradients at the boundary of cutouts.
-bool WholeQuad(const Program& p, std::size_t i, std::vector<Operation>& ops) {
+bool WholeQuad(const Program& p, std::size_t i, std::vector<Operation>& ops,
+               std::optional<U>& early_branch) {
     const auto& code = p.instructions;
     const U saved = code[i].lo & 255u;
     if (saved >= 104 || saved%2 || ((code[i].lo >> 16) & 127) != exec) return false;
     std::size_t branch = i;
-    while (branch && code[branch-1].format == Format::Smrd) {
-        const auto& read = code[--branch];
-        const U dst = (read.lo >> 15) & 127, width = 1u << (read.opcode & 7);
-        if (dst < saved+2 && dst+width > saved) return false;
-        if (p.control[branch].loop || p.control[branch].close) return false;
+    bool lane_tail = false;
+    while (branch) {
+        const auto before = branch - 1;
+        const auto& read = code[before];
+        if (read.format == Format::Smrd && !lane_tail) {
+            const U dst = (read.lo >> 15) & 127, width = 1u << (read.opcode & 7);
+            if (dst < saved+2 && dst+width > saved) return false;
+        } else if (PrefixLaneResourcesEnabled() && read.format == Format::Vop2 && read.opcode == 1 &&
+                   ops[before].spill_source >= spill && ops[before].spill_source < spill+64 &&
+                   ops[before].writes.size() == 1) {
+            const U dst = ops[before].writes.front().dst;
+            if (dst >= 104 || (dst >= saved && dst < saved+2)) return false;
+            lane_tail = true;
+        } else break;
+        if (p.control[before].action != FlowAction::Execute || p.control[before].loop ||
+            p.control[before].close) return false;
+        branch = before;
+    }
+    if (lane_tail) {
+        // These scalar restores do not change SCC or the vote's saved mask.
+        // Require the scheduled full scalar-load retirement before the tail.
+        if (!branch || code[branch-1].format != Format::Sopp || code[branch-1].opcode != 12 ||
+            (code[branch-1].lo & 0x1f00u) || p.control[branch-1].action != FlowAction::Execute ||
+            p.control[branch-1].loop || p.control[branch-1].close) return false;
+        --branch;
     }
     if (branch < 2) return false;
     --branch;
@@ -408,17 +443,27 @@ bool WholeQuad(const Program& p, std::size_t i, std::vector<Operation>& ops) {
         skip.action != FlowAction::SkipIf || skip.target+3 != code.size() ||
         code[skip.target].lo != 0xbefe0480u || code[skip.target+1].format != Format::Exp ||
         (code[skip.target+1].lo & 15u)) return false;
-    std::size_t update = branch-1;
-    if (update && code[update].format == Format::Sop1 && code[update].opcode == 3) {
-        const U dst = (code[update].lo >> 16) & 127;
-        if (dst == saved || dst == saved+1 || (code[update].lo & 255u) == 253) return false;
-        --update;
-    }
-    if (code[update].format != Format::Sop2 || code[update].opcode != 21 ||
-        ((code[update].lo >> 16) & 127) != saved) return false;
+    // The scheduler may insert a scalar move (often to m0) between the
+    // mask update and SCC0. Resolve the same producer when revisiting a vote.
+    const auto producer = [&](std::size_t at) -> std::optional<std::size_t> {
+        if (!at) return std::nullopt;
+        std::size_t update = at-1;
+        if (update && code[update].format == Format::Sop1 && code[update].opcode == 3) {
+            const U dst = (code[update].lo >> 16) & 127;
+            if (dst == saved || dst == saved+1 || (code[update].lo & 255u) == 253) return std::nullopt;
+            --update;
+        }
+        if (code[update].format != Format::Sop2 || code[update].opcode != 21 ||
+            ((code[update].lo >> 16) & 127) != saved) return std::nullopt;
+        return update;
+    };
+    const auto current = producer(branch);
+    if (!current) return false;
+    const std::size_t update = *current;
     // Require a reconverged quad at the vote. Preserve the branch's
     // dataflow proof if more control-flow forms are added in the future.
     std::size_t previous = 0;
+    std::optional<std::size_t> early_vote;
     for (std::size_t k=0; k<branch; ++k) {
         const auto& ctrl = p.control[k];
         // An enclosing then-arm must not jump past the instruction
@@ -427,28 +472,61 @@ bool WholeQuad(const Program& p, std::size_t i, std::vector<Operation>& ops) {
         if (ctrl.action == FlowAction::SkipIf && ctrl.target > update) {
             // Consecutive alpha tests can refine the same saved mask.
             // The earlier proven vote branches uniformly for the quad.
-            if (!k || ctrl.target!=skip.target || code[k].opcode!=4 ||
-                !ops[k-1].quad_vote || !ops[k+1].whole_quad ||
-                (code[k+1].lo&255u)!=saved || (code[update].lo&255u)!=saved) return false;
-            previous = k;
+            std::size_t expand = k+1;
+            while (expand < update && code[expand].format == Format::Smrd) ++expand;
+            const auto earlier = producer(k);
+            if (!earlier || expand >= update || ctrl.target!=skip.target || code[k].opcode!=4 ||
+                (code[update].lo&255u)!=saved) return false;
+            if (!ops[*earlier].quad_vote) {
+                // A material already running under WQM may refine coverage
+                // without expanding EXEC again. Its first SCC0 must also be
+                // quad-uniform or dead lanes stop providing derivatives.
+                if (previous || early_branch || *earlier+1!=k || (code[*earlier].lo&255u)!=saved ||
+                    ops[*earlier].writes.empty() || ops[*earlier].writes.front().dst!=scc)
+                    return false;
+                std::size_t entry=0;
+                while (entry<*earlier && QuadSetup(code[entry])) ++entry;
+                if (entry==*earlier || code[entry].lo!=0xbefe0a7eu) return false;
+                for (std::size_t a=0; a<*earlier; ++a)
+                    if (p.control[a].target>*earlier) return false;
+                for (std::size_t a=k+1; a<update; ++a)
+                    if (p.control[a].target<=k) return false;
+                early_vote=*earlier;
+                previous=k;
+                continue;
+            }
+            if (early_vote || !ops[expand].whole_quad || (code[expand].lo&255u)!=saved) return false;
+            previous = expand;
         }
         if (ctrl.action == FlowAction::BackEdge && k >= update) return false;
     }
-    // The last expansion must still be in force and its saved mask
-    // intact until this update. A matching register number alone is
-    // insufficient after a partial scalar write or another EXEC change.
+    // Temporary EXEC narrowing is legal only if every path restores
+    // whole-quad execution before this vote. The saved pixel mask itself
+    // must survive intact, even across a lane-selecting branch.
     if (previous) {
-        for (std::size_t k=previous+2; k<update; ++k) {
-            if (p.control[k].action != FlowAction::Execute || ChangesExec(ops[k])) return false;
+        for (std::size_t k=previous+1; k<update; ++k)
             for (const auto& w : ops[k].writes)
                 if (w.dst == saved || w.dst == saved+1) return false;
-        }
+        // Later operations have not yet been lowered. They cannot be
+        // predecessors of the point we are proving.
+        for (std::size_t k=update; k<code.size(); ++k)
+            if (p.control[k].target<=update && p.control[k].action!=FlowAction::End) return false;
+        std::vector<bool> required(code.size());
+        required[update] = true;
+        if (early_vote) required[*early_vote]=true;
+        if (!FullExecAt(p,ops,required)) return false;
     }
     for (const auto& ctrl : p.control)
         if (ctrl.action == FlowAction::BackEdge && ctrl.target <= i &&
             p.control[ctrl.target].loop && ctrl.target >= update) return false;
     auto& writes = ops[update].writes;
     if (writes.empty() || writes.front().dst != scc) return false;
+    if (early_vote) {
+        early_branch=static_cast<U>(*early_vote+1);
+        auto& vote=ops[*early_vote];
+        vote.writes.front().expr="quad_any("+vote.writes.front().expr+")";
+        vote.quad_vote=true;
+    }
     writes.front().expr = "quad_any(" + writes.front().expr + ")";
     ops[update].quad_vote = true;
     ops[i].whole_quad = true;
@@ -553,6 +631,10 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
     if (!io) return Reject(Failure::Interface, 0, io.error);
     auto& plan = ir.resources;
     plan = AnalyzeResources(words, p.instructions, state.user_sgprs);
+    if (!plan && plan.error == ResourceError::Unresolved && PrefixLaneResourcesEnabled()) {
+        auto rescued = detail::AnalyzeFragmentPrefixLaneResources(words, p.instructions, state.user_sgprs);
+        if (rescued) plan = std::move(rescued);
+    }
     if (!plan) return Reject(Failure::Resource, plan.error_pc, std::to_string(U(plan.error)));
     // A single linear R32_FLOAT X fetch is bit-identical to a checked
     // dword load. Keep the formatted provenance and require an exact live
@@ -580,7 +662,7 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
     ops.resize(p.instructions.size());
     bool active=true, prologue=true, has_spills=false, has_broadcasts=false;
     ScalarLaneSpills lanes;
-    std::optional<U> first_lane, material;
+    std::optional<U> first_lane, material, early_branch;
     for (std::size_t i=0; i<p.instructions.size(); ++i) {
         const auto& ins = p.instructions[i];
         const auto& ctrl = p.control[i];
@@ -606,7 +688,7 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
         case Format::Sop1: case Format::Sop2: case Format::Sopk:
         case Format::Sopp: case Format::Sopc:
             if (ins.format == Format::Sop1 && ins.opcode == 10 && !prologue) {
-                if (!WholeQuad(p,i,ops) && !MaterialQuad(ir,i,material)) return Reject(Failure::Scalar,ins.pc);
+                if (!WholeQuad(p,i,ops,early_branch) && !MaterialQuad(ir,i,material)) return Reject(Failure::Scalar,ins.pc);
                 active = true;
             } else if (!Scalar(ins,op)) return Reject(Failure::Scalar,ins.pc);
             break;
@@ -663,7 +745,7 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
                 has_broadcasts=true;
                 break;
             }
-            if (!LowerSpill(ins,state,op)) return Reject(Failure::Lane,ins.pc);
+            if (!LowerSpill(ins,state,op)) return Reject(Failure::Lane,ins.pc,"unsupported spill");
             op.masked = !active;
             has_spills=true;
             break;
@@ -703,14 +785,16 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
         result.may_discard=false;
     }
     if (first_lane && (has_spills || !ir.relative.empty() || p.loops))
-        return Reject(Failure::Lane,*first_lane);
+        return Reject(Failure::Lane,*first_lane,has_spills ? "readfirstlane with spills" :
+                      !ir.relative.empty() ? "readfirstlane with relative access" : "readfirstlane with loop");
     if (!has_spills && ir.relative.empty()) {
         const auto inputs=interface.input_addr & 0x77u;
         const U reused=(inputs & ~U(io.raw_barycentric_mask)) ? 2u*std::popcount(inputs) : 0u;
         std::vector<bool> nonzero;
-        RefineExec(p,ops,reused,first_lane ? &nonzero : nullptr);
+        if (p.loops) RefineLoopExec(p,ops,reused);
+        else RefineExec(p,ops,reused,first_lane ? &nonzero : nullptr);
         if (first_lane)
-            if (auto pc=CheckUniformReads(ir,nonzero)) return Reject(Failure::Lane,*pc);
+            if (auto pc=CheckUniformReads(ir,nonzero)) return Reject(Failure::Lane,*pc,"unproven uniform read");
     }
     std::vector<U> quad_samples;
     if (has_broadcasts && !ProveQuadBroadcasts(ir,interface,quad_samples)) {
@@ -725,14 +809,20 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
         const auto& ins = p.instructions[i];
         if (ins.format != Format::Mimg || !(ins.lo & (1u<<16))) continue;
         const auto& view = layout.bindings[plan.uses[i].resource].image;
-        if ((view->sparse_depth_status || view->IsInactive()) && !sparse::Prove(ir,i))
+        if (!view->sparse_depth_status && !view->IsInactive()) continue;
+        const auto replacement=sparse::Prove(ir,i);
+        if (!replacement)
             return Reject(Failure::Image,ins.pc,"unproven sparse depth feedback");
         // In the verified inactive case the ordinary shader forwards the
         // zero comparison result, never the +1.0 replacement. Prove limits
         // observation to status bit 0 and guarantees a preceding clear.
-        if (view->IsInactive() && ((p.instructions[i+4].hi >> 9) & 511u) != 242u)
+        if (view->IsInactive() && *replacement != 242u)
             return Reject(Failure::Image,ins.pc,"unproven inactive comparison fallback");
     }
+    // A promoted SCC may steer the common discard branch only. Reject
+    // any material that also consumes that predicate as lane-local data.
+    if (early_branch && ir.analysis.pc[*early_branch+1].needed[scc])
+        return Reject(Failure::Scalar,p.instructions[*early_branch].pc,"live early quad predicate");
     if (material && !ProveMaterialQuad(ir,*material))
         return Reject(Failure::Scalar,p.instructions[*material].pc,"unproven helper mask");
     const auto& body = ir.analysis;
@@ -750,6 +840,8 @@ FragmentInfo lower::Prepare(std::span<const U> words, const FragmentState& state
             if (incoming[vgpr+v]) return Reject(Failure::Register,0,"undeclared coverage VGPR");
     }
     if (interface.z_export_format) {
+        if (result.may_discard && !(interface.depth_shader_control&(1u<<6)))
+            return Reject(Failure::Exports,0,"disabled MRTZ discard");
         // DepthExports proved that the first EXP is a scalar MRTZ write.
         // Never let a path that skips its producer read a zero-initialized
         // temporary in place of a declared fragment input.

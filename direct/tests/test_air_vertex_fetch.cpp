@@ -1,4 +1,5 @@
 #include <armgt/direct/air_local.hpp>
+#include <armgt/direct/air_quad.hpp>
 #include <armgt/direct/air_vertex_fetch.hpp>
 
 #include "triangle_fixture.hpp"
@@ -28,6 +29,16 @@ void LocalRows() {
     std::array<U,14> fetch{0xc0820300,0xbf8c007f,0xe00c2000,0x80010400,
         0xc0820304,0xbf8c007f,0xe0042000,0x80010800,
         0xc0820308,0xbf8c007f,0xe0082000,0x80010c00,0xbf8c0000,0xbe802000};
+    REQUIRE(FetchDescriptorSlots(fetch)==7u);
+    REQUIRE(!FetchDescriptorSlots(std::span(fetch).first(13)));
+    auto changed = fetch;
+    changed[0] |= 0xfcu;
+    REQUIRE(FetchDescriptorSlots(changed)==((Wide{1}<<63) | 6u));
+    changed[0] |= 1;
+    REQUIRE(!FetchDescriptorSlots(changed));
+    changed = fetch;
+    changed[0] ^= 0x200u;
+    REQUIRE(!FetchDescriptorSlots(changed));
     const std::array<U,3> controls{0x20077fac,0x2005f22c,0x2006f3ac};
     VertexFetchState input{fetch,[&](U root,U offset)->std::optional<U>{
         if (root!=2 || offset%4 || offset>8) return {};
@@ -39,6 +50,11 @@ void LocalRows() {
         0xd8380706,0x000d0c00,0xd8340020,0x00000e00,0xbf810000};
     const auto plan=[&]{return PlanLocalRow(ls,0x12c0003,0xf08,input,error);};
     const auto row=plan();
+    const auto kernel=BuildQuadLocal(ls,0x12c0003,0xf08,input);
+    REQUIRE(kernel && kernel.entry.name==kQuadLocalEntry && kernel.entry.uses_parameters);
+    REQUIRE(kernel.entry.fetch && kernel.entry.bindings.size()==3 && !kernel.entry.quad_domain);
+    REQUIRE(kernel.entry.instruction_count==10);
+    REQUIRE(!BuildQuadLocal(ls,0x12c0003,0x1008,input));
     REQUIRE(row && row->stride==36 && row->fetch.bindings.size()==3);
     REQUIRE((row->source==std::array<unsigned,10>{4,5,6,7,8,9,12,13,14,0}));
     Builder b;
@@ -47,7 +63,8 @@ void LocalRows() {
         fetch[i]^=mask; REQUIRE(!plan()); fetch[i]^=mask;
     }
     for (auto [i,mask]:std::array<std::pair<U,U>,5>{{{3,1},{5,1},{6,0x1000},{13,4},{14,256}}}) {
-        ls[i]^=mask; REQUIRE(!plan()); ls[i]^=mask;
+        ls[i]^=mask; REQUIRE(!plan());
+        REQUIRE(!BuildQuadLocal(ls,0x12c0003,0xf08,input)); ls[i]^=mask;
     }
     const std::array<U,13> paired{0xbeeb03ff,11,0xbe802100,0x160202a8,0x7e1e0300,0x927c9081,
         0xd9380100,0x00060401,0xd9380302,0x000c0801,0xd9340020,0x00000e01,0xbf810000};
@@ -111,7 +128,10 @@ void TypedLoads() {
         {0x20050fac,4,4}, {0x20051fac,4,4}, {0x20052fac,3,4}, {0x2005f22c,2,8},
         {0x20067fac,3,8}, {0x2006f3ac,3,12}, {0x20077fac,4,16},
         {0x2005f22c,4,8}, {0x2006f3ac,4,12}, {0x2002a22c,4,4}, {0x2000a204,4,4},
-        {0x20054fac,4,4}, {0x20055fac,4,4}
+        {0x20054fac,4,4}, {0x20055fac,4,4},
+        {0x2000d204,4,4}, {0x2001d22c,4,4},
+        {0x2000c004,1,4}, {0x2000c204,4,4}, {0x2002f22c,3,4}, {0x2002f22c,4,4},
+        {0x20008204,2,4}, {0x20027204,2,4}, {0x20027204,3,4}, {0x200373ac,4,4}
     };
     std::string error;
     for (auto c:cases) {
@@ -315,7 +335,8 @@ void RejectsAndOffsets() {
     REQUIRE(!PlanFetch(state,4,8,11,1,error));
     REQUIRE(!PlanFetch(state,9,8,12,1,error));
     REQUIRE(!PlanFetch({words,{}},4,8,12,1,error));
-    for (U bad:{0u,0x20052fa0u,0x20054204u,0x20852facu,0x20027204u,
+    for (U bad:{0u,0x20052fa0u,0x20054204u,0x20852facu,0x20027205u,
+                0x2000d22cu,0x2001d3acu,0x2001d20cu,0x2000d244u,
                 0x2005f2acu,0x2005f2ecu,0x20054facu|(1u<<24)}) {
         control=bad;
         REQUIRE(!PlanFetch(state,4,8,12,1,error));

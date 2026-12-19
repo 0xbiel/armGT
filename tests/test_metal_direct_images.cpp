@@ -450,7 +450,27 @@ void TestInactiveImages() {
             changed[n] ^= 1;
             const auto next = ResolveBindings(f.bindings,changed,{});
             CHECK(next && !plan->Matches(next));
-            if (t==zero) CHECK(!MakeMetalDirectImagePlan(f,next));
+            // Any T# whose TYPE lacks bit 3 is still a null image; a new
+            // plan pins the new words.
+            if (t==zero) {
+                const auto replanned = MakeMetalDirectImagePlan(f,next);
+                CHECK(replanned && replanned->Matches(next) && !replanned->Matches(bound));
+            }
+        }
+        if (t==zero) {
+            auto typed = t;
+            typed[3] |= 0x80000000u; // TYPE 8 but no address or format: still null
+            CHECK(MakeMetalDirectImagePlan(f,ResolveBindings(f.bindings,typed,{})));
+            typed[0] = 0x100u;
+            CHECK(MakeMetalDirectImagePlan(f,ResolveBindings(f.bindings,typed,{}))); // no format
+            typed[1] = 1u<<20; // R8 at a real address: a live image
+            const auto next = ResolveBindings(f.bindings,typed,{});
+            CHECK(next && !plan->Matches(next) && !MakeMetalDirectImagePlan(f,next));
+            typed = {0x12345600u,0x00a00000u,0x0010000fu,0x70000000u,0,0,0,0}; // TYPE 7
+            const auto invalid = ResolveBindings(f.bindings,typed,{});
+            const auto view7 = lookup(typed,true,false,on);
+            CHECK(view7 && view7->inactive==InactiveImage::EmptyDescriptor);
+            CHECK(invalid && MakeMetalDirectImagePlan(f,invalid));
         }
         const auto disabled = *view;
         f.bindings[0].image->sparse_depth_status = true;
@@ -499,6 +519,17 @@ void TestInactiveImages() {
         partial[i] = 1;
         const auto changed = ResolveBindings(f.bindings,partial,{});
         CHECK(!red->Matches(changed));
+        CHECK(changed && !plan->Matches(changed));
+        // TYPE stays below 8: still a null image under a new plan.
+        const auto again = MakeMetalDirectImagePlan(f,changed);
+        CHECK(again && again->Matches(changed) && !again->Matches(shared));
+    }
+    {
+        auto typed = zero;
+        typed[0] = 0x100u;
+        typed[1] = 1u<<20;
+        typed[3] = 0x80000000u;
+        const auto changed = ResolveBindings(f.bindings,typed,{});
         CHECK(changed && !plan->Matches(changed) && !MakeMetalDirectImagePlan(f,changed));
     }
     f.images[1].instruction.offset.reset();
@@ -567,8 +598,16 @@ void TestPixelRepeat() {
         CHECK(!MetalDirectPixelRepeat(f,changed) && !plan->Matches(bound) &&
               !MakeMetalDirectImagePlan(f,bound));
     }
-    for (auto rejected : {Texture(), Texture(13,7,7,13), t}) {
-        if (rejected==t) rejected[3] |= 1u<<16;
+    auto scalar = users;
+    const auto r32 = Texture(9,4,7);
+    std::copy(r32.begin(),r32.end(),scalar.begin());
+    const auto scalar_bound = ResolveBindings(f.bindings,scalar,{});
+    const auto scalar_plan = MakeMetalDirectImagePlan(f,scalar_bound);
+    CHECK(MetalDirectPixelRepeat(f,scalar) && scalar_plan && scalar_plan->Matches(scalar_bound));
+    CHECK(scalar_plan->requirements[0].native.format == MetalGuestTextureFormat::R32Float);
+    CHECK(!scalar_plan->Matches(active) && !plan->Matches(scalar_bound));
+    for (auto rejected : {Texture(), Texture(13,7,7,13), Texture(9,4,4), Texture(13,4,7), t, r32}) {
+        if (rejected==t || rejected==r32) rejected[3] |= 1u<<16;
         auto changed = users;
         std::copy(rejected.begin(),rejected.end(),changed.begin());
         const auto bound = ResolveBindings(f.bindings,changed,{});
@@ -589,6 +628,25 @@ void TestPixelSamplers() {
     const auto* array_opt = std::getenv("ARMGT_DIRECT_PIXEL_ARRAY");
     const bool array_enabled = array_opt && std::string_view(array_opt)=="1";
     const S nearest_edge{pixel|edge,0xfff000u,1u<<24,0};
+    // An encoded layer on a single-surface R32 float view is unused.
+    const auto scalar = Texture(9,4,7);
+    const auto da = Instr(32,1u<<14);
+    Fixture one(scalar,nearest_edge,da);
+    const auto pixel_plan = one.Make();
+    CHECK(pixel_plan && pixel_plan->Matches(one.p));
+    CHECK(pixel_plan->requirements[0].native.kind == K::D2);
+    CHECK(pixel_plan->requirements[0].native.format == MetalGuestTextureFormat::R32Float);
+    auto mip = scalar;
+    mip[3] |= 1u<<16;
+    CHECK(!Fixture(mip,nearest_edge,da).Make());
+    CHECK(!Fixture(scalar,S{pixel|edge,0xfff000u,linear,0},da).Make());
+    CHECK(!Fixture(scalar,nearest_edge,Instr(39,1u<<14)).Make());
+    CHECK(!Fixture(Texture(13,4,7),nearest_edge,da).Make());
+    auto wider = da;
+    wider.dmask=3;
+    CHECK(!Fixture(scalar,nearest_edge,wider).Make());
+    one.f.images.push_back({0,1,wider});
+    CHECK(!one.Make());
     auto lz = Instr(39);
     lz.dmask = 15;
     const auto packed_array = Texture(13,7,7,13);

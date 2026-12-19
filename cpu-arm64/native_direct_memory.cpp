@@ -480,23 +480,44 @@ int DirectMemory::unmap(Address start, Address length) {
     if (!span_ok(start,length)) return EINVAL;
     std::lock_guard lock(mutex_);
     const Address end = start + length;
-    if (!covers(virtual_, start, end)) return EINVAL;
-    // A batch can release many consecutive mappings. Unmap each contiguous
-    // host span once, leaving immutable Mach guard regions in place.
+    // Match Orbis/FreeBSD munmap and SCE_KERNEL_MAP_OP_UNMAP semantics:
+    // unmapping a sparse range containing unmapped holes succeeds and unmaps
+    // every mapped subrange inside [start, end), without touching host holes
+    // or immutable Mach guard regions.
+    std::vector<std::pair<Address, Address>> notify_spans;
+    const auto record_notify = [&](Address seg_start, Address seg_end) {
+        if (!notify_spans.empty() && notify_spans.back().second == seg_start) {
+            notify_spans.back().second = seg_end;
+        } else {
+            notify_spans.emplace_back(seg_start, seg_end);
+        }
+    };
     auto it = std::ranges::upper_bound(virtual_, start, {}, &Range::end);
     while (it != virtual_.end() && it->start < end) {
+        const Address seg_start = std::max(start, it->start);
+        const Address seg_end = std::min(end, it->end);
+        if (it->type != reservation) record_notify(seg_start, seg_end);
         if (it->gpu_only_view) {
             ++it;
             continue;
         }
-        const Address first = std::max(start, it->start);
-        do {
+        const Address first = seg_start;
+        Address span_end = seg_end;
+        ++it;
+        while (it != virtual_.end() && it->start < end && !it->gpu_only_view && it->start == span_end) {
+            const Address next_end = std::min(end, it->end);
+            if (it->type != reservation) record_notify(it->start, next_end);
+            span_end = next_end;
             ++it;
-        } while (it != virtual_.end() && it->start < end && !it->gpu_only_view);
-        if (munmap(ptr(first), std::min(end, it[-1].end) - first)) return EINVAL;
+        }
+        if (munmap(ptr(first), span_end - first)) return EINVAL;
     }
     carve(virtual_, start, end);
-    if (on_unmap_) on_unmap_(start, length);
+    if (on_unmap_) {
+        for (const auto& [span_start, span_end] : notify_spans) {
+            on_unmap_(span_start, span_end - span_start);
+        }
+    }
     return 0;
 }
 

@@ -128,5 +128,61 @@ int main() {
     segments.clear();
     ARMGT_CHECK(!memory.release(0, pool, false));
     ARMGT_CHECK(!query_guest_direct(memory, 0, pool, 0, &offset, &bytes) && !offset && bytes == pool);
+
+    // Sparse unmap (GT7 PRT teardown pattern): unmapping a virtual aperture that
+    // contains unmapped holes must succeed, unmap all resident subranges, avoid
+    // touching unrelated host memory in a hole, and allow non-aliased remapping
+    // back to the original virtual address so VirtualQuery+CheckedRelease frees it.
+    {
+        DirectMemory prt(pool);
+        uint64_t phys = 0, orig_va = 0, tex_va = 0;
+        ARMGT_CHECK(!prt.allocate(0, pool, 4 * page, page, 3, &phys));
+        ARMGT_CHECK(!prt.map(&orig_va, 4 * page, 0x33, 0, phys, page));
+        ARMGT_CHECK(!prt.unmap(orig_va, 4 * page));
+        ARMGT_CHECK(!prt.reserve(&tex_va, 6 * page, 0, page));
+        // Evict middle pages from the reservation to create real unmapped holes.
+        ARMGT_CHECK(!prt.unmap(tex_va + page, page));
+        ARMGT_CHECK(!prt.unmap(tex_va + 3 * page, 2 * page));
+        // Place a live host mapping inside the unmapped hole [tex_va+3p, tex_va+4p).
+        void* host_hole = mmap(reinterpret_cast<void*>(tex_va + 3 * page), page,
+                               PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        ARMGT_CHECK(host_hole == reinterpret_cast<void*>(tex_va + 3 * page));
+        *static_cast<uint64_t*>(host_hole) = 0xdeadbeefcafebabeULL;
+        // Map two non-contiguous PRT pages into the sparse aperture.
+        uint64_t p0 = tex_va, p2 = tex_va + 2 * page, p5 = tex_va + 5 * page;
+        ARMGT_CHECK(!prt.map(&p0, page, 0x12, 0x10, phys, page));
+        ARMGT_CHECK(!prt.map(&p2, page, 0x12, 0x10, phys + page, page));
+        ARMGT_CHECK(!prt.map(&p5, page, 0x12, 0x10, phys + 2 * page, page));
+        // Remapping orig_va before unmapping the sparse PRT aperture fails with EBUSY.
+        uint64_t remap = orig_va;
+        ARMGT_CHECK(prt.map(&remap, 4 * page, 0x33, 0x90, phys, page) == EBUSY);
+        // Track observer notifications: only actual mapped spans, never holes or reservations.
+        using Span = std::pair<uint64_t, uint64_t>;
+        std::vector<Span> unmapped_spans;
+        prt.set_observers({}, [&](uint64_t a, uint64_t len) { unmapped_spans.emplace_back(a, len); });
+        // Unmap the entire 6-page sparse PRT aperture in one call (like GT7 0x1000271b66a).
+        ARMGT_CHECK(!prt.unmap(tex_va, 6 * page));
+        ARMGT_CHECK(unmapped_spans.size() == 3);
+        ARMGT_CHECK(unmapped_spans[0] == Span(tex_va, page));
+        ARMGT_CHECK(unmapped_spans[1] == Span(tex_va + 2 * page, page));
+        ARMGT_CHECK(unmapped_spans[2] == Span(tex_va + 5 * page, page));
+        // Host mapping in the hole must remain untouched!
+        ARMGT_CHECK(*static_cast<uint64_t*>(host_hole) == 0xdeadbeefcafebabeULL);
+        ARMGT_CHECK(!munmap(host_hole, page));
+        // Re-unmapping an already-empty range is a no-op returning 0.
+        unmapped_spans.clear();
+        ARMGT_CHECK(!prt.unmap(tex_va, 6 * page));
+        ARMGT_CHECK(unmapped_spans.empty());
+        // Now remapping orig_va with MAP_FIXED|MAP_NOOVERWRITE succeeds without EBUSY,
+        // and VirtualQuery + CheckedRelease frees all 4 physical pages cleanly!
+        remap = orig_va;
+        ARMGT_CHECK(!prt.map(&remap, 4 * page, 0x33, 0x90, phys, page));
+        DirectMemory::VirtualQueryInfo q{};
+        ARMGT_CHECK(prt.query_virtual(orig_va, true, q) && q.start == orig_va && q.end == orig_va + 4 * page);
+        ARMGT_CHECK(!prt.release(q.offset, q.end - q.start, true));
+        uint64_t avail_off = 0, avail_bytes = 0;
+        ARMGT_CHECK(!prt.query_available(0, pool, page, &avail_off, &avail_bytes) && avail_bytes == pool);
+        prt.set_observers({}, {});
+    }
     std::puts("[PASS] test_aot_direct_output");
 }

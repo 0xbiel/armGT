@@ -61,6 +61,27 @@ namespace armgt::metal {
             a.blend_control[0] == 0x60130001);
 }
 
+// A second RG16F attachment does not change vertex assembly. Only admit
+// the same color projection used for the fragment and pipeline checks;
+// in particular, do not infer missing alpha for a blend-dependent write.
+[[nodiscard]] inline bool DirectDualFan(const MetalGraphicsState& state) {
+    if (state.primitive != 5 || state.color_target_mask != 0xff ||
+        state.shaders.color_shader_mask != 0x3f || state.color_export != 0x44) return false;
+    const auto masks = DirectColors(state);
+    return masks && masks->Dual() && !masks->rg_zero_alpha;
+}
+
+// Full-precision ABGR exports to an unswizzled R32F attachment need no
+// mask projection. Metal keeps X and discards the three absent channels.
+// Restrict this path to plain single-sample writes without blending.
+[[nodiscard]] inline bool DirectR32Fan(const MetalGraphicsState& s) {
+    const auto& c = s.shaders;
+    return s.primitive == 5 && s.color_target_mask == 15 && c.color_shader_mask == 15 &&
+           s.color_export == 9 && s.color.info == 0x40710 && c.color_info[0] == s.color.info &&
+           !s.color.view && !(s.color.attrib & 0x3f000u) && !(c.blend_control[0] & (1u << 30)) &&
+           c.color_control == 0xcc0010 && c.depth_shader_control == 0x10 && !c.aa_config;
+}
+
 // Metal draws native strips and expands non-indexed fans as (0,1,2),
 // (0,2,3). Neither profile may gather list vertices or observe a provoking
 // vertex, and the expansion must preserve the original vertex IDs.
@@ -68,10 +89,11 @@ namespace armgt::metal {
     if (state.primitive == 4) return true;
     const auto& ps = state.shaders;
     const bool polygon = DirectUiPolygon(state);
-    if ((!polygon && state.primitive != 5 && state.primitive != 6) || state.primitive_restart || state.instances != 1 ||
+    if ((!polygon && state.primitive != 5 && state.primitive != 6 &&
+         !(state.primitive == 2 && DirectEqaaState(state))) || state.primitive_restart || state.instances != 1 ||
         state.stage_enable || state.geometry.streamout_config || ps.z_export_format ||
         ((ps.color_shader_mask != 0xf || state.color_export != 4) &&
-         !(state.primitive == 5 && DirectFloatTargets(state)) &&
+         !DirectDualFan(state) && !DirectR32Fan(state) && !(state.primitive == 5 && DirectFloatTargets(state)) &&
          !(state.primitive == 6 && DirectEqaaState(state))) ||
         (!polygon && (state.color_target_mask & 0xf) != 0xf && !DirectEqaaState(state)) || ps.num_interp > ps.ps_inputs.size())
         return false;
@@ -83,7 +105,7 @@ namespace armgt::metal {
 [[nodiscard]] inline bool DirectRasterTopology(const MetalGuestDraw& draw) {
     if (!DirectRasterPrimitive(draw.state)) return false;
     return draw.state.primitive == 4 ||
-           (draw.state.primitive == 6 && DirectEqaaDraw(draw)) ||
+           ((draw.state.primitive == 6 || draw.state.primitive == 2) && DirectEqaaDraw(draw)) ||
            (draw.count == 4 && draw.state.index_offset <= 0xfffffffcu &&
             !draw.indices && !draw.indirect_args_address &&
             !draw.first_instance && (draw.initiator & ~0xe0000000u) == 2u);

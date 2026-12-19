@@ -15,7 +15,8 @@ inline constexpr Word kRecords = 24;
 inline constexpr Pixel kClear{0.375f, 0.125f, 0.75f, 0.0f};
 
 enum class Case {
-    Fma, Bitfield, Carry, Pack, MultipleTargets, Branch, LoopBreak, LoopBound,
+    Fma, Bitfield, Carry, Pack, PackSubnormal, PackFiniteLimit, PackSpecial, PackNearZero,
+    MultipleTargets, Branch, LoopBreak, LoopBound,
     Interpolate, Texel, Sample, IndexedBuffer, Discard, Material, Cube, QuadBroadcast, SignedMedian, MaterialQuad,
     InterpolatedQuad, SkippedQuad, MaskedQuad, MaskedAlphaQuad
 };

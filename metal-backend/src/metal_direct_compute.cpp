@@ -5,14 +5,22 @@
 #include "metal_direct_cube.h"
 #include "metal_direct_cube_filter.h"
 #include "metal_direct_cube_convolve.h"
+#include "metal_direct_cube_projection.h"
 #include "metal_direct_sky.h"
+#include "metal_direct_reflection.h"
 #include "metal_direct_mip_tail.h"
 #include "metal_direct_packed_filter.h"
 #include "metal_direct_wave_coverage.h"
 #include "metal_direct_volume_filter.h"
 #include "metal_direct_volume_seed.h"
 #include "metal_direct_volume_light.h"
+#include "metal_direct_volume_scatter.h"
+#include "metal_direct_weighted_images.h"
+#include "metal_direct_row_reduce.h"
 #include "metal_direct_color_lut.h"
+#include "metal_direct_visibility.h"
+#include "metal_direct_bounds.h"
+#include "metal_direct_instances.h"
 
 #include <armgt/direct/buffer.hpp>
 #include <armgt/direct/flow.hpp>
@@ -21,10 +29,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,7 +58,8 @@ constexpr U kVcc = 106;
 constexpr U kScalarCount = 108;
 constexpr U kUserWords = 16;
 constexpr U kMaxTable = kUserWords + 96;
-constexpr U kMaxBuffers = 8;
+constexpr U kMaxSnapshot = 200; // 16 user words, 28 root, 6 V#, 11 T#, 11 S#
+constexpr U kMaxBuffers = metal::bounds::triangleBuffers.size();
 constexpr U kImageWords = 8;
 constexpr U kCoverageLimit = 64u << 20;
 
@@ -63,8 +74,11 @@ struct Buffer {
     bool vector_access = false;
     bool liverpool = false;
     bool covered = false;
+    bool null = false;
+    bool unbound = false;
 
-    std::optional<MetalGuestShaderBuffer> Resolve(std::span<const U> words) const {
+    std::optional<MetalGuestShaderBuffer> Resolve(std::span<const U> words,
+                                                  const GuestMemoryMap* map = nullptr) const {
         if (offset > words.size() || words.size() - offset < 4) return {};
         // Liverpool V# bits 40..47 are padding. Descriptor() proves the
         // four words are contiguous and unchanged. Normalize only a local
@@ -82,6 +96,26 @@ struct Buffer {
                 (control & 0xc7800000u) || address > (1ull << 40) - minimum ||
                 std::uint64_t{desc[2]} * std::max(1u, stride) < minimum) return {};
             return MetalGuestShaderBuffer{address, minimum, stride, control};
+        }
+        if (!writable && !covered && desc[2] == 0xffffffffu) {
+            // Read-only unsized V# (num_records == 0xffffffff, e.g. large scene
+            // structured table with stride=0x70 or raw stride=0). Handle before
+            // DecodeBuffer, which rejects stride*0xffffffff > UINT32_MAX.
+            constexpr U swizzles = (1u << 30) | (1u << 31);
+            constexpr U unsupported = (1u << 23) | (1u << 24) | (1u << 25) |
+                                      (1u << 26) | (3u << 30);
+            const auto address = desc[0] | (std::uint64_t{desc[1] & 0xffffu} << 32);
+            if ((desc[1] & swizzles) || (desc[3] & unsupported) ||
+                !address || (address & 3u) || address >= (1ull << 40)) return {};
+            std::uint64_t size = 64u << 10;
+            if (map) {
+                const auto region = map->FindUmaRegion(address, 4);
+                if (!region) return {};
+                size = std::min<std::uint64_t>(region->guest_vaddr + region->size_bytes - address, 64u << 20);
+            }
+            size &= ~std::uint64_t{3};
+            if (size < std::max(4u, minimum)) return {};
+            return MetalGuestShaderBuffer{address, size, stride, control, false, true};
         }
         const auto range = direct::DecodeBuffer(desc);
         if (!range || range->unbound || range->byte_length < std::max(4u, minimum) ||
@@ -228,33 +262,158 @@ struct Condition {
     }
 };
 
-// A live table is either inline or one bounded, directly addressed SMRD root.
-// Recheck every binding at upload, even if a cache lookup just read the table.
+// Keep each live SMRD table in its own part of the bounded flat SRT. The
+// record kernel uses two direct user pointers, not a pointer chase.
 struct Inputs {
-    U root = kInvalid;
+    struct Table {
+        U start;
+        U reg = kInvalid;
+        U length = 0;
+
+        GuestMemoryRange Range(std::span<const U> words) const {
+            return {words[reg] | (std::uint64_t{words[reg + 1]} << 32), length * 4u};
+        }
+    };
+    Table primary{kUserWords}, auxiliary{kUserWords + 64};
     U count = kUserWords;
     U view_words = 0;
     U FlatCount() const { return count + view_words; }
     std::vector<Buffer> buffers;
     std::optional<Image> image, source, second;
     std::vector<std::pair<Condition, bool>> guards;
+    enum class Visibility { None, Cull, Prefix, Batch, Reset } visibility = Visibility::None;
+    // The guest uses S_BUFFER_LOAD on its two immutable descriptor-table
+    // views. Keep their copied records distinct from both SGPRs and root.
+    struct Nested {
+        U slot, start, records, stride = 16;
+        GuestMemoryRange Range(std::span<const U> words) const {
+            return {words[slot] | (std::uint64_t{words[slot + 1] & 255u} << 32), records * stride};
+        }
+        template<class Read>
+        bool Snapshot(std::span<U> words, Read read) const {
+            const auto view = Range(words);
+            if (words[slot + 1] >> 8 != (stride << 8) || words[slot + 2] != records ||
+                words[slot + 3] != 0x20077facu || !view.address || (view.address & 3u) ||
+                view.address > (1ull << 40) - view.size) return false;
+            return read(view.address, std::as_writable_bytes(words.subspan(start, (stride / 4) * records)));
+        }
+    };
+    Nested batchSrc{}, batchDst{};
+    metal::instances::Layout instances{};
+    bool object_bounds = false;
+    bool refine_bounds = false;
+    bool triangles = false, clipped = false;
+    std::optional<metal::bounds::Pass> raster;
+    std::optional<metal::bounds::Pass> depth_pyramid;
+    Nested textures{}, samplers{};
+
+    TextureFormat InstanceFormat(U index) const {
+        return instances.Producer() && index != 1 ? TextureFormat::R32Float : TextureFormat::Rgba8Unorm;
+    }
+    MetalGuestTextureType InstanceType(U index) const {
+        return !instances.Producer() && index == 1 ? MetalGuestTextureType::Texture3D : kImageType;
+    }
+    bool InstanceTextures(std::span<const U> words, std::span<GuestMemoryRange, 3> ranges) const {
+        if (!instances.ImageCount()) return true;
+        // The constexpr sampler states in the emitted code are specialized
+        // to these descriptor modes. Do not ignore a changed border or LOD.
+        constexpr std::array<std::array<U, 4>, 4> bank{{
+            {0x36, 0xfff000, 0x6500000, 0x80000000}, {0x36, 0xfff000, 0x6500000, 0},
+            {0, 0xfff000, 0x5000000, 0}, {0, 0, 0xa500000, 0}}};
+        constexpr std::array<U, 4> mirror{9, 0xfff000, 0x6500000, 0};
+        for (U j = 0; j < (instances.Producer() ? 4u : 2u); ++j) {
+            const auto& expected = instances.Producer() ? bank[j] : mirror;
+            if (!std::ranges::equal(expected, words.subspan(samplers.start + 4 * j, 4))) return false;
+        }
+        for (U j = 0; j < instances.Records(); ++j) {
+            const auto t = words.subspan(textures.start + 8 * j, 8).first<8>();
+            if (j >= instances.ImageCount()) {
+                // Optional bank entries are not bound, so every component
+                // must be the constant-zero selector, not merely a black texel.
+                if (t[3] & 0xfffu) return false;
+                continue;
+            }
+            const auto* image = DecodeMetalGuestTextureCached(t, InstanceFormat(j), InstanceType(j));
+            if (!image || image->mips.size() != 1 || image->sample_count != 1 ||
+                image->layers != 1 || IsSparsePrtLayout(image->layout) || !image->address) return false;
+            ranges[j] = {image->address, image->GuestReadBytes()};
+        }
+        return true;
+    }
+
+
+    std::optional<U> LoadOffset(U reg, U offset, U width, bool records) {
+        if (primary.reg == kInvalid) primary.reg = reg;
+        auto& table = primary.reg == reg ? primary : auxiliary;
+        if (&table == &auxiliary) {
+            if (!records || (primary.reg != 0 && primary.reg != 2) || reg != 2 - primary.reg ||
+                primary.start + primary.length > auxiliary.start) return {};
+            auxiliary.reg = reg;
+        }
+        const U limit = &table == &primary && auxiliary.length ? auxiliary.start : kMaxTable;
+        if (table.start + offset + width > limit) return {};
+        table.length = std::max(table.length, offset + width);
+        count = std::max(count, table.start + table.length);
+        return table.start + offset;
+    }
 
     template<class Read>
     bool Snapshot(std::span<const U, kUserWords> regs, std::span<U> words, Read read) const {
         if (words.size() != count) return false;
         std::ranges::copy(regs, words.begin());
-        if (root != kInvalid) {
-            const auto address = regs[root] | (std::uint64_t{regs[root + 1]} << 32);
-            auto bytes = std::as_writable_bytes(words.subspan(kUserWords));
-            if (!address || (address & 3u) || address > (1ull << 40) - bytes.size() ||
-                !read(address, bytes)) return false;
+        if (auxiliary.length) {
+            // Do not fetch padding between tables from the guest.
+            std::fill(words.begin() + primary.start + primary.length, words.begin() + auxiliary.start, 0u);
         }
+        for (const auto& t : {primary, auxiliary}) {
+            if (!t.length) continue;
+            const auto range = t.Range(regs);
+            if (!range.address || (range.address & 3u) || range.address > (1ull << 40) - range.size ||
+                !read(range.address, std::as_writable_bytes(words.subspan(t.start, t.length)))) return false;
+        }
+        if (batchSrc.records)
+            return batchSrc.Snapshot(words, read) && batchDst.Snapshot(words, read) &&
+                (!textures.records || (textures.Snapshot(words, read) && samplers.Snapshot(words, read)));
         return true;
     }
 
     // One level, pixel XY, linear min/mag, edge clamp and no reduction.
     static constexpr std::array<U, 4> reduction_sampler{0x8012u, 0xfff000u, 0x2500000u, 0};
     bool Validate(std::span<const U> words, const GuestMemoryMap* map = nullptr) const {
+        std::array<GuestMemoryRange, 3> sampled{};
+        if (object_bounds && !metal::bounds::Valid(words)) return false;
+        if (refine_bounds && !metal::bounds::ValidRefinement(words)) return false;
+        if (triangles && !metal::bounds::ValidTriangles(words)) return false;
+        if (clipped && !metal::bounds::ValidClip(words)) return false;
+        if (raster && !metal::bounds::ValidBins(words, *raster)) return false;
+        if (depth_pyramid) {
+            const bool base = *depth_pyramid == metal::bounds::Pass::BaseDepth;
+            const U offset = base ? 20 : 16;
+            if (words.size() != kUserWords + (base ? 21u : 14u) || words[offset + 2] != 218880) return false;
+            // Verify that the packed input is the very same base as the
+            // scalar view. The one Metal binding resolves the full range.
+            if (base) {
+                const Buffer source{.offset=16, .stride=8, .control=0x20027204u,
+                    .vector_access=true, .liverpool=buffers[0].liverpool};
+                const auto read = source.Resolve(words);
+                const auto target = buffers[0].Resolve(words);
+                if (!read || !target || read->address != target->address ||
+                    read->byte_size != 512u * 256u * 4u) return false;
+            }
+            if (!metal::bounds::DepthLevels(words.subspan(kUserWords), base)) return false;
+        }
+        if (instances.pass != metal::instances::Pass::None &&
+            (!instances.Valid(words) || !InstanceTextures(words, sampled))) return false;
+        if (visibility == Visibility::Reset) {
+            if (words.size() != metal::visibility::resetWords ||
+                words[38] != 1 || words[42] != 96 || words[46] != 96) return false;
+        } else if (visibility == Visibility::Batch) {
+            if (words.size() != metal::visibility::batchWords ||
+                words[38] != 1 || !words[42] || words[42] > 96 ||
+                words[46] != 96 || words[50] != 97 || words[54] != 96 ||
+                words[58] != 8 || words[62] != 8) return false;
+        } else if (visibility != Visibility::None &&
+                   !metal::visibility::Layout(words, visibility == Visibility::Cull)) return false;
         for (const auto& [condition, enabled] : guards) {
             if (condition.Evaluate(words) != enabled) return false;
         }
@@ -262,6 +421,8 @@ struct Inputs {
             if (a.address < b.address + b.size && b.address < a.address + a.size) return true;
             return map && map->RangeMayFileAlias(a.address, a.size) && map->MayAlias(a, b);
         };
+        if (auxiliary.length && (image || source || second ||
+            overlap(primary.Range(words), auxiliary.Range(words)))) return false;
         std::array<GuestMemoryRange, kMaxBuffers> ranges{};
         const auto target = image ? image->Resolve(words) : std::optional<GuestMemoryRange>{};
         const auto extra = second ? second->Resolve(words) : std::optional<GuestMemoryRange>{};
@@ -272,23 +433,22 @@ struct Inputs {
             if (source->op == ImageOp::Volume) {
                 if (source->offset != kUserWords + 8 || image->offset != kUserWords ||
                     image->op != ImageOp::Volume || extra || !buffers.empty() ||
-                    root || count != kUserWords + 19 ||
+                    primary.reg || count != kUserWords + 19 ||
                     overlap(*from, {words[0] | (std::uint64_t{words[1]} << 32), 19 * 4})) return false;
             } else if (source->op == ImageOp::Reduction) {
                 if (source->offset != 0 || image->offset != kUserWords || image->op != ImageOp::Reduction ||
-                    extra || root != 12 || count != kUserWords + 12 ||
+                    extra || primary.reg != 12 || count != kUserWords + 12 ||
                     !std::ranges::equal(reduction_sampler, words.subspan(8, 4)) || buffers.size() != 1 ||
                     buffers[0].offset != kUserWords + 8 || buffers[0].writable || buffers[0].vector_access) return false;
                 const auto cb = buffers[0].Resolve(words);
-                const GuestMemoryRange table{words[root] | (std::uint64_t{words[root + 1]} << 32), 48};
+                const auto table = primary.Range(words);
                 if (!cb || overlap(*from, {cb->address, cb->byte_size}) || overlap(*from, table) ||
                     overlap({cb->address, cb->byte_size}, table)) return false;
             } else if (!buffers.empty()) return false;
             if (extra && (overlap(*extra, *from) || overlap(*extra, *target))) return false;
         }
-        if (target && root != kInvalid) {
-            const auto address = words[root] | (std::uint64_t{words[root + 1]} << 32);
-            const GuestMemoryRange table{address, (count - kUserWords) * 4u};
+        if (target && primary.length) {
+            const auto table = primary.Range(words);
             if (overlap(*target, table) || (extra && overlap(*extra, table))) return false;
         }
         for (U i = 0; i < buffers.size(); ++i) {
@@ -301,10 +461,16 @@ struct Inputs {
             for (U j = 0; j < i; ++j) {
                 if ((b.writable || buffers[j].writable) && overlap(ranges[i], ranges[j])) return false;
             }
-            if (b.writable && root != kInvalid) {
-                const auto address = words[root] | (std::uint64_t{words[root + 1]} << 32);
-                if (overlap(ranges[i], {address, (count - kUserWords) * 4u})) return false;
+            if (b.writable && textures.records) {
+                if (overlap(ranges[i], textures.Range(words)) || overlap(ranges[i], samplers.Range(words)))
+                    return false;
+                for (U j = 0; j < instances.ImageCount(); ++j)
+                    if (overlap(ranges[i], sampled[j])) return false;
             }
+            if (b.writable && batchSrc.records &&
+                (overlap(ranges[i], batchSrc.Range(words)) || overlap(ranges[i], batchDst.Range(words)))) return false;
+            if (b.writable && ((primary.length && overlap(ranges[i], primary.Range(words))) ||
+                               (auxiliary.length && overlap(ranges[i], auxiliary.Range(words))))) return false;
         }
         return true;
     }
@@ -322,9 +488,12 @@ struct Inputs {
     }
 };
 
-// Restricted provenance for a depth rectangle. Any other operation clears
+// Restricted provenance for depth and filtered mip stores. Any other operation clears
 // the tag, including a write under a narrower EXEC mask.
-enum class Coord { Unknown, LocalX, LocalY, GroupX, GroupY, BaseX, BaseY, GlobalX, GlobalY };
+enum class Coord {
+    Unknown, LocalX, LocalY, GroupX, GroupY, BaseX, BaseY, GlobalX, GlobalY,
+    EvenX, EvenY, OddX, OddY // 2 * global ID, with optional +1
+};
 using Bounds = std::array<U, 3>;
 
 struct Value {
@@ -366,6 +535,8 @@ class Kernel {
 public:
     Kernel(const MetalGuestComputeDispatch& d, bool liverpool_raw_buffers, MetalDirectComputeOptions options)
         : dispatch(d), liverpool(liverpool_raw_buffers),
+          records(d.pgm_rsrc1 == 0x2c0041u && d.pgm_rsrc2 == 0x88u && d.workgroup_size == std::array<U, 3>{64, 1, 1}),
+          record_math(records && options.record_math),
           linear_depth(options.linear_depth && d.workgroup_size == std::array<U, 3>{8, 8, 1} &&
                        d.pgm_rsrc1 == 0x2c0042u && d.pgm_rsrc2 == 0x984u),
           depth_coverage(linear_depth && options.depth_coverage),
@@ -377,6 +548,273 @@ public:
                     d.pgm_rsrc2 == 0x99cu && (d.pgm_rsrc1 == 0x2c0142u || d.pgm_rsrc1 == 0x2c0102u)),
           track_stores(options.store_coverage && d.workgroup_size == std::array<U, 3>{256, 1, 1} &&
                        d.pgm_rsrc2 == 0x90u) {}
+
+    bool DepthPyramid(metal::bounds::Pass pass, std::span<const U> code,
+                      const MetalShaderInputReader& read, Text& error) {
+        namespace b = metal::bounds;
+        const bool base = pass == b::Pass::BaseDepth;
+        if (dispatch.workgroup_size != (base ? Bounds{64, 1, 1} : Bounds{8, 8, 1}) ||
+            dispatch.group_count != (base ? Bounds{32, 16, 1} : Bounds{2, 1, 1}) ||
+            dispatch.group_start != Bounds{} || dispatch.partial_workgroup_size != Bounds{} ||
+            dispatch.indirect_args_address) {
+            error = "Direct depth pyramid requires complete waves";
+            return false;
+        }
+        const auto& layout = base ? b::baseDepth : b::reduceDepth;
+        inputs.depth_pyramid = pass;
+        const U length = base ? 21 : 14;
+        inputs.primary = {kUserWords, 0, length};
+        inputs.count = kUserWords + length;
+        const auto& slot = layout[0];
+        inputs.buffers.push_back({.offset = slot.offset, .stride = slot.stride, .control = slot.control,
+            .minimum = 4, .writable = true, .vector_access = true, .liverpool = liverpool});
+        if (!ReadInputs(read) || !inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error = "Direct depth pyramid layout unavailable";
+            return false;
+        }
+        if (!b::Emitter(layout, length, pass).Build(code, body, error)) {
+            if (error.empty()) error = "Direct depth pyramid operations not proven";
+            return false;
+        }
+        uses_words = uses_vector_helpers = true;
+        return true;
+    }
+
+    bool TriangleBins(std::span<const U> code, const MetalShaderInputReader& read, Text& error, bool clip) {
+        namespace b = metal::bounds;
+        const auto& g=dispatch.group_count;
+        const bool groups = clip ? dispatch.indirect_args_address && !(dispatch.indirect_args_address&3) :
+            !dispatch.indirect_args_address && g[0] && g[0]<=1024 && g[1]==1 && g[2]==1;
+        if (!groups || dispatch.workgroup_size != Bounds{clip ? 32u:64u,1,1} || dispatch.group_start!=Bounds{} ||
+            dispatch.partial_workgroup_size!=Bounds{}) {
+            error="Direct triangle bins require complete waves";
+            return false;
+        }
+        const auto slots = clip ? std::span<const b::Binding>(b::clippedBuffers) :
+                                  std::span<const b::Binding>(b::triangleBuffers);
+        const U mesh = clip ? 4 : b::meshWords;
+        inputs.triangles=!clip;
+        inputs.clipped=clip;
+        inputs.primary={kUserWords,0,b::screenWords};
+        inputs.auxiliary={b::meshStart,2,mesh};
+        inputs.count=b::meshStart+mesh;
+        if (!ReadInputs(read)) {
+            error="Direct triangle tables unavailable";
+            return false;
+        }
+        for (const auto& slot : slots) {
+            inputs.buffers.push_back({.offset=slot.offset,.stride=slot.stride,.control=slot.control,
+                .minimum=std::max(slot.stride,4u),.writable=slot.writable,
+                .vector_access=true,.liverpool=liverpool});
+        }
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error="Direct triangle ranges or tables invalid";
+            return false;
+        }
+        if (!b::Emitter(slots,b::screenWords,clip ? b::Pass::Clipped : b::Pass::Triangles).Build(code,body,error)) {
+            if (error.empty()) error="Direct triangle bin flow not proven";
+            return false;
+        }
+        uses_words=uses_vector_helpers=true;
+        return true;
+    }
+
+    bool Rasterize(metal::bounds::Pass pass, std::span<const U> code, const MetalShaderInputReader& read, Text& error) {
+        namespace b = metal::bounds;
+        if (!dispatch.indirect_args_address || (dispatch.indirect_args_address&3) ||
+            dispatch.workgroup_size != Bounds{8,8,1} || dispatch.group_start!=Bounds{} ||
+            dispatch.partial_workgroup_size!=Bounds{}) {
+            error="Direct raster bins require complete indirect waves";
+            return false;
+        }
+        const auto layout = b::BinSlots(pass);
+        const U length = U(layout.size())*4 + 3;
+        inputs.raster=pass;
+        inputs.primary={kUserWords,0,length};
+        inputs.count=kUserWords+length;
+        if (!ReadInputs(read)) {
+            error="Direct raster table unavailable";
+            return false;
+        }
+        for (const auto& slot : layout) {
+            inputs.buffers.push_back({.offset=slot.offset,.stride=slot.stride,.control=slot.control,
+                .minimum=std::max(slot.stride,4u),.writable=slot.writable,
+                .vector_access=true,.liverpool=liverpool});
+        }
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error="Direct raster ranges or table invalid";
+            return false;
+        }
+        if (!b::Emitter(layout,length,pass).Build(code,body,error)) {
+            if (error.empty()) error="Direct raster bin flow not proven";
+            return false;
+        }
+        uses_words=uses_vector_helpers=true;
+        return true;
+    }
+
+    bool ObjectBounds(std::span<const U> code, const MetalShaderInputReader& read, Text& error,
+                      bool refine) {
+        namespace b = metal::bounds;
+        static_assert(b::objectBuffers.size() <= kMaxBuffers);
+        const auto groups = dispatch.group_count;
+        const bool valid_groups = refine ? dispatch.indirect_args_address && !(dispatch.indirect_args_address & 3)
+                                         : !dispatch.indirect_args_address && groups[0] && groups[0] <= 8192 &&
+                                             groups[1] == 1 && groups[2] == 1;
+        if (dispatch.workgroup_size != Bounds{64, 1, 1} || dispatch.group_start != Bounds{} ||
+            dispatch.partial_workgroup_size != Bounds{} || !valid_groups) {
+            error = "Direct object bounds requires complete waves";
+            return false;
+        }
+        inputs.object_bounds = !refine;
+        inputs.refine_bounds = refine;
+        const std::span<const b::Binding> layout = refine ? std::span<const b::Binding>(b::refinement)
+                                                          : std::span<const b::Binding>(b::objectBuffers);
+        const U length = refine ? 20 : b::rootWords;
+        inputs.primary = {kUserWords, 0, length};
+        inputs.count = kUserWords + length;
+        if (!ReadInputs(read)) {
+            error = "Direct object bounds table unavailable";
+            return false;
+        }
+        for (const auto& slot : layout) {
+            inputs.buffers.push_back({.offset = slot.offset, .stride = slot.stride, .control = slot.control,
+                .minimum = std::max(slot.stride, 4u), .writable = slot.writable,
+                .vector_access = true, .liverpool = liverpool});
+        }
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error = "Direct object bounds input or alias check failed";
+            return false;
+        }
+        if (!b::Emitter(layout, length, refine ? b::Pass::Refine : b::Pass::Objects).Build(code, body, error)) {
+            if (error.empty()) error = "Direct object bounds operation sequence not proven";
+            return false;
+        }
+        uses_words = uses_vector_helpers = true;
+        return true;
+    }
+
+    bool InstanceKernel(metal::instances::Layout layout, std::span<const U> code,
+                        const MetalShaderInputReader& read, Text& error) {
+        const auto groups = dispatch.group_count;
+        if (dispatch.workgroup_size != Bounds{32, 1, 1} || dispatch.group_start != Bounds{} ||
+            dispatch.partial_workgroup_size != Bounds{} || dispatch.indirect_args_address ||
+            !groups[0] || groups[0] > 65535 || !groups[1] ||
+            groups[1] > (layout.Producer() ? 1u : 96u) || groups[2] != 1) {
+            error = "Direct instance pass requires complete half waves";
+            return false;
+        }
+        inputs.instances = layout;
+        inputs.primary = {kUserWords, 2, layout.RootWords()};
+        inputs.batchSrc = {kUserWords + 12, layout.Inputs(), layout.Sources()};
+        inputs.batchDst = {kUserWords + 16, layout.Output(), 1};
+        if (layout.ImageCount()) {
+            inputs.textures = {kUserWords, layout.Textures(), layout.Records(), 32};
+            inputs.samplers = {kUserWords + 4, layout.Samplers(), layout.SamplerCount()};
+        }
+        inputs.count = layout.Words();
+        if (inputs.count > snapshot.size() || !ReadInputs(read)) {
+            error = "Direct instance table unavailable";
+            return false;
+        }
+        for (auto slot : layout.Slots()) {
+            const U control = !slot.writable ? 0x20077facu : slot.stride ? 0x18027204u : 0x1800c004u;
+            inputs.buffers.push_back({.offset = slot.offset, .stride = slot.stride, .control = control,
+                .minimum = std::max(slot.stride, 4u), .writable = slot.writable,
+                .vector_access = true, .liverpool = liverpool});
+        }
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error = "Direct instance bindings changed, unsupported or aliased";
+            return false;
+        }
+        if (!metal::instances::Emitter(layout).Build(code, body, error)) {
+            if (error.empty()) error = "Direct instance instruction sequence not proven";
+            return false;
+        }
+        uses_words = true;
+        uses_vector_helpers = true;
+        return true;
+    }
+
+    bool BatchKernel(const direct::Program& p, bool reset, const MetalShaderInputReader& read, Text& error) {
+        namespace vis = metal::visibility;
+        using Bounds = std::array<U, 3>;
+        static_assert(vis::batchWords <= kMaxTable && std::size(vis::kBatch) <= kMaxBuffers);
+        const Bounds groups{reset ? 2u : 1u, 1, 1};
+        if (!p || dispatch.workgroup_size != Bounds{64, 1, 1} ||
+            dispatch.group_count != groups || dispatch.group_start != Bounds{} ||
+            dispatch.partial_workgroup_size != Bounds{} || dispatch.indirect_args_address ||
+            !(reset ? vis::Reset(p) : vis::BatchPrefix(p))) {
+            error = "Direct batch kernel requires the exact wave layout";
+            return false;
+        }
+        inputs.visibility = reset ? Inputs::Visibility::Reset : Inputs::Visibility::Batch;
+        inputs.primary = {kUserWords, 2, 20};
+        inputs.batchSrc = {kUserWords + 12, vis::batchInputs, reset ? 2u : 3u};
+        inputs.batchDst = {kUserWords + 16, reset ? vis::resetOutputs : vis::batchOutputs, reset ? 1u : 4u};
+        inputs.count = reset ? vis::resetWords : vis::batchWords;
+        if (!ReadInputs(read)) {
+            error = "Direct batch kernel cannot resolve its descriptor arrays";
+            return false;
+        }
+        using Layout = std::span<const vis::Slot>;
+        for (auto slot : reset ? Layout{vis::kReset} : Layout{vis::kBatch})
+            inputs.buffers.push_back({.offset = slot.offset, .stride = slot.stride,
+                .control = slot.writable ? 0x18027204u : 0x20077facu, .minimum = slot.stride,
+                .writable = slot.writable, .vector_access = true, .liverpool = liverpool});
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error = "Direct batch kernel invalid or aliased bindings";
+            return false;
+        }
+        uses_words = true;
+        if (reset) body = vis::kResetCounts;
+        else {
+            body = "    uint lane=lid.x;\n";
+            body += vis::kBatchPrefix;
+        }
+        return true;
+    }
+
+    bool Visibility(const direct::Program& p, bool cull, const MetalShaderInputReader& read, Text& error) {
+        namespace vis = metal::visibility;
+        static_assert(vis::a == kUserWords && vis::b == kUserWords + 64);
+        static_assert(std::size(vis::kCull) <= kMaxBuffers);
+        if (!p || dispatch.workgroup_size != Bounds{64, 1, 1} || dispatch.group_start != Bounds{} ||
+            dispatch.partial_workgroup_size != Bounds{} || dispatch.indirect_args_address ||
+            !dispatch.group_count[0] || dispatch.group_count[0] > 65535 ||
+            dispatch.group_count[1] != 1 || dispatch.group_count[2] != 1 ||
+            (!cull && dispatch.group_count[0] != 1)) {
+            error = "Direct visibility requires a complete X wave grid";
+            return false;
+        }
+        Text code;
+        if (cull ? !vis::Cull{}.Translate(p, code, error) : !vis::Prefix(p)) {
+            if (error.empty()) error = "Direct visibility cannot prove wave operations";
+            return false;
+        }
+        inputs.visibility = cull ? Inputs::Visibility::Cull : Inputs::Visibility::Prefix;
+        if (!inputs.LoadOffset(0, 0, cull ? 55 : 25, true) ||
+            (cull && !inputs.LoadOffset(2, 0, 22, true)) || !ReadInputs(read)) {
+            error = "Direct visibility cannot read descriptor tables";
+            return false;
+        }
+        const auto slots = cull ? std::span<const vis::Slot>(vis::kCull) :
+                                  std::span<const vis::Slot>(&vis::kCounters, 1);
+        for (auto slot : slots) {
+            inputs.buffers.push_back({.offset = slot.offset, .stride = slot.stride,
+                .control = snapshot[slot.offset + 3], .minimum = slot.stride,
+                .writable = slot.writable, .vector_access = true, .liverpool = liverpool});
+        }
+        if (!inputs.Validate(std::span(snapshot).first(snapshot_count))) {
+            error = "Direct visibility descriptor layout changed or writable ranges overlap";
+            return false;
+        }
+        uses_words = true;
+        uses_vector_helpers = cull;
+        body = "    uint lane=lid.x;\n";
+        body += cull ? code : vis::kPrefix;
+        return true;
+    }
 
     bool Translate(const direct::Program& p, const MetalShaderInputReader& read, std::string& error) {
         volume_filter = volume_filter && metal::DirectVolumeFilterProgram(p);
@@ -399,7 +837,7 @@ public:
             if (dispatch.pgm_rsrc2 & (128u << axis)) scalar[next++] = {"group." + Text(1, "xyz"[axis])};
             if (axis <= tid) vector[axis] = {"lid." + Text(1, "xyz"[axis])};
         }
-        if (depth_coverage) { // linear_depth requires the 8x8 XY-only register ABI
+        if (depth_coverage || filtered_mips) { // both require the 8x8 XY-only register ABI
             scalar[2].coord = Coord::GroupX;
             scalar[3].coord = Coord::GroupY;
             vector[0].coord = Coord::LocalX;
@@ -444,7 +882,7 @@ public:
             b.control = d[3];
             const U numeric = (b.control >> 12) & 7u;
             if ((b.vector_access && (b.stride & 3u)) || (indexed[i] && b.stride != 4) ||
-                (raw[i] && b.stride != 0) ||
+                (record_end[i] && b.stride < record_end[i]) || (raw[i] && b.stride != 0) ||
                 (typed[i] && (((b.control >> 15) & 15u) != 4 || (b.control & 7u) != 4 ||
                               (numeric != 4 && numeric != 5 && numeric != 7)))) {
                 error = "Direct compute needs linear 32-bit buffer elements";
@@ -512,6 +950,15 @@ public:
         }
         if (!inputs.Validate(flat)) {
             error = "Direct compute invalid, short or overlapping resource range";
+            if (records && std::getenv("ARMGT_DIRECT_COMPUTE_PROBE")) {
+                for (const auto& b : inputs.buffers) {
+                    const auto d = flat.subspan(b.offset, 4);
+                    error += Text(b.writable ? " dst=" : " src=") + std::to_string(b.offset) +
+                        "/" + std::to_string(b.stride) + "/" + std::to_string(d[2]) +
+                        "/" + std::to_string((d[1] & 0xff00u) != 0) +
+                        "/" + std::to_string(bool(b.Resolve(flat)));
+                }
+            }
             ImageProbe(error);
             return false;
         }
@@ -523,6 +970,24 @@ public:
     }
 
     std::optional<MetalDirectComputeOverwrite> Overwrite(const direct::Program& program) const {
+        // Each unmasked lane covers a 2x2 block in the first output. The
+        // optional next mip has its own proof; never infer it from the first.
+        if (filtered_mips && filter_quadrants == 0xf && inputs.guards.empty() &&
+            std::ranges::none_of(program.instructions, [](const auto& i) {
+                return i.format == Format::Sopp && i.opcode == 8;
+            })) {
+            MetalDirectComputeOverwrite proof{
+                .lod = {0, kImageBinding, 0, false, true, {}},
+                .coverage = {.descriptor_set = 0, .descriptor_binding = kImageBinding,
+                             .group_size = dispatch.workgroup_size, .texels_per_thread = {2, 2, 1}}
+            };
+            if (filter_second_full) {
+                auto& [lod, coverage] = proof.additional.emplace_back(proof.lod, proof.coverage);
+                lod.descriptor_binding = coverage.descriptor_binding = kImageBinding + 2;
+                coverage.texels_per_thread = {1, 1, 1};
+            }
+            return proof;
+        }
         if (reduction && metal::DirectReductionCoversEvenLanes(program)) {
             return MetalDirectComputeOverwrite{
                 .lod = {0, kImageBinding, 0, false, true, {}},
@@ -539,8 +1004,13 @@ public:
             };
         }
         if (!rectangle || !inputs.image || inputs.image->view == kInvalid ||
-            inputs.image->format != TextureFormat::R16Float || !inputs.source ||
-            !inputs.source->require_depth_layout) return {};
+            inputs.image->format != TextureFormat::R16Float || !inputs.source) return {};
+        // After the base depth pass the source is the previous R16F mip.
+        // Translate checks the shared uniform level and Validate rechecks
+        // that the selected byte ranges are disjoint on each dispatch.
+        const auto& src = *inputs.source;
+        if (!src.require_depth_layout && !(src.format == TextureFormat::R16Float &&
+            src.view != kInvalid && src.mip.previous && src.mip.word == inputs.image->mip.word)) return {};
         // The proven uniform mip is rebound as a one-level view. The signed
         // limits and dispatch extents are checked against that view at use.
         return MetalDirectComputeOverwrite{
@@ -601,7 +1071,15 @@ inline uint4 csBilinear(texture2d<float, access::read> image, float2 p) {
             const auto name = std::to_string(slot);
             src += ",\n    ";
             if (!b.writable) src += "const ";
-            src += "device uint* b" + name + " [[buffer(" + name + ")]]";
+            const bool atomic = (inputs.visibility == Inputs::Visibility::Cull &&
+                                 b.offset == metal::visibility::kCounters.offset) ||
+                                (inputs.object_bounds && metal::bounds::objectBuffers[i].atomic) ||
+                                (inputs.triangles && metal::bounds::triangleBuffers[i].atomic) ||
+                                (inputs.clipped && metal::bounds::clippedBuffers[i].atomic) ||
+                                (inputs.raster && metal::bounds::BinSlots(*inputs.raster)[i].atomic) ||
+                                (inputs.instances.Producer() && b.offset == kUserWords + 24);
+            src += atomic ? "device atomic_uint* b" : "device uint* b";
+            src += name + " [[buffer(" + name + ")]]";
             msl.resources.push_back({Kind::StorageBuffer, 0, slot, slot, {}, 1, false, b.writable, true});
             auto& binding = stage.buffers.emplace_back(MetalVerifiedShaderBuffer{
                 0, slot, b.offset, b.stride, b.control, {}, {}, b.writable});
@@ -610,7 +1088,29 @@ inline uint4 csBilinear(texture2d<float, access::read> image, float2 p) {
                 binding.resolve = [b](const auto&, auto words, const auto*) { return b.Resolve(words); };
             }
         }
+        if (inputs.depth_pyramid) src += ",\n    uint width [[threads_per_simdgroup]]";
+        if (inputs.object_bounds || inputs.refine_bounds || inputs.triangles || inputs.clipped || inputs.raster) {
+            const U slot = 1 + static_cast<U>(inputs.buffers.size());
+            src += ",\n    uint width [[threads_per_simdgroup]], device atomic_uint* gds [[buffer(" +
+                   std::to_string(slot) + ")]]";
+            msl.resources.push_back({Kind::StorageBuffer, 0, slot, slot, {}, 1, false, true, true});
+            auto& gds = stage.buffers.emplace_back(MetalVerifiedShaderBuffer{0, slot, 0, 0, 0, {}, {}, true});
+            gds.kind = MetalVerifiedShaderBuffer::Kind::GdsBuffer;
+        }
         AddCoverage(program, msl);
+        if (inputs.instances.pass != metal::instances::Pass::None) {
+            src += ",\n    uint width [[threads_per_simdgroup]]";
+            for (U j = 0; j < inputs.instances.ImageCount(); ++j) {
+                const auto type = inputs.InstanceType(j);
+                const auto name = std::to_string(j);
+                src += type == kImageType ? ",\n    texture2d<float, access::sample> tex"
+                                          : ",\n    texture3d<float, access::sample> tex";
+                src += name + " [[texture(" + name + ")]]";
+                msl.resources.push_back({Kind::Texture, 0, kImageBinding + j, j, {}, 1});
+                stage.images.push_back({0, kImageBinding + j, inputs.textures.start + 8 * j,
+                                        inputs.InstanceFormat(j), type, {}});
+            }
+        }
         if (inputs.image) {
             const auto& dst = *inputs.image;
             // Explicit half conversion gives nearest-even rounding. A float
@@ -648,6 +1148,10 @@ inline uint4 csBilinear(texture2d<float, access::read> image, float2 p) {
         } else {
             src += ") {\n";
         }
+        for (U i = 0; i < inputs.buffers.size(); ++i) {
+            if (record_end[i])
+                src += "    constexpr uint stride" + std::to_string(i + 1) + " = " + Number(inputs.buffers[i].stride / 4) + ";\n";
+        }
         src += body + "}\n";
         srt.dword_count = inputs.FlatCount();
         srt.refresh = [layout = inputs](const auto& memory, auto regs, auto out, auto& error) {
@@ -655,9 +1159,9 @@ inline uint4 csBilinear(texture2d<float, access::read> image, float2 p) {
             error = "Direct compute descriptor or table changed";
             return false;
         };
-        if (inputs.root != kInvalid || inputs.image) {
+        if (inputs.primary.length || inputs.image) {
             stage.program.matches_specialization = [layout = inputs](const auto& memory, const auto& program) {
-                std::array<U, kMaxTable + 3 * kImageWords> table{};
+                std::array<U, kMaxSnapshot + 3 * kImageWords> table{};
                 return layout.Refresh(memory, program.UserData(), std::span{table}.first(layout.FlatCount()));
             };
         }
@@ -667,11 +1171,15 @@ inline uint4 csBilinear(texture2d<float, access::read> image, float2 p) {
 private:
     const MetalGuestComputeDispatch& dispatch;
     const bool liverpool;
+    const bool records;
+    const bool record_math;
     const bool linear_depth;
     const bool depth_coverage;
     bool volume_filter;
     std::optional<Bounds> rectangle;
     bool filtered_mips;
+    U filter_quadrants = 0;
+    bool filter_second_full = false;
     const bool reduction;
     U swizzles{}, stores_at_reduction{};
     bool track_stores;
@@ -684,13 +1192,14 @@ private:
     std::uint16_t used_registers = 0;
     Inputs inputs;
     std::bitset<kMaxBuffers> indexed, raw, typed;
+    std::array<U, kMaxBuffers> record_end{};
     std::array<Value, kScalarCount> scalar{};
     std::array<Value, 256> vector{};
     std::array<U, kScalarCount / 2> predicates{};
     std::vector<Mask> masks{{"", 0}, {"true", 0}};
     std::vector<Region> regions;
     std::optional<Condition> next_branch;
-    std::array<U, kMaxTable> snapshot{};
+    std::array<U, kMaxSnapshot> snapshot{};
     U snapshot_count = 0;
     Text body;
     U active = 1;
@@ -702,7 +1211,7 @@ private:
     // output. It uses this mask to publish only the written dwords and to
     // remember a full overwrite for identical future coverage inputs.
     void AddCoverage(MetalVerifiedComputeProgram& program, MetalTessellationMslStage& msl) {
-        if (!track_stores || stores.empty() || inputs.image || inputs.root != kInvalid ||
+        if (!track_stores || stores.empty() || inputs.image || inputs.primary.length ||
             uses_vector_helpers || inputs.buffers.size() != 2) return;
         const U output = stores.front().buffer;
         const U constants = 1u - output;
@@ -729,12 +1238,19 @@ private:
         // The runtime key already contains grid dimensions and the
         // destination's byte length, stride and controls. The fixed ABI
         // leaves only the used inline values and scalar data as inputs.
+        // Because inputs.buffers has only the store-only output and scalar
+        // params (<= 16 B) with no image/primary/vector-helper reads, both
+        // coverage and stored values are pure functions of these inputs.
+        // FinishComputeBatch probes the actual written output once and only
+        // caches uniform fills when every dword matches (blacklisting non-uniform
+        // outputs into proven_non_uniform_fills).
         keys.pure = true;
         keys.user_data_mask = used_registers;
         for (U word = 0; word < params.minimum / 4; ++word)
             keys.const_buf_dwords.emplace_back(constants + 1, word);
-        // Do not authorize the uniform-fill shortcut for alternating values.
-        keys.value_pure = false;
+        keys.value_pure = true;
+        keys.value_user_data_mask = keys.user_data_mask;
+        keys.value_const_buf_dwords = keys.const_buf_dwords;
     }
 
     bool ReadInputs(const MetalShaderInputReader& read) {
@@ -857,6 +1373,10 @@ private:
                 PutScalar(dst, std::move(value));
                 return true;
             }
+            if (records && ins.opcode == 4 && x == kExec && dst < 104 && !(dst & 1u)) {
+                PutMask(dst, active); // S_MOV_B64 saved, EXEC
+                return true;
+            }
             if (!Register(x) || x % 2 || !predicates[x / 2]) return false;
             const auto m = predicates[x / 2];
             if (ins.opcode == 4 && dst == kExec) { // S_MOV_B64 EXEC, saved
@@ -872,7 +1392,8 @@ private:
             }
             return false;
         }
-        if ((reduction || volume_filter) && (ins.opcode == 15 || ins.opcode == 17) && Register(dst) &&
+        if ((reduction || volume_filter || (records && active == 1 && ins.opcode == 15)) &&
+            (ins.opcode == 15 || ins.opcode == 17) && Register(dst) &&
             Register(x) && Register(y) && !((dst | x | y) & 1u)) {
             const auto a = predicates[x / 2], b = predicates[y / 2];
             if (!a || !b) return false;
@@ -917,7 +1438,8 @@ private:
         default: return false;
         }
         Coord coord = Coord::Unknown;
-        if (depth_coverage && ins.opcode == 30 && y == 131 && Register(x)) {
+        if (ins.opcode == 30 && Register(x) &&
+            ((depth_coverage && y == 131) || (filtered_mips && y == 132))) {
             if (scalar[x].coord == Coord::GroupX) coord = Coord::BaseX;
             if (scalar[x].coord == Coord::GroupY) coord = Coord::BaseY;
         }
@@ -925,8 +1447,57 @@ private:
         return true;
     }
 
+    // Integer address calculation for the record gather. The guest builds
+    // the quotient with a reciprocal estimate, high products and per-lane
+    // carries. Never conflate those carries with a scalar branch condition.
+    bool RecordArithmetic(const Instruction& ins, U op) {
+        if (op == 427) { // V_RCP_IFLAG_F32: no exception flag consumer
+            if (!record_math || ins.format != Format::Vop1 || ins.words != 1) return false;
+            const auto x = Source(ins.lo & 511u);
+            if (x.empty()) return false;
+            uses_vector_helpers = true;
+            PutVector((ins.lo >> 17) & 255u, "dvU(1.0f / dvF(" + x + "))");
+            return true;
+        }
+        if (op == 294) { // V_SUB_I32, VCC receives the unsigned borrow
+            if (ins.format != Format::Vop2) return false;
+            const auto a = Source(ins.lo & 511u, ins.hi), b = Source(256 + ((ins.lo >> 9) & 255u));
+            if (a.empty() || b.empty()) return false;
+            PutVector((ins.lo >> 17) & 255u, "(" + a + " - " + b + ")");
+            PutMask(kVcc, Narrow(active, a + " < " + b));
+            return true;
+        }
+        if (ins.format != Format::Vop3 || (ins.hi >> 27)) return false;
+        const U dst = ins.lo & 255u, c = (ins.hi >> 18) & 511u;
+        const U x = ins.hi & 511u, y = (ins.hi >> 9) & 511u;
+        if (x == 255 || y == 255) return false;
+        const auto a = Source(x), b = Source(y);
+        if (a.empty() || b.empty()) return false;
+        const U flags = (ins.lo >> 8) & 511u;
+        if (op == 362 && !flags && !c) { // V_MUL_HI_U32
+            PutVector(dst, "mulhi(" + a + ", " + b + ")");
+            return true;
+        }
+        if (flags != kVcc) return false; // VOP3b, no modifiers
+        if (op == 374 && c == 128 && dst < 255) { // V_MAD_U64_U32 with zero addend
+            PutVector(dst, "(" + a + " * " + b + ")");
+            PutVector(dst + 1, "mulhi(" + a + ", " + b + ")");
+            PutMask(kVcc, Narrow(active, "false"));
+            return true;
+        }
+        if (op == 296 && c < kScalarCount && !(c & 1u) && predicates[c / 2]) {
+            const auto carry = masks[predicates[c / 2]].expr;
+            PutVector(dst, "(" + a + " + " + b + " + uint(" + carry + "))");
+            PutMask(kVcc, Narrow(active, a + " > ~" + b + " || (" + carry + " && " + a + " == ~" + b + ")"));
+            return true;
+        }
+        return false;
+    }
+
     bool Vector(const Instruction& ins) {
         const U op = ins.opcode + (ins.format == Format::Vop1 ? 384 : ins.format == Format::Vop2 ? 256 : 0);
+        if (records && (op == 294 || op == 362 || op == 374 || op == 427 ||
+                        (op == 296 && ins.format == Format::Vop3))) return RecordArithmetic(ins, op);
         if (filtered_mips && ins.format == Format::Vop3 && op == 323) {
             // V_MAD_U32_U24, without input or output modifiers.
             if ((ins.lo & 0x1ff00u) || (ins.hi >> 27)) return false;
@@ -934,7 +1505,13 @@ private:
             if (a < 256 || b != 130 || c != kVcc) return false;
             const auto lane = Source(a), offset = Source(c);
             if (lane.empty() || offset.empty()) return false;
+            const auto local = vector[a - 256].coord, base = scalar[c].coord;
             PutVector(ins.lo & 255u, "(" + lane + " & 0xffffffu) * 2u + " + offset);
+            if (active == 1) {
+                auto& coord = vector[ins.lo & 255u].coord;
+                if (local == Coord::LocalX && base == Coord::BaseX) coord = Coord::EvenX;
+                if (local == Coord::LocalY && base == Coord::BaseY) coord = Coord::EvenY;
+            }
             return true;
         }
         // Keep float min/max on Direct's integer ranking path, including
@@ -975,9 +1552,13 @@ private:
         } else if (filtered_mips && ((ins.format == Format::Vop1 && op == 390) ||
                    (ins.format == Format::Vop2 && (op == 259 || op == 264 || op == 278)))) {
             uses_vector_helpers = true;
+        } else if (record_math && ((ins.format == Format::Vop1 && (op == 390 || op == 391)) ||
+                                   (ins.format == Format::Vop2 && op == 264))) {
+            uses_vector_helpers = true;
         } else if (op >= 128 && op <= 135) {
             uses_vector_helpers = true; // signed integer comparisons need dvI
         } else if (!(op == 385 || op == 290 || op == 293 || op == 349 ||
+                     (records && (op == 256 || op == 296 || op == 363)) ||
                      (op >= 281 && op <= 285) || (op >= 192 && op <= 199) ||
                      (op >= 208 && op <= 215))) return false;
         const auto d = direct::DecodeVector(ins);
@@ -986,7 +1567,7 @@ private:
         for (U j = 0; j < d->count; ++j) args[j] = Source(d->src[j], ins.hi);
         Text predicate;
         if (d->mask_src != 0xffff) {
-            if ((!reduction && !volume_filter) || d->mask_src >= kScalarCount || (d->mask_src & 1) ||
+            if ((!reduction && !volume_filter && !records) || d->mask_src >= kScalarCount || (d->mask_src & 1) ||
                 !predicates[d->mask_src / 2]) return false;
             predicate = masks[predicates[d->mask_src / 2]].expr;
         }
@@ -1012,6 +1593,20 @@ private:
                 (op == 390 || (op == 385 && d->src[0] >= 256 && d->src[0] < 512 &&
                                vector[d->src[0] - 256].integer_coordinate));
             Coord coord = Coord::Unknown;
+            if (filtered_mips && active == 1) {
+                if (ins.format == Format::Vop1 && op == 385 && d->src[0] >= 256 && d->src[0] < 512)
+                    coord = vector[d->src[0] - 256].coord;
+                if (ins.format == Format::Vop2 && d->src[0] == 129 && d->src[1] >= 256 && d->src[1] < 512) {
+                    const auto src = vector[d->src[1] - 256].coord;
+                    if (op == 290) { // V_BCNT_U32_B32(1, even) adds one
+                        if (src == Coord::EvenX) coord = Coord::OddX;
+                        if (src == Coord::EvenY) coord = Coord::OddY;
+                    } else if (op == 278) { // V_LSHRREV_B32(1, even)
+                        if (src == Coord::EvenX) coord = Coord::GlobalX;
+                        if (src == Coord::EvenY) coord = Coord::GlobalY;
+                    }
+                }
+            }
             if (depth_coverage && active == 1 && Register(d->src[0])) {
                 const auto base = scalar[d->src[0]].coord;
                 if (ins.format == Format::Vop2 && op == 293 && base == Coord::BaseX &&
@@ -1050,13 +1645,18 @@ private:
     std::optional<U> Descriptor(U base) {
         if (base > 100) return {};
         const U offset = scalar[base].word;
-        if (offset == kInvalid || offset + 4 > inputs.count) return {};
+        if (offset == kInvalid || offset + 4 > inputs.count ||
+            (inputs.auxiliary.length && offset < inputs.auxiliary.start && offset + 4 > inputs.auxiliary.start)) return {};
         for (U j = 1; j < 4; ++j) if (scalar[base + j].word != offset + j) return {};
         auto& buffers = inputs.buffers;
         for (U i = 0; i < buffers.size(); ++i) if (buffers[i].offset == offset) return i;
-        if (buffers.size() >= kMaxBuffers) return {};
+        if (buffers.size() >= 8) return {};
+        // A structured SMRD load aligns the SGPR tuple, not necessarily
+        // its source in the table. The four provenance checks above are
+        // the proof that this is a complete, unmodified V#.
+        const bool tuple = !(offset & 3u) || (records && offset >= kUserWords);
         buffers.push_back({.offset = offset, .stride = 0, .control = 0,
-                           .liverpool = liverpool && !(offset & 3u)});
+                           .liverpool = liverpool && tuple});
         return static_cast<U>(buffers.size() - 1);
     }
 
@@ -1068,12 +1668,10 @@ private:
         if (dst + count > 104 || (dst % std::min(count, 4u))) return false;
         if (ins.opcode <= 4) {
             const U root = scalar[base].word;
-            if (root >= kUserWords - 1 || scalar[base + 1].word != root + 1 ||
-                (inputs.root != kInvalid && inputs.root != root) ||
-                offset + count > kMaxTable - kUserWords) return false;
-            inputs.root = root;
-            inputs.count = std::max(inputs.count, kUserWords + offset + count);
-            for (U j = 0; j < count; ++j) PutScalar(dst + j, Input(kUserWords + offset + j));
+            if (root >= kUserWords - 1 || scalar[base + 1].word != root + 1) return false;
+            const auto start = inputs.LoadOffset(root, offset, count, records);
+            if (!start) return false;
+            for (U j = 0; j < count; ++j) PutScalar(dst + j, Input(*start + j));
             return true;
         }
         const auto index = Descriptor(base);
@@ -1088,17 +1686,54 @@ private:
         return true;
     }
 
+    // Linear IDXEN records only. The table stride is specialized and checked
+    // again on every bind. Prove the whole vector fits in one record before
+    // encoding; bound the index before multiplying to avoid wraparound.
+    bool RecordOp(U idx, U index, U data, U imm, U width, bool store) {
+        if ((imm & 3u) || data + width > vector.size()) return false;
+        const auto pos = Source(256 + index);
+        if (pos.empty()) return false;
+        const auto slot = std::to_string(idx + 1);
+        const auto stride = "stride" + slot;
+        const auto valid = Declare(masks[active].expr + " && " + pos +
+                                   " < (bytes[" + slot + "] >> 2u) / " + stride, true);
+        record_end[idx] = std::max(record_end[idx], imm + width * 4);
+        track_stores = false;
+        if (store) {
+            inputs.buffers[idx].writable = true;
+            body += "    if (" + valid + ") {\n";
+        }
+        for (U j = 0; j < width; ++j) {
+            const auto element = "b" + slot + "[" + pos + " * " + stride + " + " + Number(imm / 4 + j) + "]";
+            if (store) {
+                const auto value = Source(256 + data + j);
+                if (value.empty()) return false;
+                body += "        " + element + " = " + value + ";\n";
+            } else {
+                PutVector(data + j, "(" + valid + " ? " + element + " : 0u)");
+            }
+        }
+        if (store) body += "    }\n";
+        return true;
+    }
+
     bool BufferOp(const Instruction& ins) {
-        const bool store = ins.opcode == 28 || ins.opcode == 4;
         const bool formatted = ins.opcode == 0 || ins.opcode == 4;
-        if ((!store && ins.opcode != 0 && ins.opcode != 12) ||
+        const bool store = ins.opcode == 4 || (ins.opcode >= 28 && ins.opcode <= 31);
+        if ((!store && !formatted && (ins.opcode < 12 || ins.opcode > 15)) ||
             (ins.lo & 0x0203c000u) || (ins.hi & 0x00e00000u) || ins.hi >> 24 != 128) return false;
         const U mode = (ins.lo >> 12) & 3, imm = ins.lo & 4095;
         const U data = (ins.hi >> 8) & 255, addr = ins.hi & 255;
-        if ((mode == 2 && imm) || mode == 3 || (formatted && mode != 2)) return false;
+        const bool record = records && mode == 2 && !formatted;
+        if ((!record && ((mode == 2 && imm) || (ins.opcode & 3u))) ||
+            mode == 3 || (formatted && mode != 2)) return false;
         const auto idx = Descriptor(((ins.hi >> 16) & 31) * 4);
         if (!idx) return false;
         inputs.buffers[*idx].vector_access = true;
+        if (record) {
+            constexpr std::array<U, 4> lanes{1, 2, 4, 3};
+            return RecordOp(*idx, addr, data, imm, lanes[ins.opcode & 3u], store);
+        }
         if (formatted) typed.set(*idx);
         if (mode == 2) indexed.set(*idx);
         else raw.set(*idx);
@@ -1279,6 +1914,12 @@ private:
             if (i) value += ", ";
             value += word;
         }
+        const auto cx = vector[addr].coord, cy = vector[addr + 1].coord;
+        if (first && (cx == Coord::EvenX || cx == Coord::OddX) &&
+            (cy == Coord::EvenY || cy == Coord::OddY)) {
+            filter_quadrants |= 1u << ((cx == Coord::OddX) + 2u * (cy == Coord::OddY));
+        }
+        if (!first && cx == Coord::GlobalX && cy == Coord::GlobalY) filter_second_full = true;
         const Text dst = first ? "dst" : "dst2";
         body += "    if (" + x + " < " + dst + ".get_width() && " + y +
                 " < " + dst + ".get_height()) " + dst + ".write(csFilteredPixel(as_type<float4>(uint4(" +
@@ -1356,7 +1997,7 @@ private:
     bool CompareScalar(const Instruction& ins) {
         const U a = ins.lo & 255, b = (ins.lo >> 8) & 255;
         // S_CMP_LG_I32 0, sN and S_BITCMP1_B32 sN, constant.
-        if (ins.opcode == 1 && a == 128 && Register(b)) {
+        if ((ins.opcode == 1 || (records && ins.opcode == 7)) && a == 128 && Register(b)) {
             next_branch = Condition{scalar[b].word, ~0u};
         } else if (ins.opcode == 13 && Register(a) && b >= 128 && b < 160) {
             next_branch = Condition{scalar[a].word, 1u << (b - 128)};
@@ -1368,9 +2009,23 @@ private:
               const MetalShaderInputReader& read) {
         using Branch = Region::Branch;
         using Action = direct::FlowAction;
-        // SCC is only observable in the immediately following forward
-        // branch. Re-evaluate the same guard on every pipeline hit and bind.
+        // Keep the original table word across instructions that cannot
+        // change SCC. Recheck specialized branches on every hit and bind.
         if (next_branch) {
+            if (records && !step.close && step.action == Action::Execute) {
+                if (ins.format == Format::Smrd) return ScalarLoad(ins);
+                if (ins.format == Format::Sopp && ins.opcode == 12) return true;
+                if (ins.format == Format::Vop2 && (ins.opcode == 37 || ins.opcode == 38)) return Vector(ins);
+                // S_CSELECT_B64 VCC, EXEC, 0 consumes SCC dynamically.
+                if (ins.format == Format::Sop2 && ins.opcode == 11 && ((ins.lo >> 16) & 127u) == kVcc &&
+                    (ins.lo & 0xffffu) == ((128u << 8) | kExec)) {
+                    uses_words = true;
+                    PutMask(kVcc, Narrow(active, "(" + Input(next_branch->offset).expr + " & " +
+                                                 Number(next_branch->mask) + ") != 0u"));
+                    next_branch.reset();
+                    return true;
+                }
+            }
             if (ins.format != Format::Sopp || ins.opcode != 4 || step.close ||
                 step.action != Action::SkipIf || inputs.guards.size() >= 4) return false;
             if (!ReadInputs(read)) return false;
@@ -1413,6 +2068,8 @@ private:
         }
     }
 };
+
+#include "metal_direct_compute_generic.inc"
 
 } // namespace
 
@@ -1493,6 +2150,7 @@ MetalDirectComputeOptions MetalDirectComputeEnvironment() {
         };
         const char* mode = std::getenv("ARMGT_METAL_MATH_MODE");
         return MetalDirectComputeOptions{
+            .record_math = !mode || std::string_view(mode) != "relaxed",
             .store_coverage = enabled("ARMGT_DIRECT_COMPUTE_COVERAGE"),
             .linear_depth = enabled("ARMGT_DIRECT_COMPUTE_DEPTH") &&
                             (!mode || std::string_view(mode) != "relaxed"),
@@ -1517,6 +2175,10 @@ MetalDirectComputeOptions MetalDirectComputeEnvironment() {
                            (!mode || std::string_view(mode) != "relaxed"),
             .volume_light = enabled("ARMGT_DIRECT_VOLUME_LIGHT") &&
                             (!mode || std::string_view(mode) != "relaxed"),
+            .visibility = enabled("ARMGT_DIRECT_VISIBILITY") &&
+                          (!mode || std::string_view(mode) != "relaxed"),
+            .visibility_batches = enabled("ARMGT_DIRECT_VISIBILITY_BATCHES") &&
+                                  (!mode || std::string_view(mode) != "relaxed"),
             .color_lut = enabled("ARMGT_DIRECT_COLOR_LUT") && enabled("ARMGT_DIRECT_COMPUTE_VOLUME") &&
                          (!mode || std::string_view(mode) != "relaxed"),
         };
@@ -1524,7 +2186,68 @@ MetalDirectComputeOptions MetalDirectComputeEnvironment() {
     return options;
 }
 
+namespace {
+
+std::optional<MetalVerifiedComputeProgram> CompileMetalDirectComputeSpecialized(
+    const MetalGuestComputeDispatch& dispatch, const MetalGuestShader& shader,
+    MetalTessellationMslStage& msl, std::string& error, const MetalShaderInputReader& read,
+    bool liverpool_raw_buffers, MetalDirectComputeOptions options,
+    std::optional<MetalDirectComputeOverwrite>* overwrite);
+
+bool GenericComputeEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("ARMGT_DIRECT_COMPUTE_GENERIC");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+} // namespace
+
 std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
+    const MetalGuestComputeDispatch& dispatch, const MetalGuestShader& shader,
+    MetalTessellationMslStage& msl, std::string& error, const MetalShaderInputReader& read,
+    bool liverpool_raw_buffers, MetalDirectComputeOptions options,
+    std::optional<MetalDirectComputeOverwrite>* overwrite) {
+    auto result = CompileMetalDirectComputeSpecialized(dispatch, shader, msl, error, read,
+                                                       liverpool_raw_buffers, options, overwrite);
+    if (result || !GenericComputeEnabled() || !dispatch.shader_address) return result;
+    // The specialized emitters declined. Translate the whole kernel with
+    // the generic wave-accurate model instead.
+    Generic generic(dispatch, liverpool_raw_buffers);
+    std::string generic_error;
+    if (!generic.Translate(shader.code, read, generic_error)) {
+        error += " | generic: " + generic_error;
+        return {};
+    }
+    if (overwrite) *overwrite = generic.Overwrite();
+    msl = {};
+    MetalVerifiedComputeProgram program{};
+    program.workgroup_size = dispatch.workgroup_size;
+    program.pgm_rsrc1 = dispatch.pgm_rsrc1;
+    program.pgm_rsrc2 = dispatch.pgm_rsrc2;
+    program.stage.program.gcn = shader.code;
+    program.stage.program.resources1 = dispatch.pgm_rsrc1;
+    program.stage.program.resources2 = dispatch.pgm_rsrc2;
+    program.stage.program.orb_hash = shader.hash;
+    generic.Build(program, msl);
+    error.clear();
+    if (std::getenv("ARMGT_DIRECT_GENERIC_LOG")) {
+        static thread_local std::unordered_map<std::uint64_t, bool> logged_generic;
+        const auto key = (shader.hash * 0x9e3779b97f4a7c15ull) ^ msl.shader.source.size();
+        if (logged_generic.emplace(key, true).second) {
+            std::fprintf(stderr, "[armgt-direct-generic] hash=%llx words=%zu wg=%ux%ux%u msl=%zu\n",
+                         static_cast<unsigned long long>(shader.hash), shader.code.size(),
+                         dispatch.workgroup_size[0], dispatch.workgroup_size[1], dispatch.workgroup_size[2],
+                         msl.shader.source.size());
+        }
+    }
+    return program;
+}
+
+namespace {
+
+std::optional<MetalVerifiedComputeProgram> CompileMetalDirectComputeSpecialized(
     const MetalGuestComputeDispatch& dispatch, const MetalGuestShader& shader,
     MetalTessellationMslStage& msl, std::string& error, const MetalShaderInputReader& read,
     bool liverpool_raw_buffers, MetalDirectComputeOptions options,
@@ -1535,6 +2258,18 @@ std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
     if (options.mip_tail && dispatch.shader_address && dispatch.pgm_rsrc1 == 0x2c0106u &&
         dispatch.pgm_rsrc2 == 0x41004u && shader.code.size() == 269)
         return metal::mip_tail::Compile(dispatch, shader, msl, read, error, overwrite);
+    if (options.sky && shader.code.size() == direct::ReflectionKernel::code_words &&
+        metal::reflection::Supports(dispatch))
+        return metal::reflection::Compile(dispatch,shader,msl,read,error);
+    if (options.wave_reduction && shader.code.size()==57 && dispatch.pgm_rsrc1==0x2c0082u &&
+        dispatch.pgm_rsrc2==0x99cu)
+        return metal::volume::rows::Compile(dispatch,shader,msl,error,read,overwrite);
+    if (options.sky) {
+        if (auto kind=metal::volume::blend::KindFor(dispatch,shader.code.size()))
+            return metal::volume::blend::Compile(*kind,dispatch,shader,msl,error,read,overwrite);
+    }
+    if (options.volume_light && shader.code.size() == 630 && metal::volume::scatter::Grid(dispatch))
+        return metal::volume::scatter::Compile(dispatch, shader, msl, error, read, overwrite);
     if (options.volume_light && dispatch.shader_address && dispatch.pgm_rsrc1 == 0x2c01cau &&
         dispatch.pgm_rsrc2 == 0x984u && shader.code.size() == 744)
         return metal::volume::CompileLight(dispatch, shader, msl, error, read, overwrite);
@@ -1555,7 +2290,42 @@ std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
     if (options.sky && dispatch.shader_address && dispatch.pgm_rsrc1 == 0x2c0186u &&
         dispatch.pgm_rsrc2 == 0xba0u && shader.code.size() <= 1198)
         return metal::sky::Compile(dispatch, shader, msl, read, liverpool_raw_buffers, error, overwrite);
-    if (!dispatch.shader_address || shader.code.size() > 256) {
+    if (options.cube_convolve && dispatch.shader_address && (shader.code.size()==907 || shader.code.size()==954) &&
+        metal::cube_projection::Supports(dispatch))
+        return metal::cube_projection::Compile(dispatch,shader,msl,read,liverpool_raw_buffers,error);
+    std::optional<metal::bounds::Pass> raster;
+    if (options.visibility_batches && dispatch.pgm_rsrc2==0x886u) {
+        if (dispatch.pgm_rsrc1==0x2c0105u && shader.code.size()==351) raster=metal::bounds::Pass::Coarse;
+        if (dispatch.pgm_rsrc1==0x2c0106u && shader.code.size()==434) raster=metal::bounds::Pass::Middle;
+        if (dispatch.pgm_rsrc1==0x2c0082u && shader.code.size()==126) raster=metal::bounds::Pass::Fine;
+    }
+    const bool clipped = options.visibility_batches && dispatch.pgm_rsrc1==0x2c00c5u &&
+                         dispatch.pgm_rsrc2==0x808au && shader.code.size()==687;
+    const bool triangles = options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c00c6u &&
+                           dispatch.pgm_rsrc2 == 0x8au && shader.code.size()==863;
+    const bool refine = options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0081u &&
+                        dispatch.pgm_rsrc2 == 0x86u && shader.code.size() == 343;
+    const bool bounds = options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0105u &&
+                        dispatch.pgm_rsrc2 == 0x86u && shader.code.size() == 355;
+    const bool cull = options.visibility && dispatch.pgm_rsrc1 == 0x2c00cbu &&
+                      dispatch.pgm_rsrc2 == 0x88u && shader.code.size() == 903;
+    using Pass = metal::instances::Pass;
+    Pass pass = Pass::None;
+    if (options.visibility_batches && dispatch.shader_address) {
+        if (dispatch.pgm_rsrc1 == 0x2c01c9u && dispatch.pgm_rsrc2 == 0x88u && shader.code.size() == 1064)
+            pass = Pass::Populate;
+        if (dispatch.pgm_rsrc1 == 0x2c0188u && dispatch.pgm_rsrc2 == 0x188u && shader.code.size() == 460)
+            pass = Pass::Expand;
+        if (dispatch.pgm_rsrc1 == 0x2c0249u && dispatch.pgm_rsrc2 == 0x188u && shader.code.size() == 813)
+            pass = Pass::ExpandTextured;
+    }
+    const bool reset = options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0040u &&
+                       dispatch.pgm_rsrc2 == 0x88u && shader.code.size() == 30;
+    const bool batch = options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0102u &&
+                       dispatch.pgm_rsrc2 == 0x88u && shader.code.size() == 229;
+    const bool prefix = options.visibility && dispatch.pgm_rsrc1 == 0x2c0042u &&
+                        dispatch.pgm_rsrc2 == 0x84u && shader.code.size() == 103;
+    if (!dispatch.shader_address || (!cull && !bounds && !refine && !triangles && !clipped && !raster && pass == Pass::None && shader.code.size() > 256)) {
         error = "Direct compute requires a bounded guest kernel";
         return {};
     }
@@ -1571,7 +2341,9 @@ std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
         dispatch.pgm_rsrc1 == 0x2c0102u && dispatch.pgm_rsrc2 == 0x988u) {
         return metal::volume::CompileSeed(dispatch, shader, msl, error, read, overwrite);
     }
-    if (!program || program.loops) {
+    // The clipping kernel has a trailing loop body and an early return.
+    // Its emitter verifies both backedges and the plane induction itself.
+    if (pass == Pass::None && !clipped && (!program || (program.loops && !cull && !prefix && !batch && !refine && !triangles))) {
         error = "Direct compute cannot prove the guest control flow";
         return {};
     }
@@ -1580,7 +2352,25 @@ std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
             return metal::cube_copy::Compile(dispatch, shader, *limits, msl, read, error, overwrite);
     }
     Kernel kernel(dispatch, liverpool_raw_buffers, options);
-    if (!kernel.Translate(program, read, error)) return {};
+    if (options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0084u &&
+        dispatch.pgm_rsrc2 == 0x8184u && shader.code.size() == 230) {
+        if (!kernel.DepthPyramid(metal::bounds::Pass::BaseDepth, shader.code, read, error)) return {};
+    } else if (options.visibility_batches && dispatch.pgm_rsrc1 == 0x2c0042u &&
+               dispatch.pgm_rsrc2 == 0x984u && shader.code.size() == 166) {
+        if (!kernel.DepthPyramid(metal::bounds::Pass::ReduceDepth, shader.code, read, error)) return {};
+    } else if (triangles || clipped) {
+        if (!kernel.TriangleBins(shader.code, read, error, clipped)) return {};
+    } else if (raster) {
+        if (!kernel.Rasterize(*raster, shader.code, read, error)) return {};
+    } else if (bounds || refine) {
+        if (!kernel.ObjectBounds(shader.code, read, error, refine)) return {};
+    } else if (pass != Pass::None) {
+        if (!kernel.InstanceKernel({pass}, shader.code, read, error)) return {};
+    } else if (batch || reset) {
+        if (!kernel.BatchKernel(program, reset, read, error)) return {};
+    } else if (cull || prefix) {
+        if (!kernel.Visibility(program, cull, read, error)) return {};
+    } else if (!kernel.Translate(program, read, error)) return {};
     MetalVerifiedComputeProgram result{};
     result.workgroup_size = dispatch.workgroup_size;
     result.pgm_rsrc1 = dispatch.pgm_rsrc1;
@@ -1590,8 +2380,10 @@ std::optional<MetalVerifiedComputeProgram> CompileMetalDirectCompute(
     result.stage.program.resources2 = dispatch.pgm_rsrc2;
     result.stage.program.orb_hash = shader.hash;
     kernel.Build(result, msl);
-    if (overwrite) *overwrite = kernel.Overwrite(program);
+    if (overwrite && pass == Pass::None) *overwrite = kernel.Overwrite(program);
     return result;
 }
+
+} // namespace
 
 } // namespace armgt

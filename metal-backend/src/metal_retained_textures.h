@@ -11,6 +11,24 @@
 
 namespace armgt::metal {
 
+// An image bound earlier in a dispatch can be evicted while another
+// output is being published. If it is published again, revoke every pool
+// entry for that allocation, even one whose old GPU fence has not retired.
+// A pooled copy must never outlive a new owner of the same allocation.
+template <class Texture, class Waiting>
+void WithdrawPooledTexture(const Texture& texture, std::size_t allocation,
+                           std::vector<Texture>& available, std::vector<Waiting>& pending,
+                           std::size_t& bytes) {
+    auto retire = [&](const auto& candidate) {
+        if (candidate != texture) return false;
+        assert(bytes >= allocation);
+        bytes -= std::min(bytes, allocation);
+        return true;
+    };
+    std::erase_if(available, retire);
+    std::erase_if(pending, [&](const auto& entry) { return retire(entry.tex); });
+}
+
 // Keep stable nodes in publication order for eviction, partial readback and
 // reader tracking. Indexed bounds and allocation size stay fixed until erase.
 // The compact index is sorted by start address. Its running maximum of ends
@@ -41,12 +59,15 @@ public:
     bool empty() const noexcept { return entries_.empty(); }
     std::size_t size() const noexcept { return entries_.size(); }
     std::size_t Bytes() const noexcept { return bytes_; }
+    std::uint64_t Version() const noexcept { return version_; }
+    void BumpVersion() noexcept { ++version_; }
 
     void clear() {
         readbacks_.clear();
         ranges_.clear();
         entries_.clear();
         bytes_ = 0;
+        ++version_;
     }
 
     Texture& Insert(Texture texture) {
@@ -61,6 +82,7 @@ public:
         ranges_.insert(ranges_.begin() + i, Range{start, 0, {it, ++order_}});
         Repair(i);
         bytes_ += it->allocated_bytes;
+        ++version_;
         return *it;
     }
 
@@ -74,6 +96,7 @@ public:
 
     Iterator erase(Iterator entry) {
         Unindex(entry);
+        ++version_;
         return entries_.erase(entry);
     }
 
@@ -91,6 +114,7 @@ public:
         Unindex(it);
         Texture victim = std::move(*it);
         entries_.erase(it);
+        ++version_;
         return victim;
     }
 
@@ -138,6 +162,29 @@ public:
         return matches;
     }
 
+    // Describing a split atlas needs ownership cardinality, not publication
+    // order. Stop at the second matching bound; do not allocate a hit list.
+    template <typename Predicate>
+    bool FindUnique(std::uint64_t address, std::uint64_t size, Texture*& owner, Predicate&& predicate,
+                    std::uint64_t* publication = nullptr) {
+        owner = nullptr;
+        if (publication) *publication = 0;
+        if (!size) return true;
+        for (auto it = First(address); it != ranges_.end(); ++it) {
+            if (it->first > address && it->first - address >= size) break;
+            auto& e = *it->hit.position;
+            if (e.max_addr <= address || !predicate(e)) continue;
+            if (owner) {
+                owner = nullptr;
+                if (publication) *publication = 0;
+                return false;
+            }
+            owner = &e;
+            if (publication) *publication = it->hit.order;
+        }
+        return true;
+    }
+
     template <typename Predicate>
     bool Any(std::uint64_t address, std::uint64_t size, Predicate&& predicate) const {
         if (!size) return false;
@@ -179,6 +226,7 @@ private:
     std::vector<Range> ranges_;
     std::vector<Iterator> readbacks_;
     std::uint64_t order_ = 0;
+    std::uint64_t version_ = 1;
     std::size_t bytes_ = 0;
 };
 

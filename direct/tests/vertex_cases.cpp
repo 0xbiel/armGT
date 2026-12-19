@@ -11,6 +11,7 @@ namespace armgt::direct::vertex_test {
 namespace {
 constexpr U kFetchAddress = 0x800000, kTable = 0x801000, kData = 0x802000;
 constexpr U kUs8 = 0x20052facu, kFloat4 = 0x00077facu;
+constexpr U kSint8 = 0x2000d204u, kSint8x2 = 0x2001d22cu;
 constexpr U kSnorm10 = 0x20049facu, kUf11 = 0x200373acu;
 constexpr U Bits(float x) {
     return std::bit_cast<U>(x);
@@ -158,6 +159,18 @@ Fixture Packed(Case kind) {
             body ? 8u : 4u, 2};
 }
 
+// Read signed endpoints and the integer alpha from a padded XY01
+// attribute. A float-one tail would convert to 1065353216 instead.
+Fixture SignedBytes() {
+    const auto signed_float = [](U d, U v) { return 0x7e000000u | (d << 17) | (5u << 9) | (v + 256); };
+    Words c{0xbeeb03ffu, 0u, 0xbe802100u, signed_float(12, 4), signed_float(13, 8),
+            signed_float(14, 9), signed_float(15, 11)};
+    c.insert(c.end(), std::begin(pm4) + 2, std::end(pm4) - 1);
+    c.insert(c.end(), {0xf800020fu, 0x0f0e0d0cu, 0xbf810000u});
+    return {Case::SignedBytes, "fetch-sint8-sint8x2", std::move(c),
+            Interleaved(Case::Perspective, "").fetch, 4, 2};
+}
+
 Fixture Spill() {
     // Park two known uniform scalar results in separate lanes of the same
     // dedicated VGPR. Read them in reverse order after clobbering s4:s5.
@@ -225,10 +238,11 @@ bool Interface(const Fixture& f, const air::VertexModule& module) {
         const auto& a = e.fetch->attributes[i];
         const auto& b = e.bindings[i];
         if (a.table_sgpr != 2 || a.table_dword != 4 * i ||
-            a.control != (f.Packed()        ? (i ? kUf11 : kSnorm10)
+            a.control != (f.kind == Case::SignedBytes ? (i ? kSint8x2 : kSint8)
+                          : f.Packed()        ? (i ? kUf11 : kSnorm10)
                           : f.Interleaved() ? kFloat4
                                             : kUs8) ||
-            a.count != (f.Interleaved() ? 4u : 3u) || a.destination != 4 + 4 * i || a.slot != b.slot ||
+            a.count != (f.Interleaved() || f.kind == Case::SignedBytes ? 4u : 3u) || a.destination != 4 + 4 * i || a.slot != b.slot ||
             b.slot != 1 + i || b.resource.kind != ResourceKind::Buffer || !b.resource.formatted ||
             !b.resource.dynamic || b.resource.word_count != 4)
             return false;
@@ -258,6 +272,7 @@ std::vector<Fixture> Cases() {
     out.push_back(Flow(Case::Exec, "saveexec-skip-restore"));
     out.push_back(Flow(Case::Cmpx, "cmpx-skip-restore"));
     out.push_back(Flow(Case::Vcc, "uniform-vccz"));
+    out.push_back(SignedBytes());
     out.push_back(Packed(Case::PackedFetch));
     out.push_back(Packed(Case::PackedBody));
     out.push_back(Guarded(Case::GuardedFetch));
@@ -311,8 +326,8 @@ Frame MakeFrame(const Fixture& f, U revision) {
                 frame.descriptors = {frame.base + 16, frame.stride << 16, 3, kFloat4};
         }
         if (f.Packed()) {
-            frame.descriptors[3] = kSnorm10;
-            frame.descriptors[7] = kUf11;
+            frame.descriptors[3] = f.kind == Case::SignedBytes ? kSint8 : kSnorm10;
+            frame.descriptors[7] = f.kind == Case::SignedBytes ? kSint8x2 : kUf11;
             if (f.kind == Case::PackedBody) frame.users = frame.descriptors;
         }
     }
@@ -353,6 +368,12 @@ Frame MakeFrame(const Fixture& f, U revision) {
             // paired PS. Verify a deterministic zero on its skipped paths.
             if (!(frame.pixel_flags & 1)) v.attr[0] = 0;
             if (!(frame.pixel_flags & 2)) v.attr[1] = 0;
+        } else if (f.kind == Case::SignedBytes) {
+            constexpr std::array<Pixel, 3> samples{{{-128, 127, -1, 1}, {-1, -128, 0, 1}, {127, 0, -128, 1}}};
+            v.attr = samples[(i + revision) % 3];
+            const auto byte = [&](U lane) { return static_cast<U>(static_cast<int>(v.attr[lane])) & 255u; };
+            frame.data[i * frame.stride / 4] = 0xaaaaaa00u | byte(0);
+            frame.data[i * frame.stride / 4 + 4] = 0xbbbb0000u | byte(1) | (byte(2) << 8);
         } else if (f.Packed()) {
             struct Tags {
                 U normal, floats;

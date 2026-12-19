@@ -13,6 +13,7 @@ namespace armgt {
 
 struct MetalGraphicsState;
 struct MetalShaderInputMemory;
+struct MetalGuestGraphicsProgram;
 namespace metal {
 struct DirectLink;
 }
@@ -22,6 +23,10 @@ namespace air {
 struct VertexEntry;
 }
 }
+
+// Match the live vertex fetch interface without committing GPU work.
+[[nodiscard]] bool MatchMetalDirectVertex(const direct::air::VertexEntry&, const MetalShaderInputMemory&,
+                                         const MetalGuestGraphicsProgram&);
 
 // AIR text never enters an MSL function cache or a SPIR-V record. The MSL
 // alternative permits differential tests using the same linked vertex.
@@ -44,6 +49,7 @@ struct MetalDirectFragment {
     static constexpr std::uint32_t kIndicesBinding = 257;
     static constexpr std::uint32_t kVerticesBinding = 258;
     static constexpr std::uint32_t kTriangleBinding = 259;
+    static constexpr std::uint32_t kQuadRowsBinding = 260;
     std::variant<MetalMslSource, MetalDirectAir> code;
     std::shared_ptr<const direct::FragmentInfo> info{};
     std::shared_ptr<const metal::DirectLink> link{};

@@ -2,6 +2,7 @@
 #include "metal_direct_geometry_probe.h"
 #include <fstream>
 #include "metal_direct_state.h"
+#include "metal_direct_eqaa.h"
 #include "armgt/direct/air.hpp"
 #include "armgt/guest_memory_map.hpp"
 #include "armgt/metal_graphics_pm4.hpp"
@@ -151,6 +152,203 @@ void AlternatePatchLayouts(GuestMemoryMap& map,const MetalShaderInputMemory& mem
         layout[0]=wide?24u:32u;
         CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !inspect());
     }
+    // Monitoring may identify partial layouts. Dispatch requires every row and the factor mirrors.
+    s.tess_config=0x4a;
+    for (U config : {0x1100du,0x1120du,0x1130du,0x1140au,0x1140cu,0x4001140cu,0x1160au,0x1160bu,0x11809u}) {
+        s.ls_hs_config=config;
+        const bool narrow=config==0x1100d || config==0x1120d || config==0x1130d || config==0x1140c || config==0x4001140c || config==0x1160b;
+        Words hs{0xbeeb03ff,0,0xd2ba0000,0x04010006,0xc0880310};
+        if (!narrow) hs.push_back(0xc0d801ac);
+        hs.insert(hs.end(),{0xbe940307,0xbe950308,0xbe960309,0xbe97030a});
+        if (narrow) hs.insert(hs.end(),{0xbf8c007f,0xe0042000,0x80040300});
+        hs.insert(hs.end(),{0xc2051500,0xc2031502});
+        hs.resize(29);
+        Words vs=narrow?Words{0xbeeb03ff,0,0x087602f2,0xc2048506,0xc2040503,0xc2030501}:
+            Words{0xbeeb03ff,0,0x06080300,0xc2040506,0xc2048503,0xc2030501};
+        if (config==0x1100d) vs={0xbeeb03ff,0,0x087e02f2,0xc2040506,0xc2048503,0xc2030501};
+        const U stride=narrow?24u:32u;
+        std::array<U,7> layout{stride,176,config&255,((config>>8)&63)*(config&255)*stride,0,0,704};
+        const auto inspect=[&]{return InspectDirectPatchLayout(memory,s,hs,vs);};
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && inspect());
+        CHECK(!ReadDirectQuadLayout(memory,s,hs,vs));
+        const auto mesh=armgt::direct::IndexedMesh::Find(config).value();
+        layout[1]=mesh.row_bytes;
+        layout[6]=mesh.PatchBytes();
+        layout[4]=96;
+        layout[5]=mesh.InputBytes()+mesh.capacity*mesh.PatchBytes();
+        const auto accepted=[&]{return ReadDirectQuadLayout(memory,s,hs,vs);};
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && accepted());
+        for (auto& field : layout) {
+            field+=4;
+            CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !accepted());
+            field-=4;
+        }
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && accepted());
+        if (config == 0x1120d || config == 0x1140c || config == 0x1160b) {
+            // Same patch dimensions, different HS register allocation and DS load order.
+            auto short_hs=hs, short_vs=vs;
+            short_hs.resize(1223);
+            short_vs={0xbeeb03ff,0,0x087e02f2,0xc2040506,0xc2048503,0xc2030501};
+            short_vs.resize(990);
+            const auto short_ok=[&]{return ReadDirectQuadLayout(memory,s,short_hs,short_vs);};
+            h.words[2]=0x2c030f;
+            CHECK(short_ok() && !accepted());
+            short_hs.resize(1244); CHECK(bool(short_ok())==(config==0x1140c));
+            short_hs.resize(1223);
+            short_vs[3]^=1; CHECK(!short_ok()); short_vs[3]^=1;
+            short_hs[12]^=1; CHECK(!short_ok()); short_hs[12]^=1;
+            h.words[2]=0x2c030e;
+            CHECK(!short_ok() && accepted());
+            h.words[2]=0;
+        }
+        if (config == 0x1140c || config == 0x4001140c) {
+            hs[4] ^= 4; CHECK(inspect() && !accepted()); hs[4] ^= 4;
+            hs[10] ^= 1; CHECK(!accepted()); hs[10] ^= 1;
+            s.ls_hs_config ^= 1u<<29; CHECK(!accepted()); s.ls_hs_config ^= 1u<<29;
+            CHECK(accepted());
+        }
+        hs[5]^=1;CHECK(!inspect());hs[5]^=1;
+        vs[2]=0x089402f2;CHECK(!inspect());
+        vs[5]=0xc2020501;
+        CHECK(bool(inspect())==(config==0x11809));
+        layout[0]=16;
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !inspect());
+    }
+    {
+        s.ls_hs_config=0x1080f;
+        h.words[2]=0x2c030d;
+        v.words[2]=0x32c0318;
+        Words hs{0xbeeb03ff,0,0xd2ba0000,0x04010006,0xc0880310,0xbe940307,
+                 0xbe950308,0xbe960309,0xbe97030a,0xbf8c007f,0xe0042000,0x80040300,0xc2031500,0xc2051502};
+        Words vs{0xbeeb03ff,0,0x088002f2,0xc22e0506,0xc22e8503,0xc22f0501};
+        hs.resize(1276); vs.resize(1039);
+        std::array<U,7> layout{24,192,15,2880,96,14400,768};
+        const auto ok=[&]{return bool(ReadDirectQuadLayout(memory,s,hs,vs));};
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && ok());
+        for (auto& word:layout) {
+            word+=4; CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !ok()); word-=4;
+        }
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && ok());
+        for(auto* word:{&hs[12],&hs[13],&vs[2],&vs[5],&h.words[2],&v.words[2]}) {
+            *word^=1; CHECK(!ok()); *word^=1;
+        }
+        hs.pop_back(); CHECK(!ok()); hs.push_back(0);
+        vs.pop_back(); CHECK(!ok()); vs.push_back(0);
+        CHECK(ok());
+    }
+    // The two flagged 20-point captures match six table relocations
+    // each. A neighboring unobserved configuration must remain ineligible.
+    for (U cfg : {0xbf31140cu,0xc001140cu}) {
+        s.ls_hs_config=cfg;
+        h.words[2]=0x2c030e;
+        v.words[2]=0x32c0313;
+        Words hs{0xbeeb03ff,0,0xd2ba0000,0x04010006,0xc0880310,0xbe940307,0xbe950308,
+                 0xbe960309,0xbe97030a,0xbf8c007f,0xe0042000,0x80040300,0xc2051500,0xc2031502};
+        Words vs{0xbeeb03ff,0,0x087602f2,0xc2048506,0xc2040503,0xc2030501};
+        hs.resize(1229); vs.resize(979);
+        constexpr std::array<U,7> layout{24,176,12,5760,96,14208,704};
+        const auto ok=[&]{ return bool(ReadDirectQuadLayout(memory,s,hs,vs)); };
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && ok());
+        s.ls_hs_config^=1<<24; CHECK(!ok()); s.ls_hs_config=cfg;
+        h.words[2]^=1; CHECK(!ok()); h.words[2]^=1;
+        vs.pop_back(); CHECK(!ok()); vs.push_back(0);
+        hs.pop_back(); CHECK(!ok()); hs.push_back(0);
+        CHECK(ok());
+    }
+    // Both 20-point variants below occupy 896 bytes but use incompatible
+    // domain programs. The ordinary 20- and 24-point rows occupy only 832.
+    struct Surface { U config, count, lane, ds_count, first, second, third, fourth, vs; };
+    constexpr Surface profiles[]{
+        {0x1120a,1256,13,1240,0x08b402f2,0xc2040506,0xc2048503,0xc2020501,0x32c031b},
+        {0x1120a,1257,13,1240,0x08b402f2,0xc2040506,0xc2048503,0xc2020501,0x32c031b},
+        {0x1120a,1257,23,1263,0x089c02f2,0xc22a0506,0xc22a8503,0xc22b0501,0x32c031a},
+        {0x1140a,1257,23,1263,0x089c02f2,0xc22a0506,0xc22a8503,0xc22b0501,0x32c031a},
+        {0x1140a,1264,17,982,0x06060300,0xc2120506,0xc2128503,0xc2130501,0x32c031c},
+        {0x11809,1270,21,1231,0x08b002f2,0xc2040506,0xc2048503,0xc2020501,0x32c031a},
+    };
+    for (auto p : profiles) {
+        s.ls_hs_config=p.config;
+        h.words[2]=0x2c0311;
+        Words hs{0xbeeb03ff,0,0xd2ba0000,0x04010006,0xc0880314,0xbe940307,
+                 0xbe950308,0xbe960309,0xbe97030a,0xc2031500,0xc2051502};
+        hs.resize(p.count);
+        hs[13]=0xd2900000 | p.lane;
+        const U count=p.config & 255, base=((p.config >> 8) & 63)*count*32;
+        std::array<U,7> layout{32,224,count,base,96,base+count*896,896};
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)));
+        for (auto q : profiles) {
+            v.words[2]=q.vs;
+            Words vs{0xbeeb03ff,0,q.first,q.second,q.third,q.fourth};
+            vs.resize(q.ds_count);
+            const auto accepted=[&]{return bool(ReadDirectQuadLayout(memory,s,hs,vs));};
+            CHECK(accepted()==(p.first==q.first));
+            if (p.first!=q.first) continue;
+            for (auto* word : {&hs[13], &hs[4], &vs[2], &vs[5], &v.words[2], &h.words[2]}) {
+                *word^=1; CHECK(!accepted()); *word^=1;
+            }
+            vs.pop_back(); CHECK(!accepted()); vs.push_back(0);
+            hs.pop_back();
+            // The two adjacent lengths of the 18-point lane 13 pair share the DS.
+            CHECK(accepted()==(p.count==1257 && p.lane==13));
+            hs.push_back(0);
+            layout[1]=208;
+            layout[5]=base+count*832;
+            layout[6]=832;
+            CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !accepted());
+            layout={32,224,count,base,96,base+count*896,896};
+            CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && accepted());
+        }
+    }
+}
+
+void IndexedLayouts(GuestMemoryMap& map, const MetalShaderInputMemory& memory) {
+    constexpr auto addr = kBase + 2048;
+    const std::array<U,4> desc{U(addr),U(addr>>32),28,0x2000c004};
+    for (bool compact : {false,true}) {
+        auto d = Basic();
+        auto& s = d.state;
+        s.primitive=9; s.stage_enable=0x45; s.tess_config=0x4a;
+        s.ls_hs_config=compact?0x1120e:0x1140c;
+        auto& h=Program(d,Stage::Hs); auto& v=Program(d,Stage::Vs);
+        h.words[3]=0x1a; v.words[3]=compact?0x14:0x10;
+        std::copy(desc.begin(),desc.end(),h.words.begin()+11);
+        std::copy(desc.begin(),desc.end(),v.words.begin()+(compact?10:8));
+        Words hs{0xbeeb03ff,0,0xd2ba0000,0x04010006,compact?0xc08a0318u:0xc0880314u};
+        for(unsigned i=0;i<4;i++) hs.push_back((compact?0xbe900307u:0xbe940307u)+0x10001u*i);
+        hs.resize(12);
+        hs.push_back(compact?0xc2071100:0xc2051500);
+        hs.push_back(compact?0xc2051102:0xc2031502);
+        hs.resize(29);
+        Words vs=compact?Words{0xbeeb03ff,0,0x084602f2,0xbe8c0406,0xbe8e0408,0xc2a40d03,0xbe8a0408,0xbe880406,0xc2030901}:
+                         Words{0xbeeb03ff,0,0x087602f2,0xc2048506,0xc2040503,0xc2030501};
+        std::array<U,7> layout{compact?16u:24u,176,s.ls_hs_config&255,4032,0,0,704};
+        const auto inspect=[&]{return InspectDirectPatchLayout(memory,s,hs,vs);};
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)));
+        auto r=inspect(); CHECK(r && r->local_stride==layout[0]);
+        CHECK(!ReadDirectQuadLayout(memory,s,hs,vs)); // wrong output and mirror stride
+        if (compact) {
+            layout={16,160,14,4032,112,12992,640};
+            CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && ReadDirectQuadLayout(memory,s,hs,vs));
+            for (auto k : {1,3,4,5,6}) {
+                layout[k]+=4;
+                CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !ReadDirectQuadLayout(memory,s,hs,vs));
+                layout[k]-=4;
+            }
+            CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)));
+        }
+        if (!compact) {
+            hs[4]=0xc0880310; CHECK(inspect());
+            s.ls_hs_config=0x1130d; CHECK(inspect());
+            hs[4]=0xc0880314; CHECK(!inspect());
+            s.ls_hs_config=0x1140c;
+        }
+        vs.back()^=1;CHECK(!inspect());vs.back()^=1;
+        hs[7]^=1;CHECK(!inspect());hs[7]^=1;
+        hs[13]^=1;CHECK(!inspect());hs[13]^=1;
+        v.words[3]-=2;CHECK(!inspect());v.words[3]+=2;
+        layout[0]^=8;
+        CHECK(map.WriteDirect(addr,layout.data(),sizeof(layout)) && !inspect());
+    }
 }
 
 void LocalFetch(GuestMemoryMap& map, const MetalShaderInputMemory& memory) {
@@ -223,6 +421,15 @@ void LocalFetch(GuestMemoryMap& map, const MetalShaderInputMemory& memory) {
     CHECK(map.WriteDirect(table, descriptors.data(), descriptors.size()*4));
     Words controls;
     const auto inspect = [&]{return DirectLocalFetchCode(memory,d.state,local,&controls);};
+    const auto three=fetch;
+    fetch={0xc0820300u,0xbf8c007fu,0xe0082000u,0x80010400u,0xbf8c0000u,0xbe802000u};
+    write();
+    CHECK(inspect()==fetch && controls==Words{0x20077fac});
+    map.MarkGpuWritten(table+12,4);
+    CHECK(inspect()==fetch && controls.empty());
+    map.ClearGpuWritten(table+12,4);
+    fetch=three;
+    write();
     CHECK(inspect()==fetch && controls==Words{0x20077fac,0x20077fab,0x20077faa});
     map.MarkGpuWritten(table+44,4);
     CHECK(inspect()==fetch && controls.empty());
@@ -326,6 +533,33 @@ void Ordinary(const MetalShaderInputMemory& memory) {
     CHECK(dual->io.spi_color_format==0x44 && MatchesDirectLink(*dual,memory,wide));
     CHECK(!MatchesDirectLink(*dual,memory,pair));
     CHECK(!MatchesDirectLink(*mr,memory,wide));
+    // The sky quad has no flat or triangle-gather inputs. Its four auto
+    // indices still expand as a fan when the second attachment carries RG.
+    auto sky=wide;
+    sky.count=4;
+    sky.state.primitive=5;
+    sky.state.color.info=sky.state.shaders.color_info[0]=0x42718;
+    sky.state.additional_colors[0].info=sky.state.shaders.color_info[1]=0x40714;
+    sky.state.shaders.blend_control[0]=0x25040504;
+    const auto fan=BuildDirectLink(memory,sky,vs,packed,caps,error);
+    CHECK(fan && fan->io.target_mask==0x3f && fan->io.shader_mask==0x3f);
+    CHECK(MatchesDirectLink(*fan,memory,sky));
+    for (U k=0;k<8;++k) {
+        auto wrong=sky;
+        auto& state=wrong.state;
+        switch (k) {
+        case 0: wrong.count=3; break;
+        case 1: state.primitive_restart=1; break;
+        case 2: state.shaders.num_interp=1; state.shaders.ps_inputs[0]=0x400; break;
+        case 3: state.instances=2; break;
+        case 4: state.additional_colors[0].info=0x40718; break;
+        case 5: state.shaders.color_shader_mask=0x7f; break;
+        case 6: state.shaders.blend_control[1]=0x40000004; break;
+        case 7: wrong.first_instance=1; break;
+        }
+        CHECK(!BuildDirectLink(memory,wrong,vs,packed,caps,error));
+        CHECK(!MatchesDirectLink(*fan,memory,wrong));
+    }
     // The fragment still exports both targets, but the draw disables MRT1.
     auto single=wide;
     single.state.color_target_mask=15;
@@ -389,6 +623,12 @@ void FragmentDepth(const MetalShaderInputMemory& memory) {
     CHECK(!BuildDirectLink(memory,d,vs,ps,caps,error));
     const auto link=build(d,ps);
     CHECK(link && link->io.z_export_format==1 && link->io.depth_shader_control==0x2061);
+    auto early_draw=d;
+    early_draw.state.shaders.depth_shader_control=0x2011;
+    const auto early=build(early_draw,ps);
+    CHECK(early && early->io.depth_shader_control==0x2011);
+    CHECK(MatchesDirectLink(*early,memory,early_draw));
+    CHECK(!MatchesDirectLink(*link,memory,early_draw) && !MatchesDirectLink(*early,memory,d));
     CHECK(MatchesDirectLink(*link,memory,d));
     auto stale=*link;
     stale.io.z_export_format=0;
@@ -676,6 +916,87 @@ void PackedRg(const MetalShaderInputMemory& memory) {
     invalid.insert(invalid.end(),{Export(1,0,7),0,end});
     CHECK(!build(d,invalid));
 }
+void ReplayedEndpoints(const MetalShaderInputMemory& memory) {
+    auto d=Basic();
+    d.state.instances=1;
+    auto& c=d.state.shaders;
+    c.num_interp=1;
+    c.ps_inputs[0]=3;
+    c.ps_input_addr=c.ps_input_ena=2;
+    auto native=caps;
+    native.native_first_vertex=true;
+    const Words vs{Export(35,15),0x03020100,Export(12,15,2),0x03020100,end};
+    const Words ps{Interp(2,0,0,2,2),Interp(2,0,0,0,3),Interp(2,0,0,1,4),
+                   Export(0,15,6),0x02040302,end};
+    std::string error;
+    CHECK(!BuildDirectLink(memory,d,vs,ps,caps,error));
+    const auto link=BuildDirectLink(memory,d,vs,ps,native,error);
+    CHECK(link && link->io.first_vertex_param==3 && link->io.replay_endpoints && !link->io.triplet);
+    CHECK(MatchesDirectLink(*link,memory,d));
+    direct::FragmentState state{};
+    state.io=link->io;
+    const auto module=direct::air::Build(ps,state);
+    CHECK(module && module.entries.size()==1 && !module.entries[0].approximate);
+    for(unsigned i=0;i<3;++i)
+        CHECK(module.ir.find("extractelement <4 x float> %p31, i32 "+std::to_string(i))!=std::string::npos);
+    auto mixed=ps;
+    mixed[1]=Interp(2,0,1,0,3);
+    CHECK(!BuildDirectLink(memory,d,vs,mixed,native,error));
+    d.state.index_offset=6;
+    CHECK(MatchesDirectLink(*link,memory,d));
+    for(unsigned test=0;test<7;++test) {
+        auto bad=d;
+        switch(test) {
+        case 0:bad.state.index_offset=1;break;
+        case 1:bad.count=4;break;
+        case 2:bad.indices.emplace();bad.initiator=0;break;
+        case 3:bad.resolved_indirect=true;break;
+        case 4:bad.state.instances=2;break;
+        case 5:bad.state.polygon_control|=1u<<19;break;
+        case 6:bad.state.primitive_restart=true;break;
+        }
+        CHECK(!BuildDirectLink(memory,bad,vs,ps,native,error));
+        CHECK(!MatchesDirectLink(*link,memory,bad));
+    }
+}
+
+void MixedP0(const MetalShaderInputMemory& memory) {
+    auto draw=Basic();
+    draw.state.instances=9;
+    auto native=caps;
+    native.native_first_vertex=true;
+    auto& c=draw.state.shaders;
+    c.num_interp=1;
+    c.ps_inputs[0]=3;
+    c.ps_input_addr=c.ps_input_ena=2;
+    const Words vs{Export(35,15),0x03020100,Export(12,15,2),0x03020100,end};
+    const Words ps{Interp(0,0,0,0,2),Interp(1,0,0,1,2),Interp(2,0,1,2,3),
+                   Export(0,15,6),0x03020302,end};
+    std::string error;
+    CHECK(!BuildDirectLink(memory,draw,vs,ps,caps,error));
+    const auto link=BuildDirectLink(memory,draw,vs,ps,native,error);
+    CHECK(link && link->io.first_vertex_param==3 && !link->io.triplet && MatchesDirectLink(*link,memory,draw));
+    direct::FragmentState state{};
+    state.io=link->io;
+    const auto module=direct::air::Build(ps,state);
+    CHECK(module && module.entries.size()==1 && !module.entries[0].approximate);
+    CHECK(module.ir.find(R"ir(!"user(locn3)", !"air.center", !"air.perspective")ir")!=std::string::npos);
+    CHECK(module.ir.find(R"ir(!"user(locn31)", !"air.flat")ir")!=std::string::npos);
+    CHECK(module.ir.find("extractelement <4 x float> %p31, i32 1")!=std::string::npos);
+    CHECK(module.ir.find("extractelement <4 x float> %p3, i32 0")!=std::string::npos);
+    for(U selector : {0u,1u}) {
+        auto other=ps;
+        other[2]=Interp(2,0,1,selector,3);
+        CHECK(!BuildDirectLink(memory,draw,vs,other,native,error));
+    }
+    auto occupied=vs;
+    occupied.insert(occupied.begin(),{Export(63,15),0x03020100});
+    CHECK(!BuildDirectLink(memory,draw,occupied,ps,native,error));
+    draw.state.polygon_control|=1u<<19;
+    CHECK(!BuildDirectLink(memory,draw,vs,ps,native,error));
+    CHECK(!MatchesDirectLink(*link,memory,draw));
+}
+
 void PassthroughP0(const MetalShaderInputMemory& memory) {
     auto draw=Basic();
     auto& c=draw.state.shaders;
@@ -1120,6 +1441,24 @@ void Linked(GuestMemoryMap& map,const MetalShaderInputMemory& memory,const char*
     CHECK(link && link->io.triplet && link->io.render_target_array_index);
     CHECK(link->io.varyings[3].mask==14 && link->io.varyings[5].mask==1);
     CHECK(link->fetch_words==fetch.size());
+    {
+        // Material IDs need all three endpoints while a second PARAM
+        // supplies a passthrough P0 in the same shader.
+        auto mixed=draw;
+        mixed.state.shaders.num_interp=3;
+        mixed.state.shaders.ps_inputs[2]=0x429;
+        auto vertex=vs,pixel=ps;
+        vertex.insert(vertex.end()-5,{Export(41,15),0x03020100});
+        pixel.insert(pixel.end()-3,armgt::direct::tests::Move(33,2,0,2));
+        auto both=BuildDirectLink(memory,mixed,vertex,pixel,caps,error);
+        CHECK(both && both->io.triplet && both->passthrough_p0==4 && both->io.input_cntl[2]==0x409);
+        CHECK(MatchesDirectLink(*both,memory,mixed));
+        mixed.state.shaders.ps_inputs[2]=5; // duplicate an existing endpoint
+        CHECK(!MatchesDirectLink(*both,memory,mixed));
+        std::vector<U> captured;
+        CHECK(!BuildDirectLink(memory,mixed,vertex,pixel,caps,error,&captured));
+        CHECK(captured==fetch);
+    }
     // The usual s8/s9 base additions preserve the gather index only when
     // both user bases are zero. Keep the prologue in the live identity.
     auto adjusted=fetch;
@@ -1145,6 +1484,41 @@ void Linked(GuestMemoryMap& map,const MetalShaderInputMemory& memory,const char*
     CHECK(link->io.ancillary==2);
     CHECK(link->io.triplet->table_dword==12 && link->io.triplet->table_sgpr==2);
     CHECK(MatchesDirectLink(*link,memory,draw));
+    {
+        // 2x MSAA HDR scene (Home shore foam): the gather is opt-in by cap.
+        auto msaa=draw;
+        auto& m=msaa.state;
+        m.color.info=m.shaders.color_info[0]=0x42718;
+        m.color.attrib=0x91ce;
+        m.color_target_mask=15;
+        m.shaders.color_shader_mask=15;
+        m.shaders.color_control=0xcc0010;
+        m.color_export=4;
+        m.shaders.aa_config=1;
+        CHECK(DirectMsaa2HdrDraw(msaa));
+        auto eqaa=caps;
+        eqaa.allow_eqaa=true;
+        // The HDR target takes an FP16 export: compress the same sources.
+        auto packed=ps;
+        packed[packed.size()-3]=Export(0,15,7);
+        packed[packed.size()-2]=0x1b18;
+        const auto build_msaa=[&](DirectLinkCaps options) {
+            return BuildDirectLink(memory,msaa,vs,packed,options,error);
+        };
+        CHECK(!build_msaa(eqaa) && error.find("triangle gather")!=std::string::npos);
+        eqaa.allow_msaa_triplet=true;
+        const auto gathered=build_msaa(eqaa);
+        if(!gathered)std::fprintf(stderr,"msaa gather: %s\n",error.c_str());
+        CHECK(gathered && gathered->io.triplet && gathered->raster_samples==2);
+        CHECK(MatchesDirectLink(*gathered,memory,msaa));
+        auto indirect_msaa=msaa;
+        indirect_msaa.indirect_args_address=0x400000;
+        CHECK(DirectMsaa2HdrDraw(indirect_msaa));
+        CHECK(!MatchesDirectLink(*gathered,memory,indirect_msaa));
+        auto other=msaa;
+        other.state.color.attrib=0x1ce; // not the HDR scene target
+        CHECK(!DirectMsaa2HdrDraw(other));
+    }
     const std::string src=
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct main0_out {\n    float4 p [[position, invariant]];\n"
@@ -1225,6 +1599,7 @@ int main() {
     CHECK(!setenv("ARMGT_DIRECT_SPARSE_DEPTH_TARGET","1",0));
     PatchLayout(map,memory);
     AlternatePatchLayouts(map,memory);
+    IndexedLayouts(map,memory);
     LocalFetch(map,memory);
     Ordinary(memory);
     CenterOnlyUi(memory);
@@ -1234,6 +1609,8 @@ int main() {
     DepthOnly(memory);
     SparseDepthTarget(memory);
     PackedRg(memory);
+    MixedP0(memory);
+    ReplayedEndpoints(memory);
     PassthroughP0(memory);
     SampleBetweenPairs(memory);
     Interleaved(map,memory);

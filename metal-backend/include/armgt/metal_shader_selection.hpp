@@ -51,6 +51,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Optional render-thread budget shared by every submission in one native
+// presentation. This is a first-use correctness probe, not a speed preset.
+struct MetalDirectFirstUse {
+    using Clock = std::chrono::steady_clock;
+    Clock::duration remaining{};
+    Clock::duration waited{};
+    std::size_t attempted{}, recovered{}, waits{}, timed_out{};
+};
+
 // Builds missing graphics programs on persistent workers. Eligible draws are omitted
 // until their program passes the normal live-memory match. A failed first capture can
 // try once more with fresh user data. Repeated failures or mismatches fall back to
@@ -68,7 +77,7 @@ public:
         std::uint64_t early_variants = 0, repeat_requests = 0, pending = 0;
         std::uint64_t ready_siblings = 0, pending_misses = 0, base_limit_misses = 0, queue_limit_misses = 0;
         std::uint64_t repeated_full = 0, pressure_hits = 0, pressure_retries = 0, displaced = 0;
-        std::uint64_t family_admitted = 0;
+        std::uint64_t family_admitted = 0, refused_displaced = 0;
         std::uint64_t live_candidates = 0, unconfirmed_images = 0;
         // Overflow snapshots released to the owner since the last sample, then still in flight.
         std::uint64_t retained_merged = 0, retained_pending = 0, retained_bytes = 0;
@@ -105,6 +114,9 @@ public:
     // Direct candidate or wait for its replacement on the render thread.
     bool DeferOrdinaryRaster(const MetalGuestDraw& draw);
     bool Busy() const;
+    // Do not start jobs or merge results here. Only the owner can submit,
+    // so the set of already admitted Direct jobs is finite during a wait.
+    bool WaitDirectUntil(std::chrono::steady_clock::time_point deadline);
     // Render-thread query. Reading this must not reset the five-second log.
     std::uint64_t SkippedDraws() const;
     Stats TakeStats();

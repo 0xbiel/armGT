@@ -15,15 +15,15 @@ struct Fixture {
     std::array<U, 197> primary{};
     std::array<U, 9> output{};
     U guard{}, skip{}, basis{}, shift{}, tap{}, count{}, sample{}, wait{}, edge{}, write{};
-    void SkyTarget() {
+    void SkyTarget(U side = 64) {
         cube_test::Fixture cube;
-        cube.SkyCopy();
+        cube.SkyCopy(side);
         std::copy_n(cube.table.begin() + 8, 8, primary.begin() + 182);
         std::copy_n(cube.table.begin(), 8, output.begin());
         output[8] = 0;
-        dispatch.group_count = {4, 4, 6};
+        dispatch.group_count = {side / 16, side / 16, 6};
         primary[195] = 1;
-        primary[196] = 32;
+        primary[196] = side / 2;
     }
     void SkySmallTarget() {
         SkyTarget();

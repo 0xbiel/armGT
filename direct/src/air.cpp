@@ -2,6 +2,8 @@
 
 #include <armgt/direct/air_image.hpp>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace armgt::direct::air {
@@ -50,7 +52,7 @@ struct Metadata {
             Add(flags,Node(flag));
         Named("llvm.module.flags",flags);
         Text options;
-        for (auto opt : {"denorms_disable","fast_math_disable","framebuffer_fetch_enable"})
+        for (auto opt : {"denorms_disable", "fast_math_disable", "framebuffer_fetch_enable"})
             Add(options,Node("!\"air.compile." + Text(opt) + "\""));
         Named("air.compile_options",options);
         Named("air.version",Node("i32 2, i32 9, i32 0"));
@@ -157,7 +159,9 @@ struct ModuleWriter {
         Text params, types, args;
         for (U i=0; i<io.arguments.size(); ++i) {
             const auto& a = io.arguments[i];
-            Add(params,a.type+" "+a.name);
+            const bool ro_ptr = a.metadata.find("!\"air.buffer\"") != Text::npos &&
+                                a.metadata.find("!\"air.read\"") != Text::npos;
+            Add(params,a.type+(ro_ptr ? " nocapture readonly " : " ")+a.name);
             Add(types,a.type);
             Add(args,meta.Node("i32 "+Num(i)+", "+a.metadata));
         }

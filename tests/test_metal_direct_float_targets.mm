@@ -218,16 +218,171 @@ void Check(Profile p, bool enabled, U primitive) {
     ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
     backend.Shutdown();
 }
+
+// Direct-only cropped Depth32 comparison: stage compare_sample on first read,
+// reuse across draws, invalidate on depth clear, and recreate from retained depth.
+void CheckCroppedDepthComparison() {
+    GuestMemoryMap memory;
+    auto path = (std::filesystem::temp_directory_path() / "armgt_crop_depth_XXXXXX").string();
+    const int fd = ::mkstemp(path.data());
+    constexpr Address depth = base + kPs4PageSize;
+    constexpr U depth_w = 256, depth_h = 128;
+    constexpr Address depth_bytes = Address(depth_w) * depth_h * sizeof(float);
+    constexpr Address clear_color = depth + depth_bytes;
+    constexpr Address out_color = clear_color + depth_bytes;
+    constexpr Address out_bytes = Address(width) * height * 4;
+    constexpr Address readback = out_color + out_bytes;
+    constexpr Address flip_color = readback + out_bytes;
+    constexpr Address total = flip_color + out_bytes - base;
+    ARMGT_CHECK(fd >= 0 && !::ftruncate(fd, total));
+    ARMGT_CHECK(memory.MapRegion(0, base, total, 0, 3, path.c_str(), false) == Status::Ok);
+    ::close(fd);
+    ::unlink(path.c_str());
+
+    constexpr Address seed_ps = ps + 256;
+    Shader(memory, vs, vertex);
+    constexpr std::array seed_frag{
+        0xbeeb03ffu, 0u,
+        0x7e000280u, 0x7e020280u,
+        0xf800180fu, 0x00000000u,
+        0xbf810000u,
+    };
+    Shader(memory, seed_ps, seed_frag);
+    // 2D non-array image_sample_c on a 192x96 crop of the 256x128 D32 buffer.
+    // Exports (cmp, cmp, cmp, cmp) as RGBA8 UNORM (0x00000000 or 0xffffffff).
+    constexpr std::array cmp_frag{
+        0xbeeb03ffu, 0u,
+        0x7e00020cu,
+        0x7e0202ffu, 0x3e800000u,
+        0x7e0402ffu, 0x3e800000u,
+        0xf0000101u | (40u << 18), (2u << 21) | (4u << 8),
+        0xbf8c0000u,
+        0xf800180fu, 0x04040404u,
+        0xbf810000u,
+    };
+    Shader(memory, ps, cmp_frag);
+
+    MetalBackendConfig config{.create_window = false};
+    config.window_width = width;
+    config.window_height = height;
+    config.async_shader_compilation = true;
+    config.compile_graphics_programs.direct_only = true;
+    config.compile_graphics_programs.direct_fragment = &CompileMetalDirectFragment;
+    DirectMetalBackend backend;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    const auto handle = backend.VideoOutOpen();
+    ARMGT_CHECK(handle == 1);
+    const std::uint64_t flip_addr = flip_color;
+    ARMGT_CHECK(backend.VideoOutRegisterBuffers(handle, 0, &flip_addr, 1,
+                                                width, height, width, 0x80000000u, 1) == 0);
+
+    const auto clear_depth_cmd = [&](U z_bits) {
+        return std::vector<U>{
+            0xc0047600u, 0x48u, U(vs >> 8), U(vs >> 40), 0x2c0082u, 0x10u,
+            0xc0047600u, 0x08u, U(seed_ps >> 8), U(seed_ps >> 40), 0x2c0186u, 0x1cu,
+            0xc0026900u, 0x08eu, 15u, 15u,
+            0xc0016900u, 0x1c5u, 9u,
+            0xc0026900u, 0x1b3u, 2u, 2u,
+            0xc0016900u, 0x200u, 0x72u,
+            0xc0026900u, 0x202u, 0xcc0010u, 0x10u,
+            0xc0016900u, 0x1e0u, 0u,
+            0xc0066900u, 0x318u, U(clear_color >> 8), 31u, 511u, 0u, 0x828u, 8u,
+            0xc0086900u, 0x10u, 3u, 0u, U(depth >> 8), 0u, U(depth >> 8), 0u,
+            31u | (15u << 11), 511u,
+            0xc0016900u, 0x00bu, z_bits,
+            0xc0016900u, 0x000u, 1u,
+            0xc0017900u, 0x242u, 4u,
+            0xc0012d00u, 3u, 2u,
+            0xc0086900u, 0x10u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0xc0016900u, 0x000u, 0u,
+            0xc0016900u, 0x200u, 0u,
+        };
+    };
+    const auto sample_cmd = [&](U ref_bits) {
+        return std::vector<U>{
+            0xc0047600u, 0x48u, U(vs >> 8), U(vs >> 40), 0x2c0082u, 0x10u,
+            0xc0117600u, 0x08u, U(ps >> 8), U(ps >> 40), 0x41u, 26u,
+            U(depth >> 8), 0x1c400000u, 191u | (95u << 14), 0x90000facu, 255u << 13, 0u, 0u, 0u,
+            0x3092u, 0xfff000u, 0u, 0u, ref_bits,
+            0xc0026900u, 0x08eu, 15u, 15u,
+            0xc0016900u, 0x1c5u, 9u,
+            0xc0026900u, 0x1b3u, 2u, 2u,
+            0xc0016900u, 0x200u, 0u,
+            0xc0026900u, 0x202u, 0xcc0010u, 0x10u,
+            0xc0016900u, 0x1e0u, 0u,
+            0xc0066900u, 0x318u, U(out_color >> 8), 15u, 127u, 0u, 0x828u, 8u,
+            0xc0017900u, 0x242u, 4u,
+            0xc0012d00u, 3u, 2u,
+        };
+    };
+    const auto read_pixel = [&]() {
+        const std::array<U, 7> dma{0xc0055000u, 0u, U(out_color), U(out_color >> 32),
+                                   U(readback), U(readback >> 32), U(out_bytes)};
+        backend.SubmitGfx(dma.data(), dma.size(), nullptr, 0);
+        backend.SynchronizeGuestMemory();
+        ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+        U px = 0;
+        ARMGT_CHECK(memory.ReadNonFaulting(readback + 4 * (8 * width + 8), &px, sizeof(px)));
+        return px;
+    };
+
+    // Wait for async Direct shader compilation while proving local cropped compare creation.
+    // Sampler word 0x3092 uses LESS_EQUAL (ref <= depth).
+    auto warm = clear_depth_cmd(0x3e800000u); // depth = 0.25
+    const auto s_lo = sample_cmd(0x3e000000u); // ref 0.125 <= 0.25 -> 0xffffffff
+    const auto s_hi = sample_cmd(0x3f000000u); // ref 0.5 <= 0.25 -> 0
+    const auto s_top = sample_cmd(0x3f600000u); // ref 0.875 <= 0.75 -> 0
+    warm.insert(warm.end(), s_lo.begin(), s_lo.end());
+    U got = 0;
+    const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    do {
+        backend.SubmitGfx(warm.data(), warm.size(), nullptr, 0);
+        got = read_pixel();
+        if (got == 0xffffffffu) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    } while (std::chrono::steady_clock::now() < stop);
+    ARMGT_CHECK(got == 0xffffffffu);
+
+    // Same frame: create crop (ref=0.125 -> 1.0), reuse crop (ref=0.5 -> 0.0),
+    // re-clear depth to 0.75 (invalidates crop), recreate crop (ref=0.5 -> 1.0, ref=0.875 -> 0.0).
+    backend.SubmitGfx(warm.data(), warm.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0xffffffffu);
+    backend.SubmitGfx(s_hi.data(), s_hi.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0u);
+
+    auto reclear = clear_depth_cmd(0x3f400000u); // depth = 0.75
+    reclear.insert(reclear.end(), s_hi.begin(), s_hi.end());
+    backend.SubmitGfx(reclear.data(), reclear.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0xffffffffu);
+    backend.SubmitGfx(s_top.data(), s_top.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0u);
+
+    // Retained across a frame boundary (local=false -> ImportDepth -> staged crop).
+    auto ret_src = clear_depth_cmd(0x3f400000u); // depth = 0.75
+    backend.SubmitGfx(ret_src.data(), ret_src.size(), nullptr, 0);
+    backend.SynchronizeGuestMemory();
+    ARMGT_CHECK(!backend.GetTelemetry().graphics_submissions_rejected);
+    backend.SubmitGfx(s_hi.data(), s_hi.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0xffffffffu);
+    backend.SubmitGfx(s_top.data(), s_top.size(), nullptr, 0);
+    ARMGT_CHECK(read_pixel() == 0u);
+
+    ARMGT_CHECK(!backend.GetTelemetry().spirv_to_msl_compiles);
+    backend.Shutdown();
+    std::puts("[PASS] Direct cropped D32 comparison creation, reuse, invalidation and retained import");
+}
 } // namespace
 
 int main(int argc, char**) {
     const bool enabled = argc == 1;
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_VERTEX", "1", 1));
+    ARMGT_CHECK(!setenv("ARMGT_DIRECT_RASTER_DEPTH", "1", 1));
     ARMGT_CHECK(!setenv("ARMGT_DIRECT_FLOAT_TARGETS", enabled ? "1" : "0", 1));
     ARMGT_CHECK(!setenv("ARMGT_METAL_ASYNC_SHADER_THREADS", "1", 1));
     if (!MetalDirectAvailable()) return 77;
     for (auto profile : profiles) {
         for (U primitive : {4u, 5u}) @autoreleasepool { Check(profile, enabled, primitive); }
     }
+    if (enabled) @autoreleasepool { CheckCroppedDepthComparison(); }
     std::printf("Direct float attachments, %zu profiles, enabled=%d\n", profiles.size(), enabled);
 }

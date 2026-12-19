@@ -22,6 +22,23 @@
 
 namespace armgt::metal {
 
+// Private hull output is written and consumed by successive GPU encoders,
+// not copied from the guest. Keep factors disjoint from the widest validated
+// four-row patch layout, with Metal's conservative buffer offset alignment.
+struct DirectQuadWorkspace {
+    static constexpr std::size_t kMaxPatches = 4096;
+    static constexpr std::size_t kMaxStride = 4 * 224;
+    static constexpr std::size_t kFactorStride = 6 * sizeof(std::uint16_t);
+    static constexpr std::size_t kFactorOffset = kMaxPatches * kMaxStride;
+    static constexpr std::size_t kCapacity = kFactorOffset + kMaxPatches * kFactorStride;
+    static_assert(kFactorOffset % 256 == 0 && kCapacity <= (4u << 20));
+
+    static constexpr bool Fits(std::size_t patches, std::size_t stride) {
+        return patches && patches <= kMaxPatches && stride && stride <= kMaxStride &&
+               stride % 16 == 0;
+    }
+};
+
 struct DirectBufferBudget {
     std::size_t bytes = 8u << 20;
     std::size_t copies = 4096;
@@ -32,18 +49,47 @@ struct DirectBufferBudget {
     std::size_t offscreen_copies = 3584;
     bool offscreen{};
     std::size_t auxiliary_bytes{}, auxiliary_copies{};
-    bool auxiliary{}, scene_limits{};
+    bool auxiliary{}, scene_limits{}, resolve{};
+    // UI masks are display work, but bound their share of the existing
+    // 2 MiB / 4096-copy display allowance independently of scanout.
+    std::size_t mask_bytes = 64u << 10, mask_copies = 128;
+    bool ui_mask{};
+    // Leave 32 MiB of the 46 MiB offscreen pool for non-patch draws.
+    // A dense car can otherwise consume it before any road draws arrive.
+    std::size_t patch_bytes = 14u << 20;
 
     // Dense 3D frames can spend the entire SmallReads offscreen quota on
     // shadow and reflection passes before the full-size scene even starts.
-    // Bound those passes separately, keeping 6 MiB for the scene and the
+    // Bound those passes separately, keeping 22 MiB for the scene and the
     // existing 2 MiB / 4096-copy scanout reserve. No upfront allocation.
     static constexpr DirectBufferBudget SceneReads() {
-        return {32u << 20, 32768, 30u << 20, 28672, false, 24u << 20, 22528, false, true};
+        return {48u << 20, 32768, 46u << 20, 28672, false, 24u << 20, 22528, false, true};
     }
-    void SelectTarget(bool is_offscreen, bool full_size) {
+    void SelectTarget(bool is_offscreen, bool full_size, bool scene_resolve = false,
+                      bool auxiliary_resolve = false, bool mask = false) {
+        ui_mask = scene_limits && is_offscreen && !full_size && mask;
         offscreen = is_offscreen;
         auxiliary = offscreen && !full_size && scene_limits;
+        resolve = offscreen && scene_limits && (full_size ? scene_resolve : auxiliary_resolve);
+    }
+
+    bool FitsOffscreen(std::size_t n) const {
+        if (n > offscreen_bytes || !offscreen_copies) return false;
+        // A full scene can leave too few bytes to resolve any of it. Hold
+        // a small slice of its scene quota for fullscreen strips.
+        // This does not borrow from the scanout budget or increase totals.
+        // Small intermediate HDR targets feed the same resolve. They may
+        // borrow at most half its reserve, never the display allocation.
+        if (!scene_limits || (resolve && !auxiliary)) return true;
+        const std::size_t reserved = resolve ? 64 : 128;
+        return offscreen_bytes - n >= (reserved << 10) && offscreen_copies > reserved;
+    }
+
+    bool FitsRegularTarget(std::size_t n) const {
+        return !offscreen || (FitsOffscreen(n) && (!auxiliary || (n <= auxiliary_bytes && auxiliary_copies)));
+    }
+    bool FitsTarget(std::size_t n) const {
+        return FitsRegularTarget(n) || (ui_mask && n <= mask_bytes && mask_copies);
     }
 
     // The menu issues hundreds of small descriptor, vertex and PS reads
@@ -66,11 +112,12 @@ struct DirectBufferBudget {
         return direct_only && small ? SmallReads() : DirectBufferBudget{};
     }
     bool Take(std::size_t n) {
-        if (n > bytes || !copies) return false;
-        if (offscreen) {
-            if (n > offscreen_bytes || !offscreen_copies) return false;
+        if (n > bytes || !copies || !FitsTarget(n)) return false;
+        if (ui_mask && !FitsRegularTarget(n)) {
+            mask_bytes -= n;
+            --mask_copies;
+        } else if (offscreen) {
             if (auxiliary) {
-                if (n > auxiliary_bytes || !auxiliary_copies) return false;
                 auxiliary_bytes -= n;
                 --auxiliary_copies;
             }
@@ -83,10 +130,38 @@ struct DirectBufferBudget {
     }
 };
 
+// The packed LS/HS packet is constructed in its final shared Metal buffer.
+// Charge its allocation up front. Reads filling that packet consume the
+// prepaid bytes once; interleaved padding beyond the packet is extra. All
+// reads still count against the copy cap, including failed captures.
+struct DirectSurfaceBudget {
+    DirectBufferBudget& frame;
+    std::size_t prepaid{};
+
+    bool Charge(std::size_t n) {
+        if (frame.scene_limits && n > frame.patch_bytes) return false;
+        if (!frame.Take(n)) return false;
+        if (frame.scene_limits) frame.patch_bytes -= n;
+        return true;
+    }
+    bool Allocate(std::size_t n) {
+        if (!n || prepaid || !Charge(n)) return false;
+        prepaid = n;
+        return true;
+    }
+    bool Read(std::size_t n) {
+        const auto covered = std::min(n,prepaid);
+        if (!Charge(n-covered)) return false;
+        prepaid -= covered;
+        return true;
+    }
+};
+
 // Failure counters are mutually exclusive for one CaptureDirectBuffers call.
 // A later failure to bind an approved view is reported separately.
 struct DirectPixelTrace {
     std::uint64_t shape{}, binding{}, mapping{}, clipped{}, backing{}, gpu{}, pending{}, read{};
+    std::uint64_t shape_reused{};
     std::uint64_t stale{}, budget{}, size{}, root{}, views{}, unavailable{}, depth{};
     // Diagnostic subsets only. Never record guest addresses or register values.
     std::uint64_t bad_buffer{}, null_address{}, overflow{}, address{}, plan{}, open_ended{}, empty{}, aliased{};
@@ -147,6 +222,25 @@ inline void ProbeOpenEnded(const direct::FragmentInfo& info, std::uint32_t index
                  shape.root_resource);
 }
 
+// Keep capacity, not the last draw's contents. A nested capture borrows an
+// empty vector while the outer draw keeps exclusive ownership of its storage.
+template<class Tag, class T>
+std::vector<T>& DirectScratchSlot() {
+    static thread_local std::vector<T> storage;
+    return storage;
+}
+template<class Tag, class T>
+void TakeDirectScratch(std::vector<T>& values) {
+    values.swap(DirectScratchSlot<Tag, T>());
+}
+template<class Tag, class T>
+void ReturnDirectScratch(std::vector<T>& values, std::size_t limit) {
+    if (!values.capacity() || values.capacity() > limit) return;
+    values.clear();
+    auto& storage = DirectScratchSlot<Tag, T>();
+    if (values.capacity() > storage.capacity()) values.swap(storage);
+}
+
 struct DirectBufferUpload {
     static constexpr std::size_t kPerBinding = 64u << 10;
     static constexpr std::size_t kPerDraw = 128u << 10;
@@ -163,6 +257,19 @@ struct DirectBufferUpload {
     // no-copy view. Indexed by the reflected row, not the descriptor slot.
     std::vector<GuestMemoryRange> views;
     std::uint64_t mapping{}, writes{};
+
+    DirectBufferUpload() {
+        TakeDirectScratch<DirectBufferUpload>(slices);
+        TakeDirectScratch<DirectBufferUpload>(bytes);
+        TakeDirectScratch<DirectBufferUpload>(views);
+    }
+    DirectBufferUpload(DirectBufferUpload&&) = default;
+    DirectBufferUpload& operator=(DirectBufferUpload&&) = default;
+    ~DirectBufferUpload() {
+        ReturnDirectScratch<DirectBufferUpload>(slices, 256);
+        ReturnDirectScratch<DirectBufferUpload>(bytes, kPerDraw);
+        ReturnDirectScratch<DirectBufferUpload>(views, 256);
+    }
 
     [[nodiscard]] bool Stable(const GuestMemoryMap& map) const noexcept {
         return mapping == map.MappingGeneration() && writes == map.RendererWriteSequence();
@@ -336,13 +443,54 @@ inline bool DirectBufferShape(const direct::FragmentInfo& info,
 // Run immediately before this draw. The caller checks pending GPU producers
 // and render-target aliases. Copying private bytes prevents later descriptor
 // mutations from changing an earlier draw that has not reached the GPU yet.
+// Built from the exact immutable fragment interface and its pipeline's
+// reflected rows. No captured guest bytes, ownership, or mapping are reused.
+struct DirectPixelShapeProof {
+    [[nodiscard]] static DirectPixelShapeProof Build(const direct::FragmentInfo& info,
+        std::span<const MetalTessellationBinding> rows) {
+        DirectPixelShapeProof proof;
+        if (!DirectBufferShape(info, rows)) return proof;
+        proof.info_ = &info;
+        proof.rows_ = rows;
+        for (const auto& binding : info.bindings) {
+            const auto& r = binding.resource;
+            if (r.kind == direct::ResourceKind::RootMemory && r.words[0].value < proof.root_limits_.size()) {
+                auto& n = proof.root_limits_[r.words[0].value];
+                n = std::max(n, r.min_bytes);
+            }
+            for (const auto& word : r.words) {
+                if (word.source != direct::WordSource::RootWord || word.root_sgpr >= proof.root_limits_.size())
+                    continue;
+                auto& n = proof.root_limits_[word.root_sgpr];
+                n = std::max(n, (std::uint64_t{word.value} + 1) * 4);
+            }
+        }
+        return proof;
+    }
+
+    [[nodiscard]] bool Matches(const direct::FragmentInfo& info,
+        std::span<const MetalTessellationBinding> rows) const noexcept {
+        return info_ == &info && rows_.data() == rows.data() && rows_.size() == rows.size();
+    }
+
+    [[nodiscard]] std::uint64_t RootExtent(std::uint32_t low) const noexcept {
+        return low < root_limits_.size() ? root_limits_[low] : 0;
+    }
+
+private:
+    const direct::FragmentInfo* info_ = nullptr;
+    std::span<const MetalTessellationBinding> rows_;
+    std::array<std::uint64_t, 16> root_limits_{};
+};
+
 template<class Ready, class CheckDepth = std::nullptr_t>
 std::optional<DirectBufferUpload> CaptureDirectBuffers(
     const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& ps,
     const direct::FragmentInfo& info, std::span<const MetalTessellationBinding> rows,
     DirectBufferBudget& budget, const Ready& ready, std::uint32_t max_view_bytes = 0,
     DirectPixelTrace* trace = nullptr, DirectPixelOptions options = {},
-    DirectReadCache* shared = nullptr, const CheckDepth& check_depth = nullptr) try {
+    DirectReadCache* shared = nullptr, const CheckDepth& check_depth = nullptr,
+    const DirectPixelShapeProof* shape = nullptr) try {
     if (shared) shared->Reset();
     using Upload = DirectBufferUpload;
     using Stats = DirectPixelTrace;
@@ -352,8 +500,10 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
         return std::nullopt;
     };
     const auto users = (ps.Resources2() >> 1) & 31u;
-    if (users > ps.UserData().size() || !DirectBufferShape(info, rows) || rows.empty())
+    const bool known_shape = shape && shape->Matches(info, rows);
+    if (users > ps.UserData().size() || rows.empty() || (!known_shape && !DirectBufferShape(info, rows)))
         return reject(&Stats::shape);
+    if (trace && known_shape) ++trace->shape_reused;
     Upload upload;
     upload.mapping = memory.map.MappingGeneration();
     upload.writes = memory.map.RendererWriteSequence();
@@ -393,7 +543,7 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
     const auto buffer_limit = std::max<std::uint32_t>(Upload::kPerBinding, max_view_bytes);
     direct::BindingReader reader;
     reader.batch_adjacent_words = options.batch_adjacent_words;
-    reader.extent = [&](std::uint32_t index, direct::ResourceKind kind, std::uint32_t low,
+    auto extent_cb = [&](std::uint32_t index, direct::ResourceKind kind, std::uint32_t low,
                         std::uint64_t base) -> std::optional<std::uint64_t> {
         if (!stable() || base >= (1ull << 40) || index >= info.bindings.size()) return std::nullopt;
         // A root has no byte-count field. Grant only the prefix required
@@ -402,13 +552,17 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
         if (kind == direct::ResourceKind::Buffer && alias_enabled && info.bindings[index].root_alias)
             limit = info.bindings[info.root_bound->resource].resource.min_bytes;
         if (kind == direct::ResourceKind::RootMemory) {
-            limit = 0;
-            for (const auto& binding : info.bindings) {
-                const auto& r = binding.resource;
-                if (r.kind == kind && r.words[0].value == low) limit = std::max(limit, r.min_bytes);
-                for (const auto& word : r.words) {
-                    if (word.source == direct::WordSource::RootWord && word.root_sgpr == low)
-                        limit = std::max(limit, (std::uint64_t{word.value} + 1) * 4);
+            if (known_shape) {
+                limit = shape->RootExtent(low);
+            } else {
+                limit = 0;
+                for (const auto& binding : info.bindings) {
+                    const auto& r = binding.resource;
+                    if (r.kind == kind && r.words[0].value == low) limit = std::max(limit, r.min_bytes);
+                    for (const auto& word : r.words) {
+                        if (word.source == direct::WordSource::RootWord && word.root_sgpr == low)
+                            limit = std::max(limit, (std::uint64_t{word.value} + 1) * 4);
+                    }
                 }
             }
             if (!limit || limit > Upload::kPerBinding) return std::nullopt;
@@ -425,7 +579,7 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
         }
         return end - base;
     };
-    reader.read = [&](auto, std::uint32_t low, std::uint64_t address,
+    auto read_cb = [&](auto, std::uint32_t low, std::uint64_t address,
                       std::span<std::uint32_t> words) -> std::size_t {
         if (low >= roots.size() || !roots[low].length)
             return copy(address, std::as_writable_bytes(words)) ? words.size() : 0u;
@@ -443,6 +597,14 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
         }
         std::memcpy(words.data(), upload.bytes.data() + root.offset + delta, words.size_bytes());
         return words.size();
+    };
+    reader.extent_ctx = &extent_cb;
+    reader.extent_fn = [](void* p, std::uint32_t i, direct::ResourceKind k, std::uint32_t s, std::uint64_t b) {
+        return (*static_cast<decltype(&extent_cb)>(p))(i, k, s, b);
+    };
+    reader.read_ctx = &read_cb;
+    reader.read_fn = [](void* p, std::uint32_t i, std::uint32_t s, std::uint64_t a, std::span<std::uint32_t> w) {
+        return (*static_cast<decltype(&read_cb)>(p))(i, s, a, w);
     };
     auto plan = direct::ResolveBindings(info.bindings, ps.UserData().first(users), reader,
                                         {Upload::kPerBinding, buffer_limit, options.checked_empty,
@@ -522,9 +684,12 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
         upload.slices[i].length = length;
         if (length <= Upload::kPerBinding) packed += align(length);
     }
-    // Leave all previously fitting snapshots unchanged. Only raw, complete
-    // read-only buffers can move to UMA. Roots (including their count proofs),
-    // parameters, null buffers and triangle constants remain private copies.
+    // Large, read-only tables are often shared by hundreds of scene
+    // draws. Copying one per draw can exhaust the offscreen budget before
+    // other meshes arrive. Use the existing pinned UMA path for complete
+    // tables of at least 4 KiB. Root/count proofs, small reads, parameters, null
+    // buffers and triangle constants still use private snapshots.
+    const bool scene_tables = budget.scene_limits && budget.offscreen && !budget.auxiliary && !budget.resolve;
     std::size_t total = upload.bytes.size();
     if (shared) {
         for (std::size_t i = 0; i < info.bindings.size(); ++i) {
@@ -551,10 +716,13 @@ std::optional<DirectBufferUpload> CaptureDirectBuffers(
                 continue;
             }
         }
-        if (max_view_bytes && (slice.length > Upload::kPerBinding || packed > Upload::kPerDraw) &&
-            index < plan.resources.size()) {
+        if (max_view_bytes && index < plan.resources.size()) {
             const auto& x = plan.resources[index];
-            if (x.buffer && !x.dummy && slice.length <= max_view_bytes) {
+            const bool large_table = scene_tables && slice.length >= (4u << 10) && !(x.address & 3u) &&
+                                     x.buffer && !x.bounded_open_ended && x.byte_length == x.buffer->byte_length &&
+                                     (!info.root_bound || index != info.root_bound->resource);
+            if ((large_table || slice.length > Upload::kPerBinding || packed > Upload::kPerDraw) &&
+                x.buffer && !x.dummy && slice.length <= max_view_bytes) {
                 const GuestMemoryRange range{x.address, x.byte_length};
                 if (!safe(range)) return reject(fault);
                 if (upload.views.empty()) upload.views.resize(rows.size());

@@ -1,5 +1,8 @@
 #include "metal_direct_compute.h"
+#include "metal_direct_atlas_fixture.h"
+#include "metal_direct_mesh.h"
 #include "metal_direct_depth_fixture.h"
+#include "metal_direct_records_fixture.h"
 #include "test_check.hpp"
 #include "metal_direct_wave_fixture.h"
 #include "metal_direct_tail_fixture.h"
@@ -8,6 +11,9 @@
 #include "metal_direct_cube_convolve_fixture.h"
 #include "metal_direct_volume_fixture.h"
 #include "metal_direct_volume_light_fixture.h"
+#include "metal_direct_volume_scatter_fixture.h"
+#include "metal_direct_weighted_images_fixture.h"
+#include "metal_direct_row_reduce_fixture.h"
 #include "metal_direct_volume_filter_fixture.h"
 
 #include <armgt/guest_memory_map.hpp>
@@ -227,11 +233,12 @@ void CubeConvolve() {
 
 // The D2 array view starts at the selected cube, not at a mip computed
 // from six layers. Compare offsets against the unprojected parent.
-void CheckAtlasView(std::span<const U,8> parent, const MetalGuestTexture& view, U cube, U level) {
+void CheckAtlasView(std::span<const U,8> parent, const MetalGuestTexture& view, U side, U count, U cube, U level) {
     auto full = DecodeMetalGuestTexture(parent, MetalGuestTextureFormat::Rg11b10Float,
                                         MetalGuestTextureType::Texture2DArray);
-    ARMGT_CHECK(full && full->layers == 1230 && full->mips.size() == 7);
-    ARMGT_CHECK(MetalGuestArrayBackingLayers(parent) == 2048);
+    ARMGT_CHECK(full && full->layers == 6 * count);
+    ARMGT_CHECK(full->mips.size() == std::bit_width(side) && full->mips.front().width == side);
+    ARMGT_CHECK(MetalGuestArrayBackingLayers(parent) == (side == 128 ? 1024 : 2048));
     const auto& mip = full->mips[level];
     ARMGT_CHECK(view.layers == 6 && view.guest_first_layer == 6*cube && view.mips.size() == 1);
     ARMGT_CHECK(view.mips[0].guest_offset == mip.guest_offset + 6*cube*full->GuestLayerBytes(mip));
@@ -377,21 +384,31 @@ void CubeFilter() {
         ARMGT_CHECK(in->textures[1].mips.front().width == 64 && in->textures[1].mips.back().width == 1);
         ARMGT_CHECK(accepts(d) && cov.Covers(d, {dim, dim, 6}, in->flat_words, {}));
     }
-    f.SkyTarget();
-    f.output[4] |= 204;
-    f.output[5] = 1229u << 13;
-    for (U cube : {0u, 102u, 204u}) {
-        f.output[8] = cube;
-        for (U level = 0; level <= 6; ++level) {
-            f.primary[195] = level;
-            f.primary[196] = 64u >> level;
-            auto in = sky_bind();
-            ARMGT_CHECK(in && compile());
-            CheckAtlasView(std::span(f.output).first<8>(), in->textures[0], cube, level);
+    for (const auto& atlas : reflection_test::atlases) {
+        const U side = atlas.side, count = atlas.cubes;
+        f.SkyTarget(side);
+        // Keep the read-only source outside even the largest padded mip chain.
+        f.primary[182] = 0x100000;
+        f.output[4] |= count - 1;
+        f.output[5] = (6 * count - 1) << 13;
+        for (U cube : {0u, count / 2, count - 1}) {
+            f.output[8] = cube;
+            for (U level = 0; level < std::bit_width(side); ++level) {
+                f.primary[195] = level;
+                f.primary[196] = side >> level;
+                const U groups = (f.primary[196] + 7) / 8;
+                d.group_count = {groups, groups, 6};
+                auto in = sky_bind();
+                ARMGT_CHECK(in && compile());
+                CheckAtlasView(std::span(f.output).first<8>(), in->textures[0], side, count, cube, level);
+            }
         }
+        f.output[8] = count;
+        ARMGT_CHECK(!sky_bind() && !compile());
+        f.output[8] = 0;
+        f.output[5] -= 1u << 13;
+        ARMGT_CHECK(!sky_bind() && !compile());
     }
-    f.output[8] = 205;
-    ARMGT_CHECK(!sky_bind() && !compile());
     f.SkyTarget();
     const auto bad_sky = [&] {
         ARMGT_CHECK(!compile() && !sky_bind() && !sky->stage.program.matches_specialization(memory, Program(d)));
@@ -601,20 +618,29 @@ void CubeCopy() {
         f.table[17] = f.table[19] = last + 1;
         invalid();
     }
-    f.SkyCopy();
-    f.table[4] |= 204;
-    f.table[5] = 1229u << 13;
-    for (U cube : {0u, 102u, 204u}) {
-        f.table[16] = cube;
-        for (U level = 0; level <= 6; ++level) {
-            f.table[17] = f.table[19] = level;
-            auto in = bind();
-            ARMGT_CHECK(in && compile());
-            CheckAtlasView(std::span(f.table).first<8>(), in->textures[0], cube, level);
+    for (const auto& atlas : reflection_test::atlases) {
+        const U side = atlas.side, count = atlas.cubes;
+        f.SkyCopy(side);
+        f.table[8] = 0x100000;
+        f.table[4] |= count - 1;
+        f.table[5] = (6 * count - 1) << 13;
+        for (U cube : {0u, count / 2, count - 1}) {
+            f.table[16] = cube;
+            for (U level = 0; level < std::bit_width(side); ++level) {
+                f.table[17] = f.table[19] = level;
+                const U groups = std::max(1u, (side >> level) / 16);
+                d.group_count = {groups, groups, 6};
+                auto in = bind();
+                ARMGT_CHECK(in && compile());
+                CheckAtlasView(std::span(f.table).first<8>(), in->textures[0], side, count, cube, level);
+            }
         }
+        f.table[16] = count;
+        ARMGT_CHECK(!bind() && !compile());
+        f.table[16] = 0;
+        f.table[5] = (side == 128 ? 1023u : 2047u) << 13; // Padding is not part of the guest view.
+        invalid();
     }
-    f.table[5] = 2047u << 13; // Padding is not part of the guest view.
-    invalid();
     d = full;
     const auto initial = d;
     d.group_count[2] = 12;
@@ -994,10 +1020,12 @@ void Coverage() {
     ARMGT_CHECK(tracked.result && tracked.result->store_coverage);
     const auto& cs = *tracked.result;
     ARMGT_CHECK((*cs.store_coverage)[0] == 2 && (*cs.store_coverage)[1] == 3);
-    ARMGT_CHECK(cs.store_coverage_inputs.pure && !cs.store_coverage_inputs.value_pure);
+    ARMGT_CHECK(cs.store_coverage_inputs.pure && cs.store_coverage_inputs.value_pure);
     ARMGT_CHECK(cs.store_coverage_inputs.user_data_mask == (1u << 2));
+    ARMGT_CHECK(cs.store_coverage_inputs.value_user_data_mask == (1u << 2));
     const std::vector<std::pair<U, U>> expected{{1, 0}, {1, 1}};
     ARMGT_CHECK(cs.store_coverage_inputs.const_buf_dwords == expected);
+    ARMGT_CHECK(cs.store_coverage_inputs.value_const_buf_dwords == expected);
     GuestMemoryMap map;
     auto bind = [&] {
         return PrepareMetalShaderStageInputs(map, Program(d), cs.stage, {}, tracked.msl.resources, tracked.error);
@@ -1024,6 +1052,415 @@ void Coverage() {
     s.code[4] = Buffer(4);
     s.code.insert(s.code.begin(), {Buffer(0), Args(0, 3, 0), Wait});
     no_mask(); // reads the output
+}
+
+void IndexedHullRoots() {
+    using namespace armgt::metal::surface;
+    using Code = std::array<U,1223>;
+    // The two known 16-point surfaces have the same physical layout, but
+    // the nominally equivalent camera data and V# roots do not overlap.
+    const auto fixture = [](bool late) {
+        Code hs{};
+        hs[15]=0xc00780ff; hs[16]=late ? 422 : 410;
+        hs[17]=0xc04400ff; hs[18]=late ? 420 : 408;
+        hs[21]=late ? 0xc0a201dc : 0xc0a201d4;
+        hs[22]=0xc0d800ff; hs[23]=late ? 292 : 280;
+        hs[24]=0xc0a400ff; hs[25]=late ? 372 : 360;
+        hs[27]=0xc0a600ff; hs[28]=late ? 340 : 332;
+        hs[37]=0xc01d80ff; hs[38]=late ? 452 : 438;
+        hs[908]=0xc04000ff; hs[909]=late ? 443 : 428;
+        return hs;
+    };
+    for (bool late : {false,true}) {
+        auto hs=fixture(late);
+        const auto other=fixture(!late);
+        const auto p=CommonTable::For(0x1100d,hs);
+        ARMGT_CHECK(p && p->matrices==(late ? 220u : 212u) && p->pyramid==hs[23] && p->weights==hs[28]);
+        ARMGT_CHECK(!CommonTable::For(0x1100d,Words(hs).first(1222)));
+        ARMGT_CHECK(!CommonTable::For(0x1100c,hs));
+        for (U pc : {16,18,21,23,25,28,38,909}) {
+            const auto word=hs[pc];
+            hs[pc]=other[pc];
+            ARMGT_CHECK(!CommonTable::For(0x1100d,hs));
+            hs[pc]=word;
+        }
+        for (U pc : {15,17,22,24,27,37,908}) {
+            hs[pc]^=1;
+            ARMGT_CHECK(!CommonTable::For(0x1100d,hs));
+            hs[pc]^=1;
+        }
+        ARMGT_CHECK(p->Uniform(hs[16]) && p->Uniform(hs[18]) && p->Uniform(hs[25]+3) &&
+                    p->Uniform(hs[38]) && p->Uniform(hs[909]+1));
+        ARMGT_CHECK(!p->Descriptor(other[23]) && !p->Uniform(other[38]));
+    }
+    // Verify the two further packed layouts. A single changed V#, scalar
+    // load or table offset must never be silently combined with another ABI.
+    for (bool narrow22 : {true,false}) {
+        const U config=narrow22 ? 0x1160b : 0x1140c;
+        std::vector<U> hs(narrow22 ? 1229 : 1244);
+        hs[15]=0xc00780ff; hs[16]=narrow22 ? 406 : 419;
+        hs[17]=0xc04400ff; hs[18]=narrow22 ? 404 : 417;
+        hs[21]=narrow22 ? 0xc0a201d4 : 0xc0a201dc;
+        hs[22]=0xc0d800ff; hs[23]=narrow22 ? 284 : 288;
+        hs[24]=0xc0a400ff; hs[25]=narrow22 ? 356 : 369;
+        hs[27]=0xc0a600ff; hs[28]=narrow22 ? 332 : 336;
+        hs[37]=0xc01d80ff; hs[38]=narrow22 ? 436 : 344;
+        if (!narrow22) {hs[39]=0xc01f80ff;hs[40]=448;}
+        const U late=narrow22 ? 914 : 929;
+        hs[late]=0xc04000ff; hs[late+1]=narrow22 ? 427 : 440;
+        const auto table=CommonTable::For(config,hs);
+        ARMGT_CHECK(table && table->weights==hs[28] && table->pyramid==hs[23] &&
+                    table->matrices==(narrow22 ? 212u : 220u));
+        for (U i=0;i<Input::draw-Input::common;++i)
+            ARMGT_CHECK(!(table->Uniform(i) && table->Descriptor(i)));
+        for (auto& word : hs) if (word) {
+            word^=1;
+            ARMGT_CHECK(!CommonTable::For(config,hs));
+            word^=1;
+        }
+    }
+    {
+        std::array<U,1267> hs{};
+        hs[12]=0xc00780ff;hs[13]=410;hs[14]=0xc04400ff;hs[15]=408;
+        hs[17]=0xc0a201d4;hs[18]=0xc0dc00ff;hs[19]=284;
+        hs[20]=0xc0a400ff;hs[21]=360;hs[23]=0xc0a600ff;hs[24]=332;
+        hs[36]=0xc01980ff;hs[37]=440;hs[952]=0xc04000ff;hs[953]=431;
+        auto profile=CommonTable::For(0x1140a,hs);
+        ARMGT_CHECK(profile && profile->weights==332 && profile->matrices==212 && profile->pyramid==284);
+        for (auto& word:hs) if (word) {
+            word^=1;
+            ARMGT_CHECK(!CommonTable::For(0x1140a,hs));
+            word^=1;
+        }
+    }
+    // The eight-point form reads one complete transform with a scalar
+    // x16 buffer load. No different table may be substituted.
+    {
+        constexpr U cfg=0x1080f;
+        std::array<U,1276> hs{};
+        hs[14]=0xc08c01fc; hs[105]=0xc0d800ff; hs[106]=320; hs[127]=0xc1080170;
+        hs[155]=0xc0dc01cc; hs[156]=0xc00300ff; hs[157]=354; hs[513]=0xc0a601b8;
+        hs[514]=0xc0e00180; hs[559]=0xc04100ff; hs[560]=341; hs[561]=0xc0a40188;
+        hs[572]=0xc00300ff; hs[573]=328; hs[590]=0xc3104d00; hs[961]=0xc04000ff; hs[962]=345;
+        const auto p=CommonTable::For(cfg,hs);
+        ARMGT_CHECK(p && p->weights==252 && p->matrices==184 && p->pyramid==204);
+        ARMGT_CHECK(!p->Uniform(184) && p->Uniform(328) && p->Uniform(354) && !p->Uniform(355));
+        for(auto& word:hs) if (word) {
+            word^=1; ARMGT_CHECK(!CommonTable::For(cfg,hs)); word^=1;
+        }
+        Input input;
+        ARMGT_CHECK(!input.Plan(37,8,1,16,cfg,29,hs) && input.Plan(37,8,2,16,cfg,29,hs));
+        auto& d=input.words;
+        std::fill_n(d.begin()+d[Input::Ranges],16,2<<16);
+        d.back()=36;
+        ARMGT_CHECK(input.Valid(cfg,hs));
+        d[Input::MatrixCount]=1;
+        ARMGT_CHECK(!input.Valid(cfg,hs));
+    }
+    // These two hulls load the fifth column instead of the fourth.
+    // They must not be mistaken for the wide-output or ordinary compact ABI.
+    for (U cfg : {0x1120du,0x1160bu}) {
+        using M=armgt::direct::IndexedMesh;
+        std::array<U,1229> hs{};
+        hs[4]=0xc0880314; hs[15]=0xc00780ff; hs[16]=390;
+        hs[17]=0xc04400ff; hs[18]=388; hs[21]=0xc0a201d4;
+        hs[22]=0xc0d800ff; hs[23]=264; hs[24]=0xc0a400ff; hs[25]=340;
+        hs[27]=0xc0a600ff; hs[28]=312; hs[33]=0xb00e02c0;
+        hs[37]=0xc01d80ff; hs[38]=420; hs[567]=0xc0900310;
+        hs[914]=0xc04000ff; hs[915]=411;
+        std::array<U,979> ds{0,0,0x087602f2,0xc2048506,0xc2040503,0xc2030501};
+        auto m=M::ForHull(cfg,hs);
+        auto table=CommonTable::For(cfg,hs);
+        ARMGT_CHECK(m && m->row_bytes==176 && m->Paired(hs,ds,0x32c0313));
+        ARMGT_CHECK(table && table->weights==312 && table->matrices==212 && table->pyramid==264);
+        ARMGT_CHECK(!M::TailTangent(0x1140c,hs) && !m->Paired(hs,ds,0x32c031a));
+        for (auto& word:hs) if (word) {
+            word^=1;
+            ARMGT_CHECK(!M::TailTangent(cfg,hs) && !CommonTable::For(cfg,hs));
+            word^=1;
+        }
+        for (auto& word:ds) if (word) {
+            word^=1;
+            ARMGT_CHECK(!m->Paired(hs,ds,0x32c0313));
+            word^=1;
+        }
+    }
+    // Distinguish 1,257-word fifth-column hulls by their lane and
+    // descriptor reads, not their size.
+    struct Wide { U cfg,n,lane,weights,matrices,pyramid,frame,surface,scale,flags,aux; };
+    constexpr Wide wide[]={
+        {0x1140a,1264,17,332,212,284,361,409,432,441,0},
+        {0x11809,1270,21,336,220,288,369,417,440,448,0},
+        {0x1120a,1256,13,316,212,268,344,392,415,423,248},
+        {0x1120a,1257,13,344,212,284,372,420,443,453,264},
+        {0x1120a,1257,23,312,212,264,340,388,411,420,0},
+        {0x1140a,1257,23,340,212,284,368,416,439,449,0},
+        {0x11609,1257,23,312,212,264,340,388,411,420,0}
+    };
+    for (auto x:wide) {
+        std::vector<U> hs(x.n);
+        const auto load=[&](U pc,U op,U off){hs[pc]=op;hs[pc+1]=off;};
+        hs[4]=0xc0880314;
+        hs[13]=0xd2900000|x.lane;
+        load(11,0xc08c00ff,x.weights);
+        load(129,0xc09000ff,x.frame);
+        load(223,0xc0dc00ff,x.pyramid);
+        load(225,0xc00300ff,x.flags);
+        if (x.lane==17) {
+            load(227,0xc00380ff,411); load(231,0xc01980ff,336); hs[615]=0xc0a201d4;
+            load(652,0xc04100ff,409); load(1003,0xc04000ff,432);
+        } else if (x.lane==21) {
+            load(227,0xc07100ff,417); load(618,0xc00380ff,419); hs[620]=0xc0a201dc;
+            load(654,0xc00100ff,344); load(955,0xc04000ff,440);
+        } else {
+            const bool aux=x.aux!=0;
+            load(227,0xc01980ff,x.surface+2);
+            hs[aux ? 642 : 613]=0xc0a201d4;
+            load(aux ? 644 : 648,0xc04100ff,x.surface);
+            if(x.aux==248) hs[647]=0xc0a601f8;
+            if(x.aux==264) load(647,0xc0a600ff,264);
+            load(x.n-315,0xc04000ff,x.scale);
+        }
+        auto p=CommonTable::For(x.cfg,hs);
+        ARMGT_CHECK(p && p->weights==x.weights && p->matrices==x.matrices &&
+                    p->pyramid==x.pyramid && p->auxiliary==x.aux);
+        ARMGT_CHECK(p->Uniform(x.surface+2) && p->Uniform(x.frame) && p->Uniform(x.flags));
+        ARMGT_CHECK(p->Descriptor(x.weights) && p->Descriptor(x.matrices) && p->Descriptor(x.pyramid));
+        for (U i=0; i<4; ++i) ARMGT_CHECK(p->Descriptor(x.aux+i)==bool(x.aux));
+        for (auto [start, count]:p->uniforms) {
+            ARMGT_CHECK(start+count<=Input::draw-Input::common);
+            for (U i=0;i<count;++i) ARMGT_CHECK(!p->Descriptor(start+i));
+        }
+        for (auto& word:hs) if (word) {
+            word^=1;
+            ARMGT_CHECK(!CommonTable::For(x.cfg,hs));
+            word^=1;
+        }
+    }
+    {
+        std::array<U,1229> hs{};
+        hs[4] = 0xc0880310;
+        using Mesh = armgt::direct::IndexedMesh;
+        ARMGT_CHECK(Mesh::LocalZW(0x11a09,hs) && !Mesh::TailTangent(0x11a09,hs));
+        ARMGT_CHECK(!Mesh::LocalZW(0x11e08,hs) && !Mesh::LocalZW(0x11a09,{}));
+        hs[4] = 0xc0880314;
+        ARMGT_CHECK(!Mesh::LocalZW(0x11a09,hs));
+    }
+    // Same slot count, but different V# and scalar roots. Accept only
+    // complete observed tables, not arbitrary in-bounds permutations.
+    struct Case { U cfg,n,weights,pyramid,frame,surface,scale,flags; };
+    constexpr Case cases[]={
+        {0x1100d,1223,340,284,364,412,435,445},
+        {0x1100d,1223,344,288,376,424,447,457},
+        {0x1120d,1223,332,284,360,408,431,440},
+        {0x1140c,1223,344,288,376,424,447,457},
+        {0x1140c,1229,332,284,360,408,431,440},
+        {0x1140c,1229,336,288,368,416,439,448},
+        {0x1160b,1229,332,284,360,408,431,440},
+        {0x8021120d,1229,340,284,368,416,439,449},
+        {0xbe81130d,1229,344,284,372,420,443,453},
+        {0x8021140c,1229,332,284,360,408,431,440},
+        {0x11a09,1229,336,288,368,416,439,448},
+        {0x11c09,1223,332,284,360,408,431,440},
+        {0x11e08,1229,332,284,360,408,431,440},
+        {0x1100d,1223,312,264,340,388,411,420},
+        {0x1120d,1223,340,284,368,416,439,449},
+        {0x1120d,1229,332,284,356,404,427,436},
+        {0x1120d,1229,332,284,360,408,431,440},
+        {0x1120d,1229,332,284,360,408,431,441},
+        {0x1120d,1229,332,284,364,412,435,446},
+        {0x1120d,1229,340,284,368,416,439,449},
+        {0x1130d,1229,344,284,372,420,443,453},
+        {0x1140c,1223,340,284,368,416,439,449},
+        {0x1140c,1229,340,284,368,416,439,449},
+        {0xbf31140c,1229,344,288,376,424,447,457},
+        {0xc001140c,1229,340,284,368,416,439,451},
+        {0x1160b,1223,332,284,360,408,431,440}
+    };
+    for (auto c:cases) {
+        const auto src=fixture(false);
+        std::vector<U> hs(src.begin(),src.end()); hs.resize(c.n);
+        hs[16]=c.surface+2; hs[18]=c.surface;
+        hs[23]=c.pyramid; hs[25]=c.frame; hs[28]=c.weights; hs[38]=c.flags;
+        hs[908]=hs[909]=0;
+        hs[c.n-315]=0xc04000ff; hs[c.n-314]=c.scale;
+        auto p=CommonTable::For(c.cfg,hs);
+        ARMGT_CHECK(p && p->weights==c.weights && p->matrices==212 && p->pyramid==c.pyramid);
+        ARMGT_CHECK(p->Uniform(c.scale+1) && p->Uniform(c.surface+2) && p->Uniform(c.flags));
+        for (auto [start,count]:p->uniforms)
+            ARMGT_CHECK(start+count<=Input::draw-Input::common);
+        if (c.cfg==0xbf31140c || c.cfg==0xc001140c)
+            ARMGT_CHECK(!CommonTable::For(c.cfg,{}) && !CommonTable::For(0x1140c,hs));
+        for(auto& word:hs) if(word) {
+            // These two observed flag slots differ by exactly the low bit.
+            const bool adjacent=&word==&hs[38] && c.cfg==0x1120d && c.n==1229 && (c.flags&~1u)==440;
+            word^=1;
+            auto other=CommonTable::For(c.cfg,hs);
+            ARMGT_CHECK(bool(other)==adjacent);
+            if (other) ARMGT_CHECK(other->Uniform(word) && !other->Uniform(c.flags));
+            word^=1;
+            word^=2;
+            ARMGT_CHECK(!CommonTable::For(c.cfg,hs));
+            word^=2;
+        }
+    }
+    for (auto cfg : {Layout::config,0x1100du,0x1120du,0x1130du,0x1140cu,0x4001140cu,0x1160au,0x11809u}) {
+        auto p=cfg==0x1100d ? CommonTable::For(cfg,fixture(false)) : CommonTable::For(cfg,{});
+        ARMGT_CHECK(p);
+        U descriptors=0;
+        for (U i=0; i<Input::draw-Input::common; ++i) {
+            if (!p->Descriptor(i)) continue;
+            ARMGT_CHECK(!p->Uniform(i));
+            ++descriptors;
+        }
+        ARMGT_CHECK(descriptors==20);
+        for (auto [start,n] : p->uniforms)
+            ARMGT_CHECK(start+n<=Input::draw-Input::common);
+    }
+}
+
+void IndexedMeshInputs() {
+    using namespace armgt::metal::surface;
+    Input data;
+    for (U config : {0x1100du,0x1120du,0x1130du,0x1140au,0x1140cu,0x4001140cu,0x1160au,0x1160bu,0x11809u}) {
+        const auto mesh = Mesh::Find(config).value();
+        ARMGT_CHECK(!data.Plan(32,4,1,2,config));
+        ARMGT_CHECK(!data.Plan(32,4,1,2,config,65537));
+        ARMGT_CHECK(data.Plan(32,4,1,2,config,3));
+        auto& d=data.words;
+        ARMGT_CHECK(d[Input::Attributes] - d[Input::Positions] == 32 * (mesh.local_stride / 4));
+        ARMGT_CHECK(d[Input::Ranges] - d[Input::Attributes] == 3 * Input::mesh_attribute_words);
+        d[d[Input::Ranges]] = d[d[Input::Ranges]+1] = 1u << 16;
+        d[d[Input::Weights]+18] = mesh.points - 1;
+        d.back() = 31;
+        ARMGT_CHECK(data.Valid(config) && !data.Valid() && !data.Valid(config ^ 1));
+        for (U field : {U(Input::Positions), U(Input::Attributes), U(Input::Ranges),
+                        U(Input::Weights), U(Input::Matrices), U(Input::Indices),
+                        U(Input::AttributeCount), U(Input::VertexCount), U(Input::PatchCount),
+                        d[Input::Weights]+18, d[Input::Ranges]+1, U(d.size()-1)}) {
+            ++d[field];
+            ARMGT_CHECK(!data.Valid(config));
+            --d[field];
+        }
+        ARMGT_CHECK(data.Valid(config));
+        ARMGT_CHECK(!MeshLocal(mesh, {}, {}, {}));
+        U pc=0;
+        ARMGT_CHECK(MeshHull(mesh).Build({}, {}, pc).empty());
+    }
+    // A fifth column is present only on the matching hull. Do not reuse a
+    // packed attribute buffer when alternating variants on the same draw.
+    for (U cfg : {0x1120au,0x1140au,0x11809u}) {
+        std::vector<U> hs(cfg==0x11809 ? 1270 : 1257);
+        hs[4]=0xc0880314;
+        hs[13]=cfg==0x11809 ? 0xd2900015 : 0xd2900017;
+        ARMGT_CHECK(data.Plan(32,4,1,2,cfg,3,hs));
+        auto& d=data.words;
+        ARMGT_CHECK(d[Input::Ranges]-d[Input::Attributes]==18);
+        d[d[Input::Ranges]]=d[d[Input::Ranges]+1]=1u<<16;
+        d.back()=31;
+        ARMGT_CHECK(data.Valid(cfg,hs) && !data.Valid(cfg));
+        hs[13]^=1;
+        ARMGT_CHECK(!data.Valid(cfg,hs) && !data.Plan(32,4,1,2,cfg,3,hs));
+        hs[13]^=1;
+        ARMGT_CHECK(data.Valid(cfg,hs));
+        --d[Input::Ranges];
+        ARMGT_CHECK(!data.Valid(cfg,hs));
+        if (cfg!=0x1120a) {
+            ARMGT_CHECK(data.Plan(32,4,1,2,cfg,3));
+            d[d[Input::Ranges]]=d[d[Input::Ranges]+1]=1u<<16;
+            ARMGT_CHECK(d[Input::Ranges]-d[Input::Attributes]==15 && data.Valid(cfg) && !data.Valid(cfg,hs));
+        }
+    }
+}
+
+void IndexedDepthSampler() {
+    using armgt::metal::surface::DepthSampler;
+    const std::array setters{Sop1(3,32,255), 0x8036u, Sop1(3,35,128), Sop2(36,33,140,140), Sop2(30,34,133,152)};
+    const auto prove = [](const auto& code, DepthSampler& sampler) {
+        for (U pc=0; pc<code.size();) {
+            auto op=direct::Decode(code,pc);
+            ARMGT_CHECK(op);
+            sampler.Observe(*op);
+            pc+=op->words;
+        }
+    };
+    for (U tex : {48u,56u}) {
+        const std::array image{0xf0904100u, 8u<<21 | (tex/4)<<16 | 4u<<8 | 4u};
+        auto tap = direct::Decode(image, 0);
+        ARMGT_CHECK(tap);
+        DepthSampler state;
+        prove(setters, state);
+        ARMGT_CHECK(state.Consume(*tap, tex));
+        ARMGT_CHECK(!state.Consume(*tap, tex));
+        prove(setters, state);
+        ARMGT_CHECK(!state.Consume(*tap, tex == 48 ? 56 : 48));
+        for (U reg=32; reg<=35; ++reg) {
+            prove(setters, state);
+            prove(std::array{Sop1(3,reg,129)}, state);
+            ARMGT_CHECK(!state.Consume(*tap, tex));
+        }
+        for (U idx=1; idx<setters.size(); ++idx) {
+            auto other=setters;
+            other[idx]^=1;
+            prove(other, state);
+            ARMGT_CHECK(!state.Consume(*tap, tex));
+        }
+        for (U flag : {1u,1u<<14,1u<<25}) {
+            auto other=image;
+            other[0]^=flag;
+            auto op=direct::Decode(other,0);
+            prove(setters, state);
+            ARMGT_CHECK(!op || !state.Consume(*op, tex));
+        }
+    }
+}
+
+void IndexedSurface() {
+    using namespace armgt::metal::surface;
+    Input data;
+    ARMGT_CHECK(!data.Plan(1,1,1,0) && !data.Plan(65537,1,1,1) && !data.Plan(26,~0u,2,2));
+    ARMGT_CHECK(data.Plan(26,12,2,2));
+    auto& d = data.words;
+    ARMGT_CHECK(!data.Valid()); // zero-length neighborhood would underflow the guest loop
+    const auto ranges = d[Input::Ranges], weights = d[Input::Weights], indices = d[Input::Indices];
+    d[ranges] = 1u << 16;
+    d[ranges+1] = (2u << 16) | 4u;
+    d[weights+11*6] = 17;
+    d[indices+35] = 25;
+    ARMGT_CHECK(data.Valid());
+    ++d[weights+11*6];
+    ARMGT_CHECK(!data.Valid()); // an adjacent patch is not part of this LS gather
+    --d[weights+11*6];
+    ++d[indices+35];
+    ARMGT_CHECK(!data.Valid());
+    --d[indices+35];
+    ++d[ranges+1];
+    ARMGT_CHECK(!data.Valid());
+    --d[ranges+1];
+    ARMGT_CHECK(data.Valid());
+    Input shared;
+    std::vector<U> slab(d.size()+8,~0u);
+    ARMGT_CHECK(!shared.Plan(26,12,2,2,Layout::config,0,{},[&](auto n) { return std::span(slab).first(n-1); }));
+    ARMGT_CHECK(shared.Plan(26,12,2,2,Layout::config,0,{},[&](auto n) { return std::span(slab).subspan(4,n); }));
+    ARMGT_CHECK(shared.owned.empty() && shared.words.data()==slab.data()+4 && shared.words.back()==0);
+    ARMGT_CHECK(slab[3]==~0u && slab[4+d.size()]==~0u);
+    std::ranges::copy(d,shared.words.begin());
+    ARMGT_CHECK(shared.Valid());
+    d = d.first(d.size()-1);
+    ARMGT_CHECK(!data.Valid());
+
+    std::array ls{Sop1(3,107,255),9u,Sop1(33,0,0),0x34020284u,Move(7,256),
+                  Sop2(36,124,129,144),0xd9380100u,0x00060401u,End};
+    std::array fetch{0xc0820300u, Wait | 127u, 0xe0082000u, 0x80010400u, Wait, Sop1(32,0,0)};
+    const std::array controls{0x2006f3acu};
+    ARMGT_CHECK(IndexedLocal(ls,fetch,controls));
+    fetch[3] ^= 1;
+    ARMGT_CHECK(!IndexedLocal(ls,fetch,controls));
+    fetch[3] ^= 1;
+    ls[4] = Move(7,257);
+    ARMGT_CHECK(!IndexedLocal(ls,fetch,controls));
+    U pc{};
+    ARMGT_CHECK(Hull{}.Build(ls,pc).empty());
 }
 
 void RootCopy() {
@@ -1072,6 +1509,71 @@ void RootCopy() {
     table[4] = 0x60000;
     readable = false;
     ARMGT_CHECK(!Compile(d, shader, read).result && !bind());
+}
+
+void StructuredRecords() {
+    record_test::Fixture f;
+    auto& d=f.dispatch;
+    auto& table=f.table;
+    auto& aux=f.aux;
+    auto& readable=f.readable;
+    const auto& shader=f.guest;
+    const MetalShaderInputReader read = [&](auto a,auto b) { return f.Read(a,b); };
+    Compile c(d, shader, read, true);
+    ARMGT_CHECK(c.result && !c.overwrite && !c.result->store_coverage);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto& stage = c.result->stage;
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, c.msl.resources, c.error);
+    };
+    const auto matches = [&] { return stage.program.matches_specialization(memory, Program(d)); };
+    ARMGT_CHECK(matches());
+    aux[21] += 128;
+    table[4] += 256;
+    const auto in = bind();
+    ARMGT_CHECK(in && in->guest_buffers.size() == 3 && matches());
+    ARMGT_CHECK(in->guest_buffers[0].address == table[0] && in->guest_buffers[0].byte_size == 768);
+    ARMGT_CHECK(in->guest_buffers[1].address == aux[21] && in->guest_buffers[1].byte_size == 512);
+    ARMGT_CHECK(in->guest_buffers[2].address == table[4] && in->guest_buffers[2].byte_size == 1280);
+    ARMGT_CHECK(!in->guest_buffer_writable[0] && !in->guest_buffer_writable[1] && in->guest_buffer_writable[2]);
+    const auto invalid = [&](U& word, U value) {
+        const auto old = word;
+        word = value;
+        ARMGT_CHECK(!matches() && !bind() && !Compile(d, shader, read, true).result);
+        word = old;
+    };
+    invalid(table[1], 8u << 16);    // load crosses the end of one record
+    invalid(table[5], 16u << 16);   // final store would cross a record
+    invalid(aux[22], 0);
+    // The aligned SGPR tuple can originate at an odd word of the SMRD
+    // table. Its V# padding still isn't part of the address.
+    aux[22] |= 0xa500u;
+    ARMGT_CHECK(matches() && Compile(d, shader, read, true).result && !Compile(d, shader, read, false).result);
+    const auto padded = bind();
+    ARMGT_CHECK(padded && padded->guest_buffers[1].address == aux[21] && padded->guest_buffers[1].byte_size == 512);
+    invalid(table[4], aux[21]); // padding cannot hide an alias
+    aux[22] = 8u << 16;
+    invalid(aux[22], (8u << 16) | (1u << 31));
+    invalid(table[4], aux[21]);
+    invalid(table[4], d.user_data[0] + 84);
+    invalid(table[4], d.user_data[2] + 16);
+    invalid(d.user_data[1], 0x100);
+    invalid(d.user_data[3], 0x100);
+    aux[22] = 12u << 16; // valid new layout, not the cached specialization
+    ARMGT_CHECK(!matches() && !bind() && Compile(d, shader, read, true).result);
+    aux[22] = 8u << 16;
+    readable = false;
+    ARMGT_CHECK(!matches() && !bind() && !Compile(d, shader, read, true).result);
+    readable = true;
+    for (auto [pc, value] : std::array<std::pair<U, U>, 6>{{
+        {1, Load(2, 12, 0, 29)}, {3, Buffer(13) | 2u}, {3, Buffer(13, 1)},
+        {4, Args(4, 255, 0)}, {10, Buffer(30) | 8u}, {11, Args(8, 253, 0)}}}) {
+        auto bad = shader;
+        bad.code[pc] = value;
+        ARMGT_CHECK(!Compile(d, bad, read, true).result);
+    }
+    ARMGT_CHECK(matches() && bind());
 }
 
 void ClearTexture() {
@@ -1286,6 +1788,40 @@ void FilterViews() {
     ARMGT_CHECK(!Compile(d, s, read).result);
     auto kernel = compile();
     ARMGT_CHECK(kernel.result);
+    ARMGT_CHECK(!kernel.overwrite); // repeated local IDs do not cover the grid
+    {
+        // Four stores at 2*globalID + {0,1}², then one at globalID.
+        auto grid = d;
+        grid.group_count = {8, 8, 1};
+        auto tiled = s;
+        tiled.code.resize(7);
+        tiled.code.insert(tiled.code.begin(), {
+            Sop2(30, 106, 2, 132), 0xd2860010, 0x01a90500,
+            Sop2(30, 106, 3, 132), 0xd2860011, 0x01a90501});
+        tiled.code.insert(tiled.code.end(), {
+            cvt(2, 0), cvt(3, 1), Wait, 0xf09c0f00u, 0xc40402u, Wait,
+            0xf0200f00u, 0x410u,
+            0x44242081u, Move(19, 273), 0xf0200f00u, 0x412u,
+            Move(20, 272), 0x442a2281u, 0xf0200f00u, 0x414u,
+            Move(19, 277), 0xf0200f00u, 0x412u,
+            0x2c2c2081u, 0x2c2e2281u, 0xf0200f00u, 0x20416u, End});
+        const auto proof = [&] { return Compile(grid, tiled, read, false, {.filtered_mips = true}).overwrite; };
+        auto result = proof();
+        ARMGT_CHECK(result && result->coverage.descriptor_binding == 16 && result->additional.size() == 1);
+        const auto& small = result->additional.front().second;
+        ARMGT_CHECK(small.descriptor_binding == 18 && small.Covers(grid, {64, 64, 1}, {}, {}));
+        ARMGT_CHECK(result->coverage.Covers(grid, {128, 128, 1}, {}, {}));
+        ARMGT_CHECK(!result->coverage.Covers(grid, {128, 129, 1}, {}, {}));
+        ARMGT_CHECK(!small.Covers(grid, {65, 64, 1}, {}, {}));
+        tiled.code[tiled.code.size() - 4] ^= 3; // shift Y by two, not one
+        result = proof();
+        ARMGT_CHECK(result && result->additional.empty());
+        tiled.code[0] = Sop2(30, 106, 3, 132); // duplicate Y for X
+        ARMGT_CHECK(!proof());
+        tiled.code[0] = Sop2(30, 106, 2, 132);
+        tiled.code[tiled.code.size() - 8] = Move(19, 273); // omit the odd/odd quadrant
+        ARMGT_CHECK(!proof());
+    }
     const auto& stage = kernel.result->stage;
     ARMGT_CHECK(stage.srt && stage.srt->dword_count == 64 && stage.images.size() == 3);
     GuestMemoryMap map;
@@ -1660,6 +2196,236 @@ void ColorTransform() {
     ARMGT_CHECK(compile() && proof);
 }
 
+void RowReduce() {
+    rows_test::Fixture f;
+    const auto read=[&](auto a,auto b){return f.Read(a,b);};
+    MetalTessellationMslStage msl{};
+    std::string error;
+    std::optional<MetalDirectComputeOverwrite> proof;
+    auto compile=[&](bool enable=true) {
+        return CompileMetalDirectCompute(f.dispatch,f.guest,msl,error,read,false,{.wave_reduction=enable},&proof);
+    };
+    ARMGT_CHECK(!compile(false) && !proof);
+    auto program=compile();
+    ARMGT_CHECK(program && proof && program->stage.images.size()==2);
+    const auto& stage=program->stage;
+    const auto resources=msl.resources;
+    auto graphics=Program(f.dispatch);
+    GuestMemoryMap map;
+    MetalShaderInputMemory mem{map,read};
+    const auto bind=[&]{return PrepareMetalShaderStageInputs(mem,graphics,stage,{},resources,error);};
+    auto in=bind();
+    ARMGT_CHECK(in && in->textures.size()==2 && stage.program.matches_specialization(mem,graphics));
+    ARMGT_CHECK(in->textures[0].mips[0].width==16 && in->textures[1].mips[0].width==480);
+    ARMGT_CHECK(in->flat_words[31]==15 && proof->coverage.Covers(f.dispatch,{16,16,1},in->flat_words,in->aux));
+    ARMGT_CHECK(proof->matches_grid && proof->matches_grid(f.dispatch));
+    auto changed=f.dispatch;
+    ++changed.group_count[0];
+    ARMGT_CHECK(!proof->matches_grid(changed));
+    changed=f.dispatch;
+    ++changed.group_start[1];
+    ARMGT_CHECK(!proof->matches_grid(changed));
+    changed=f.dispatch;
+    changed.indirect_args_address=0xb000;
+    ARMGT_CHECK(!proof->matches_grid(changed));
+    auto small=f.dispatch;
+    --small.group_count[1];
+    ARMGT_CHECK(!proof->coverage.Covers(small,{16,16,1},in->flat_words,in->aux));
+    f.blocked=true;
+    ARMGT_CHECK(!bind() && !stage.program.matches_specialization(mem,graphics));
+    f.blocked=false;
+    for (float value : {0.f,1.f,2.f,29.f,29.5f,31.f,64.f,65536.f,-1.f}) {
+        f.scale[0]=std::bit_cast<U>(value);
+        ARMGT_CHECK(!compile() && !proof && !bind() && !stage.program.matches_specialization(mem,graphics));
+    }
+    f.scale[0]=std::bit_cast<U>(30.f);
+    auto dst=f.root[0];
+    f.root[0]=f.dispatch.user_data[0];
+    ARMGT_CHECK(!compile() && !bind());
+    f.root[0]=dst;
+    for (U i : {1u,2u,3u,5u,6u,7u,8u,9u,10u,11u,12u}) {
+        f.dispatch.user_data[i]^=(i==1 ? 0x100000u : 1u);
+        ARMGT_CHECK(!compile() && !proof);
+        f.dispatch.user_data[i]^=(i==1 ? 0x100000u : 1u);
+    }
+    for (U i=2;i<f.guest.code.size();++i) {
+        f.guest.code[i]^=1;
+        ARMGT_CHECK(!compile() && !proof);
+        f.guest.code[i]^=1;
+    }
+    ARMGT_CHECK(compile() && proof);
+}
+
+void WeightedImages(weighted_test::Shape shape, bool resized) {
+    weighted_test::Fixture f(shape,resized);
+    const auto read=[&](auto a,auto b){return f.Read(a,b);};
+    MetalTessellationMslStage msl{};
+    std::string error;
+    std::optional<MetalDirectComputeOverwrite> proof;
+    auto compile=[&](bool enable=true) {
+        return CompileMetalDirectCompute(f.dispatch,f.guest,msl,error,read,false,{.sky=enable},&proof);
+    };
+    ARMGT_CHECK(!compile(false) && !proof);
+    auto program=compile();
+    ARMGT_CHECK(program && proof && program->stage.images.size()==3);
+    const auto& stage=program->stage;
+    const auto resources=msl.resources;
+    auto graphics=Program(f.dispatch);
+    GuestMemoryMap map;
+    MetalShaderInputMemory mem{map,read};
+    const auto bind=[&]{return PrepareMetalShaderStageInputs(mem,graphics,stage,{},resources,error);};
+    auto in=bind();
+    ARMGT_CHECK(in && in->textures.size()==3 && stage.program.matches_specialization(mem,graphics));
+    ARMGT_CHECK(in->textures[0].mips[0].width==f.w && in->textures[1].mips[0].width==f.iw);
+    ARMGT_CHECK(proof->coverage.Covers(f.dispatch,{f.w,f.h,f.d},in->flat_words,in->aux));
+    auto small=f.dispatch;
+    --small.group_count[0];
+    ARMGT_CHECK(!proof->coverage.Covers(small,{f.w,f.h,f.d},in->flat_words,in->aux));
+    f.words[20]=std::bit_cast<U>(.5f);
+    ARMGT_CHECK(bind() && stage.program.matches_specialization(mem,graphics));
+    f.words[21]=0;
+    ARMGT_CHECK(!bind() && !stage.program.matches_specialization(mem,graphics));
+    program=compile();
+    ARMGT_CHECK(program && program->stage.images.size()==2);
+    f.words[21]=std::bit_cast<U>(.75f);
+    f.blocked=0x30020;
+    ARMGT_CHECK(!compile());
+    f.blocked=0;
+    const auto dst=f.out;
+    f.out[0]=f.in[0];
+    ARMGT_CHECK(!compile());
+    f.out=dst;
+    f.words[1]=std::bit_cast<U>(float(f.w+1));
+    ARMGT_CHECK(!compile());
+    f.words[1]=std::bit_cast<U>(float(f.w));
+    for (U i=2;i<f.guest.code.size();++i) {
+        f.guest.code[i]^=1;
+        ARMGT_CHECK(!compile() && !proof);
+        f.guest.code[i]^=1;
+    }
+    ARMGT_CHECK(compile());
+}
+
+void VolumeScatter(bool half) {
+    scatter_test::Fixture f(half);
+    const auto read = [&](auto a, auto b) { return f.Read(a, b); };
+    MetalTessellationMslStage msl{};
+    std::string error;
+    std::optional<MetalDirectComputeOverwrite> proof;
+    const auto compile = [&](bool enable = true) {
+        return CompileMetalDirectCompute(f.dispatch, f.guest, msl, error, read, false, {.volume_light = enable}, &proof);
+    };
+    ARMGT_CHECK(!compile(false) && !proof);
+    const auto result = compile();
+    ARMGT_CHECK(result && error.empty() && !result->store_coverage);
+    const auto& stage = result->stage;
+    ARMGT_CHECK(stage.program.spirv.empty() && !stage.bind_shadgt_aux_data && stage.images.size() == 6);
+    GuestMemoryMap map;
+    MetalShaderInputMemory mem{map, read};
+    const auto program = Program(f.dispatch);
+    const auto resources = msl.resources;
+    const auto bind = [&] { return PrepareMetalShaderStageInputs(mem, program, stage, {}, resources, error); };
+    const auto inputs = bind();
+    ARMGT_CHECK(inputs && inputs->textures.size() == 6 && stage.program.matches_specialization(mem, program));
+    ARMGT_CHECK(proof && proof->additional.size() == 1);
+    const std::array<U,3> extent{f.words[100], f.words[101], f.words[102]};
+    for (U j=0; j<6; ++j) {
+        const auto& t = inputs->textures[j];
+        ARMGT_CHECK(stage.images[j].writable == (j < 2));
+        ARMGT_CHECK(t.address == std::uint64_t(j<2 ? f.out[8*j] : f.in[8*(j-1)]) << 8);
+        if (j<2) {
+            ARMGT_CHECK(t.type == MetalGuestTextureType::Texture3D && t.repack_11_11_10);
+            const auto& check = j ? proof->additional.front().second : proof->coverage;
+            ARMGT_CHECK(check.descriptor_binding == 16+j && check.dimensions == 3);
+            ARMGT_CHECK(check.Covers(f.dispatch, extent, inputs->flat_words, inputs->aux));
+            for (U axis=0; axis<3; ++axis) {
+                auto d=f.dispatch;
+                --d.group_count[axis];
+                ARMGT_CHECK(!check.Covers(d, extent, inputs->flat_words, inputs->aux));
+                auto flat=inputs->flat_words;
+                --flat[116+axis];
+                ARMGT_CHECK(!check.Covers(f.dispatch,extent,flat,inputs->aux));
+            }
+        } else if (j<4) {
+            ARMGT_CHECK(t.type == MetalGuestTextureType::Texture2DArray && t.layers == 6 && t.mips.size() == 2);
+        } else ARMGT_CHECK(t.type == MetalGuestTextureType::Texture2D && t.mips.size() == 1);
+    }
+    for (U pc : {0,2,3,4,5,6,7,8,10,11,13,14,15,16,18,19,20,21,22,25,32,34,37,42,43,131,225,
+                 233,234,238,249,260,265,302,304,305,306,315,316,324,326,328,329,338,339,348,350,
+                 352,354,382,383,392,393,401,403,413,423,424,431,432,440,441,442,443,444,445,
+                 446,447,449,450,455,468,471,474,548,554,560,591,592,593,594,606,610,622,623,
+                 624,625,626,627,628,629}) {
+        f.guest.code[pc] ^= 1;
+        ARMGT_CHECK(!compile() && !proof && msl.resources.empty() && msl.shader.source.empty());
+        f.guest.code[pc] ^= 1;
+    }
+    // An omitted predicate is not the previous VCC value. A divergent
+    // condition must not guard the 64-lane vote in the ramp sample.
+    for (U pc : {122,124,217,301,421,452,467,545}) {
+        const auto original = f.guest.code;
+        f.guest.code[pc]=Move(23,128);
+        if (pc==122 || pc==124 || pc==421 || pc==452) f.guest.code[pc+1]=Move(23,128);
+        ARMGT_CHECK(!compile() && !proof);
+        f.guest.code=original;
+    }
+    for (U i : {26,453}) {
+        f.guest.code[i] ^= 0x100u;
+        ARMGT_CHECK(!compile() && !proof);
+        f.guest.code[i] ^= 0x100u;
+    }
+    for (U word : {Move(8,128),Move(9,256),Move(10,257),Move(1,285),Move(1,22)}) {
+        std::swap(word,f.guest.code[58]);
+        ARMGT_CHECK(!compile());
+        std::swap(word,f.guest.code[58]);
+    }
+    for (U axis=0; axis<3; ++axis) {
+        f.dispatch.group_start[axis] = 1;
+        ARMGT_CHECK(!compile());
+        f.dispatch.group_start[axis] = 0;
+        --f.dispatch.group_count[axis];
+        ARMGT_CHECK(!compile());
+        ++f.dispatch.group_count[axis];
+    }
+    for (U i : {1,2,3,4,5,6,7,8,9,10,11}) {
+        f.dispatch.user_data[i] ^= 0x1000;
+        ARMGT_CHECK(!compile() && !stage.program.matches_specialization(mem, Program(f.dispatch)));
+        f.dispatch.user_data[i] ^= 0x1000;
+    }
+    const auto reject = [&] {
+        ARMGT_CHECK(!stage.program.matches_specialization(mem, program) && !bind() && !compile() && !proof);
+    };
+    for (U addr : {0x20000u, 0x30000u, 0x40000u}) {
+        f.blocked=addr;
+        reject();
+        f.blocked=0;
+    }
+    const auto stale = [&](U& word,U value) {
+        std::swap(word,value);
+        reject();
+        std::swap(word,value);
+    };
+    for (U i : {100,101,102}) stale(f.words[i], f.words[i]-1);
+    for (U i : {0,8,16,24,32}) stale(f.out[8], f.in[i]);
+    for (U i : {2,3,10,11}) stale(f.out[i], f.out[i]^1);
+    stale(f.out[0],f.out[8]);
+    for (U i : {3,11,19,27,35}) stale(f.in[i],f.in[i]^1);
+    f.in[3]=0x94800000u;
+    f.words[76]=0;
+    ARMGT_CHECK(bind() && compile() && proof);
+
+    f.ShadowVolume(true);
+    ARMGT_CHECK(!stage.program.matches_specialization(mem,program) && !bind());
+    const auto active = compile();
+    ARMGT_CHECK(active && active->stage.images.size()==7);
+    ARMGT_CHECK(active->stage.images[5].format==MetalGuestTextureFormat::R8Unorm);
+    ARMGT_CHECK(active->stage.images[6].type==MetalGuestTextureType::Texture3D);
+    ARMGT_CHECK(active->stage.program.matches_specialization(mem,program));
+    stale(f.in[4],f.in[4]-1u);
+    stale(f.in[2],f.in[2]-1u);
+    stale(f.in[35],0x94800249u);
+    stale(f.out[0],f.in[0]);
+}
+
 void VolumeLight() {
     light_test::Fixture f;
     const auto read = [&](auto a, auto b) { return f.Read(a, b); };
@@ -1857,6 +2623,872 @@ void VolumeSeed() {
     reject();
     f.matrix[0] = f.dispatch.user_data[2] >> 8;
     reject();
+}
+
+void TriangleBins() {
+    auto d = Dispatch(5);
+    d.pgm_rsrc1 = 0x2c00c6;
+    d.pgm_rsrc2 = 0x8a;
+    d.user_data = {0x40000, 0, 0x80000, 0, 0x4000000};
+    d.group_count = {48, 1, 1};
+    d.workgroup_size = {64, 1, 1};
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    // Assemble both SRTs and all the buffer roles, not a saved shader.
+    w = {Sop1(3,107,255),0,Load(4,8,0,0),Load(3,24,0,16),Load(2,32,0,24),
+         Load(4,36,2,16),Wait};
+    for (U reg : {8,12,16,20,44}) w.insert(w.end(),{Buffer(30),Args(reg,1,0)});
+    for (U reg : {24,28,32,48}) w.insert(w.end(),{Buffer(50,0),Args(reg,1,0)});
+    for (U reg : {36,40}) w.insert(w.end(),{Buffer(12),Args(reg,1,0)});
+    for (U k=0; k<10; ++k) w.insert(w.end(),{0xd8020000u+4*k,0x00000100u});
+    w.resize(862,0xbf800000u);
+    w.push_back(End);
+    const auto skip=[&](U pc,U target){w[pc]=0xbf880000u | (target-pc-1);};
+    skip(725,805);
+    for (U pc : {732,742,801}) skip(pc,805);
+    for (U pc : {746,752,784}) skip(pc,799);
+    w[727] = Sop1(3,26,128);
+    w[735] = 0x7d000000u | (19u<<9) | 26u | (1u<<17);
+    w[743] = Sop1(3,27,128);
+    w[747] = 0x7d000000u | (18u<<9) | 27u | (1u<<17);
+    w[796] = Sop2(2,27,27,192);
+    w[798] = 0xbf820000u | U(std::uint16_t(744-799));
+    w[803] = Sop2(2,26,26,192);
+    w[804] = 0xbf820000u | U(std::uint16_t(730-805));
+    std::array<U,32> screen{0x1000000,48<<16,10000,0x18027204, 0x2000000,16<<16,1000,0x18027204,
+                            0x3000000,16<<16,10000,0x18027204, 0x4000000,16<<16,40000,0x18027204,
+                            0x5000000,0,16,0x1800c004, 0x6000000,0,16,0x1800c004,
+                            0x7000000,0,16,0x1800c004, 512,256,1,60};
+    std::array<U,35> mesh{};
+    constexpr U bins[] = {0x8000000,4<<16,4565,0x20027204, 0x9000000,12<<16,2544,0x20027204,
+                           0xa000000,16<<16,900,0x18027204, 0xb000000,0,16,0x1800c004, 3043,0,1};
+    std::copy_n(bins,std::size(bins),mesh.begin()+16);
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        if (address==0x40000 && bytes.size()==sizeof(screen)) std::memcpy(bytes.data(),screen.data(),bytes.size());
+        else if (address==0x80000 && bytes.size()==sizeof(mesh)) std::memcpy(bytes.data(),mesh.data(),bytes.size());
+        else return false;
+        return true;
+    };
+    const auto compile = [&]{return Compile(d,shader,read,true,{.visibility_batches=true});};
+    auto k=compile();
+    ARMGT_CHECK(k.result && !k.overwrite);
+    const auto& stage=k.result->stage;
+    ARMGT_CHECK(stage.buffers.size()==12 && !stage.buffers[7].writable && !stage.buffers[8].writable &&
+                stage.buffers[9].writable && stage.buffers[10].writable &&
+                stage.buffers[11].kind==MetalVerifiedShaderBuffer::Kind::GdsBuffer);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map,read};
+    const auto bind = [&]{
+        return PrepareMetalShaderStageInputs(memory,Program(d),stage,{},k.msl.resources,k.error);
+    };
+    auto b=bind();
+    ARMGT_CHECK(b && b->guest_buffers.size()==11 && b->guest_buffers[7].byte_size==4*4565);
+    for (U pc : {727,735,743,747,796,798,803,804}) {
+        ++w[pc];
+        ARMGT_CHECK(!compile().result);
+        --w[pc];
+    }
+    const auto reject = [&](U& word,U bad){
+        U old=word; word=bad;
+        ARMGT_CHECK(!compile().result && !bind());
+        word=old;
+    };
+    reject(screen[31],16380);
+    reject(mesh[18],4564);
+    reject(mesh[16],screen[0]);
+    reject(screen[24],d.user_data[2]);
+    reject(mesh[25],8<<16);
+    ARMGT_CHECK(compile().result && bind());
+    d.indirect_args_address=0x4000;
+    ARMGT_CHECK(!compile().result);
+
+    // Build a separate indirect kernel which consumes that clipped list.
+    // The loop tail is physically after the bin stores and branches back
+    // to the plane comparison, before the first bin recurrence.
+    d.pgm_rsrc1=0x2c00c5;
+    d.pgm_rsrc2=0x808a;
+    d.group_count={};
+    d.workgroup_size={32,1,1};
+    d.indirect_args_address=0xb000000;
+    std::array<U,4> clipped{mesh[24],4<<16,3600,0x20027204};
+    const MetalShaderInputReader readClip=[&](std::uint64_t address, std::span<std::byte> bytes){
+        if (address==0x80000 && bytes.size()==sizeof(clipped)) {
+            std::memcpy(bytes.data(),clipped.data(),bytes.size());
+            return true;
+        }
+        return read(address,bytes);
+    };
+    w={Sop1(3,107,255),0,0xb605012c,0xbf8502aa,Load(2,36,2,0),Wait,Buffer(12),Args(36,1,0),
+       0xd8340000,0x00000102};
+    w.resize(26,0xbf800000u);
+    w.insert(w.end(),{Sop1(3,19,128),Sop1(3,5,160),Sop1(3,18,128),Sop1(3,20,131),0xbf0a8513u,
+                       0xbf8501d7u,Load(4,8,0,0),Load(3,24,0,16),Load(2,32,0,24),Wait});
+    for (U reg : {8,12,16,20}) w.insert(w.end(),{Buffer(30),Args(reg,1,0)});
+    for (U reg : {24,28,32}) w.insert(w.end(),{Buffer(50,0),Args(reg,1,0)});
+    for (U i=0; i<6; ++i) w.insert(w.end(),{0xd8020000u+4*i,0x00000100u});
+    w.resize(686,0xbf800000u);
+    w.push_back(End);
+    skip(383,463);
+    for (U pc : {390,400,459}) skip(pc,463);
+    for (U pc : {404,410,416}) skip(pc,457);
+    w[385]=Sop1(3,5,128);
+    w[393]=Compare(129,5,17);
+    w[401]=Sop1(3,23,128);
+    w[405]=Compare(129,23,16);
+    w[454]=Sop2(2,23,23,192);
+    w[456]=0xbf820000u | U(std::uint16_t(402-457));
+    w[461]=Sop2(2,5,5,192);
+    w[462]=0xbf820000u | U(std::uint16_t(388-463));
+    w[502]=0xbf8200b7u;
+    for (U j=0;j<18;j++) {
+        w[504+2*j]=0xd8d80000u;
+        w[505+2*j]=0x01000002u;
+    }
+    for (U j=0;j<3;j++) {
+        w[546+2*j]=0xd8340000u;
+        w[547+2*j]=0x00000102u;
+    }
+    w[590]=0xbf010e80u;
+    w[591]=0xbf84005eu;
+    w[683]=Sop2(2,19,19,129);
+    w[685]=0xbf82fd70u;
+    const auto compileClip=[&]{return Compile(d,shader,readClip,true,{.visibility_batches=true});};
+    auto clip=compileClip();
+    ARMGT_CHECK(clip.result && !clip.overwrite && clip.result->stage.buffers.size()==9 &&
+                !clip.result->stage.buffers[7].writable);
+    const auto bindClip=[&] {
+        return PrepareMetalShaderStageInputs({map,readClip},Program(d),clip.result->stage,{},
+                                             clip.msl.resources,clip.error);
+    };
+    ARMGT_CHECK(bindClip());
+    for (U pc : {2,26,30,31,385,393,401,405,454,456,461,462,502,591,683,685}) {
+        ++w[pc];
+        ARMGT_CHECK(!compileClip().result);
+        --w[pc];
+    }
+    clipped[2]--;
+    ARMGT_CHECK(!bindClip() && !compileClip().result);
+    clipped[2]++;
+    clipped[0]=screen[0];
+    ARMGT_CHECK(!bindClip() && !compileClip().result);
+}
+
+void RasterBins() {
+    // Three independent fixtures, no captured game shader or addresses.
+    // The 8x8 wave reads a queue record and the coefficients it references.
+    for (unsigned level=0; level<3; ++level) {
+        const bool mid = level==1, fine = level==2;
+        const U capacity[] = {1000, 10000, 40000};
+        const U lengths[] = {351, 434, 126};
+        const U rsrc[] = {0x2c0105, 0x2c0106, 0x2c0082};
+        auto d = Dispatch(3);
+        d.pgm_rsrc1=rsrc[level];
+        d.pgm_rsrc2=0x886;
+        d.user_data={0x40000, 0, 0};
+        d.group_count={};
+        d.workgroup_size={8,8,1};
+        d.indirect_args_address=0x6000000;
+        std::vector<U> words;
+        const auto add = [&](U stride, U count, U type) {
+            const U base = (U(words.size()/4)+1)*0x1000000;
+            words.insert(words.end(), {base, stride << 16, count, type});
+        };
+        add(16, capacity[level], 0x20027204);
+        if (mid || fine) add(4, fine ? 218880 : 2048, 0x18027204);
+        if (fine) add(4, 2048, 0x20027204);
+        add(48, 10000, 0x20027204);
+        if (!fine) {
+            add(0, 16, 0x1800c004);
+            add(16, capacity[level+1], 0x18027204);
+        }
+        words.insert(words.end(), {fine ? 512u:64u, fine ? 60u:32u, fine ? 0u:60u});
+        MetalGuestShader shader{};
+        auto& w=shader.code;
+        w={Sop1(3,107,255), 0, 0xb6030000u | capacity[level], 0xbf850000u | (lengths[level]-5),
+           Load(2,4,0,0), Sop2(30,3,3,132), Wait,
+           Load(10,28,4,3) & ~0x100u, Wait,
+           Sop2(39,30,30,255), 0x80008u, Sop2(27,106,28,30),
+           Load(2,8,0,4), Load(2,12,0,8), Load(2,16,0,12), Wait,
+           0xd8020020u, 0x00000100u};
+        if (mid) {
+            w.insert(w.end(),{Load(2,20,0,16), Wait,
+                0xd8da000cu, 0x02000002u, 0xd802001cu, 0x00000100u,
+                0xd8820010u, 0x04000304u,
+                Buffer(12), Args(8,1,1), Buffer(64)|0x4000u, Args(8,3,1)});
+        }
+        if (fine) {
+            w.insert(w.end(), {Load(8,24,12,3)&~0x100u, Buffer(64), Args(8,1,0)});
+        }
+        w.push_back(Load(11,40,8+4*level,3)&~0x100u);
+        if (!fine) w.insert(w.end(), {Buffer(50,0),Args(12+4*level,1,0),Buffer(30),Args(16+4*level,0,4)});
+        w.resize(lengths[level]-1, 0xbf800000u);
+        w.push_back(End);
+        const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+            if (address!=0x40000 || bytes.size()!=words.size()*4) return false;
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            return true;
+        };
+        const auto compile = [&] { return Compile(d,shader,read,true,{.visibility_batches=true}); };
+        auto result=compile();
+        ARMGT_CHECK(result.result && !result.overwrite);
+        const auto& stage=result.result->stage;
+        ARMGT_CHECK(stage.buffers.size()==words.size()/4+1 &&
+                    stage.buffers.back().kind==MetalVerifiedShaderBuffer::Kind::GdsBuffer &&
+                    !stage.buffers.front().writable && stage.buffers[1].writable==(mid || fine));
+        GuestMemoryMap map;
+        const MetalShaderInputMemory memory{map,read};
+        const auto bind = [&] {
+            return PrepareMetalShaderStageInputs(memory,Program(d),stage,{},result.msl.resources,result.error);
+        };
+        ARMGT_CHECK(bind());
+        for (U index: {2u,6u, U(words.size()-1)}) {
+            const U save=words[index];
+            words[index]=0xffff'ffffu;
+            ARMGT_CHECK(!bind() && !compile().result);
+            words[index]=save;
+        }
+        std::swap(words[0],words[4]);
+        ARMGT_CHECK(bind());
+        const U out = level == 0 ? 12 : 4;
+        const U old = std::exchange(words[out],words[0]);
+        ARMGT_CHECK(!bind() && !compile().result);
+        words[out]=old;
+        w[2]^=1;
+        ARMGT_CHECK(!compile().result);
+        w[2]^=1;
+        w[7]=Load(10,28,8,3)&~0x100u;
+        ARMGT_CHECK(!compile().result);
+        w[7]=Load(10,28,4,3)&~0x100u;
+        d.indirect_args_address=0;
+        ARMGT_CHECK(!compile().result);
+        d.indirect_args_address=0x6000000;
+        d.workgroup_size={64,1,1};
+        ARMGT_CHECK(!compile().result);
+    }
+}
+
+void RefineBounds() {
+    // Synthetic indirect wave with one uniform queue load and an
+    // integer mip-selection loop, followed by the other three roles.
+    auto d = Dispatch(3);
+    d.pgm_rsrc1 = 0x2c0081;
+    d.pgm_rsrc2 = 0x86;
+    d.user_data = {0x40000, 0, 0};
+    d.indirect_args_address = 0x6000000;
+    d.group_count = {};
+    d.workgroup_size = {64, 1, 1};
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    w = {Sop1(3, 107, 255), 0, Load(2, 4, 0, 4), Sop2(30, 3, 3, 132), Wait,
+         Load(10, 4, 4, 3) & ~0x100u, Sop1(3, 16, 128), Wait,
+         Sop2(14, 3, 4, 255), 0xffff, Sop2(32, 10, 4, 144),
+         Sop2(14, 11, 5, 255), 0xffff, Sop2(32, 12, 5, 144),
+         Sop2(32, 106, 11, 16), Sop2(32, 13, 3, 16), Sop2(3, 14, 106, 13),
+         Sop2(32, 106, 12, 16), Sop2(32, 15, 10, 16), Sop2(3, 8, 106, 15),
+         Sop2(2, 9, 16, 129), Sop2(2, 107, 8, 129), Sop2(38, 106, 14, 107),
+         Sop2(2, 106, 106, 107), 0xbf08c06a, 0xbf840002, Sop1(3, 16, 9), 0xbf82fff2,
+         Load(2, 8, 0, 0), Load(2, 12, 0, 8), Load(2, 16, 0, 12), Wait,
+         0xd8da0000u, 0x05000000u, 0xd8820018u, 0x06000100u,
+         Buffer(12), Args(8, 0, 0), Buffer(30), Args(12, 1, 0), Buffer(28), Args(16, 3, 0)};
+    w.resize(342, 0xbf800000u);
+    w.push_back(End);
+    std::array<U, 20> words{0x1000000, 4 << 16, 437760, 0x20027204,
+                            0x2000000, 16 << 16, 10000, 0x20027204,
+                            0x3000000, 16 << 16, 10000, 0x18027204,
+                            0x4000000, 4 << 16, 10000, 0x18027204, 512, 60, 10, 0};
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        if (address != 0x40000 || bytes.size() != sizeof(words)) return false;
+        std::memcpy(bytes.data(), words.data(), bytes.size());
+        return true;
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+    auto result = compile();
+    ARMGT_CHECK(result.result && !result.overwrite);
+    const auto& stage = result.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 5 && !stage.buffers[1].writable &&
+                stage.buffers[2].writable && stage.buffers[3].writable &&
+                stage.buffers[4].kind == MetalVerifiedShaderBuffer::Kind::GdsBuffer);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, result.msl.resources, result.error);
+    };
+    ARMGT_CHECK(bind());
+    for (U offset : {3, 5, 9, 13, 14, 16, 20, 21, 22, 23, 24, 25, 26, 27}) {
+        ++w[offset];
+        ARMGT_CHECK(!compile().result);
+        --w[offset];
+    }
+    words[8] = words[4];
+    ARMGT_CHECK(!compile().result && !bind());
+    words[8] = 0x3000000;
+    words[10] = 9999;
+    ARMGT_CHECK(!compile().result && !bind());
+    words[10] = 10000;
+    ARMGT_CHECK(compile().result && bind());
+    d.indirect_args_address = 0;
+    ARMGT_CHECK(!compile().result);
+}
+
+void DepthPyramid() {
+    for (bool base : {true, false}) {
+        auto d = Dispatch(2);
+        d.pgm_rsrc1 = base ? 0x2c0084 : 0x2c0042;
+        d.pgm_rsrc2 = base ? 0x8184 : 0x984;
+        d.user_data = {0x40000, 0};
+        MetalGuestShader shader{};
+        auto& w = shader.code;
+        w = {Sop1(3, 107, 255), 0, Load(base ? 3 : 2, 4, 0, 0), Wait};
+        std::vector<U> words;
+        if (base) {
+            d.group_count = {32, 16, 1};
+            d.workgroup_size = {64, 1, 1};
+            words = {0x1000000, 8 << 16, 65536, 0x20027204,
+                     0x1000000, 4 << 16, 218880, 0x18027204,
+                     131072, 163840, 172032, 174080, 174976, 207744, 215936, 217984,
+                     512, 256, 128, 64, 32};
+            w.insert(w.end(), {Buffer(13), Args(4, 1, 0), Buffer(13), Args(4, 3, 0),
+                               0xd8384000, 0x00010306, 0xd8dc0100, 0x05000002,
+                               0xd8dc4140, 0x07000002, 0xd8dc0100, 0x03000001,
+                               0xd8dc4140, 0x01000001});
+        } else {
+            d.group_count = {2, 1, 1};
+            d.workgroup_size = {8, 8, 1};
+            words = {0x1000000, 4 << 16, 218880, 0x18027204,
+                     174080, 174592, 174720, 174784, 174848, 32, 16, 16, 32, 64};
+            for (U i = 0; i < 4; ++i) w.insert(w.end(), {Buffer(12), Args(4, i, 0)});
+        }
+        for (U i = 0; i < (base ? 8 : 4); ++i)
+            w.insert(w.end(), {Buffer(28), Args(base ? 8 : 4, i, 0)});
+        w.resize(base ? 229 : 165, 0xbf800000u);
+        w.push_back(End);
+        const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+            if (address != 0x40000 || bytes.size() != words.size() * sizeof(U)) return false;
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            return true;
+        };
+        const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+        auto kernel = compile();
+        ARMGT_CHECK(kernel.result && !kernel.overwrite);
+        const auto& stage = kernel.result->stage;
+        ARMGT_CHECK(stage.buffers.size() == 1 && stage.buffers.front().writable);
+        GuestMemoryMap map;
+        const MetalShaderInputMemory memory{map, read};
+        const auto bind = [&] {
+            return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+        };
+        auto inputs = bind();
+        ARMGT_CHECK(inputs && inputs->guest_buffers.size() == 1 &&
+                    inputs->guest_buffers.front().byte_size == 218880 * 4);
+        const auto reject = [&](U index) {
+            ++words[index];
+            ARMGT_CHECK(!compile().result && !bind());
+            --words[index];
+        };
+        if (base) {
+            words[0] += 4;
+            ARMGT_CHECK(!compile().result && !bind());
+            words[0] -= 4;
+            reject(2);
+            reject(8);
+            reject(12);
+            reject(20);
+        } else {
+            reject(2);
+            reject(5);
+            reject(13);
+            words[11] = 8; // tightly packed instead of padded
+            ARMGT_CHECK(!compile().result && !bind());
+            words[11] = 16;
+            for (U i = 4; i < 9; ++i) words[i] += 43904;
+        }
+        ARMGT_CHECK(compile().result && bind());
+        d.group_count[0] += 1;
+        ARMGT_CHECK(!compile().result);
+    }
+}
+
+void ObjectBounds() {
+    // Assemble a small kernel with the seven buffer roles, one global
+    // counter read and one increment. No guest code or assets are fixtures.
+    auto d = Dispatch(3);
+    d.pgm_rsrc1 = 0x2c0105;
+    d.pgm_rsrc2 = 0x86;
+    d.user_data = {0x40000, 0, 0};
+    d.group_count = {211, 1, 1};
+    d.workgroup_size = {64, 1, 1};
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    w = {Sop1(3, 107, 255), 0, Load(4, 4, 0, 16), Load(3, 20, 0, 32), Load(2, 28, 0, 40), Wait,
+         Buffer(12), Args(4, 1, 0), Buffer(12), Args(8, 2, 0), Buffer(12), Args(12, 3, 0),
+         Buffer(12), Args(16, 4, 0), 0xd8da0000u, 0x05000000u, 0xd8820014u, 0x06000100u,
+         Buffer(28), Args(20, 1, 0), Buffer(50, 0), Args(24, 3, 0), Buffer(28), Args(28, 5, 0)};
+    w.resize(354, 0xbf800000u);
+    w.push_back(End);
+    std::array<U, 54> root{};
+    const auto put = [&](U offset, U address, U stride, U count, U control) {
+        root[offset] = address;
+        root[offset + 1] = stride << 16;
+        root[offset + 2] = count;
+        root[offset + 3] = control;
+    };
+    put(16, 0x1000000, 64, 10000, 0x20027204);
+    put(20, 0x2000000, 4, 10000, 0x20027204);
+    put(24, 0x3000000, 12, 80000, 0x20027204);
+    put(28, 0x4000000, 4, 437760, 0x20027204);
+    put(32, 0x5000000, 16, 10000, 0x18027204);
+    put(36, 0x6000000, 0, 16, 0x1800c004);
+    put(40, 0x7000000, 4, 10000, 0x18027204);
+    root[45] = 512;
+    root[46] = 256;
+    root[47] = 1685;
+    root[48] = 60;
+    const auto original = root;
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        if (address != 0x40000 || bytes.size() != sizeof(root)) return false;
+        std::memcpy(bytes.data(), root.data(), bytes.size());
+        return true;
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+    ARMGT_CHECK(!Compile(d, shader, read, true).result);
+    auto kernel = compile();
+    ARMGT_CHECK(kernel.result && !kernel.overwrite);
+    const auto& stage = kernel.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 8 && !stage.buffers[3].writable &&
+                stage.buffers[4].writable && stage.buffers[5].writable && stage.buffers[6].writable &&
+                stage.buffers[7].kind == MetalVerifiedShaderBuffer::Kind::GdsBuffer);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+    };
+    auto bound = bind();
+    ARMGT_CHECK(bound && bound->guest_buffers.size() == 7 &&
+                bound->guest_buffers[2].byte_size == 12 * 80000 &&
+                bound->guest_buffers[5].byte_size == 16);
+    const auto reject = [&](U offset, U value) {
+        root[offset] = value;
+        ARMGT_CHECK(!compile().result && !bind());
+        root = original;
+    };
+    reject(40, root[28]);
+    reject(40, 0x40000);
+    reject(25, 16 << 16);
+    reject(26, root[47] * 8 - 1);
+    reject(38, 8);
+    reject(42, root[47] - 1);
+    reject(45, 0);
+    reject(48, 16384);
+    w[5] = Sop1(3, 5, 128);
+    ARMGT_CHECK(!compile().result);
+    w[5] = Wait;
+    w[16] ^= 0x20000u;
+    ARMGT_CHECK(!compile().result);
+    w[16] ^= 0x20000u;
+    ARMGT_CHECK(compile().result && bind());
+    d.workgroup_size[0] = 32;
+    ARMGT_CHECK(!compile().result);
+}
+
+void InstanceExpansion() {
+    // This small store is assembled from scratch. Fill the unused slots
+    // with padding rather than checking in a guest shader.
+    auto d = Dispatch(4);
+    d.pgm_rsrc1 = 0x2c0188;
+    d.pgm_rsrc2 = 0x188;
+    d.user_data = {0, 0, 0x40000, 0};
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    w = {Sop1(3, 107, 255), 0, Load(2, 8, 2, 12), Wait, Load(10, 12, 8, 4), Wait,
+         Buffer(12), Args(12, 1, 0), Load(2, 16, 2, 16), Wait,
+         Load(10, 20, 16, 0), Wait, Compare(212, 160, 0), 0xbf880000u | (459u - 14u),
+         Buffer(28, 1), Args(20, 1, 0)};
+    w.resize(459, 0xbf800000u);
+    w.push_back(End);
+
+    std::array<U, 20> root{};
+    std::array<U, 24> descriptors{};
+    std::array<U, 4> output{0x3000000, 0, 0x10000, 0x1800c004};
+    const auto put = [](U* p, U address, U stride, U count) {
+        p[0] = address;
+        p[1] = stride << 16;
+        p[2] = count;
+        p[3] = 0x20077fac;
+    };
+    put(root.data() + 12, 0x50000, 16, 6);
+    put(root.data() + 16, 0x60000, 16, 1);
+    put(descriptors.data(), 0x70000, 608, 1);
+    put(descriptors.data() + 4, 0x1000000, 80, 98304);
+    put(descriptors.data() + 8, 0x80000, 4, 97);
+    put(descriptors.data() + 12, 0x90000, 4, 96);
+    put(descriptors.data() + 16, 0xa0000, 4, 60);
+    put(descriptors.data() + 20, 0xb0000, 4, 7168);
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        const auto copy = [&](const auto& words) {
+            if (bytes.size() != sizeof(words)) return false;
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            return true;
+        };
+        return (address == 0x40000 && copy(root)) || (address == 0x50000 && copy(descriptors)) ||
+               (address == 0x60000 && copy(output));
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+    ARMGT_CHECK(!Compile(d, shader, read, true).result);
+    auto kernel = compile();
+    ARMGT_CHECK(kernel.result && !kernel.overwrite);
+    const auto& stage = kernel.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 7 && !stage.buffers[1].writable && stage.buffers[6].writable);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+    };
+    auto bound = bind();
+    ARMGT_CHECK(bound && bound->guest_buffers.size() == 7 &&
+                bound->guest_buffers[1].byte_size == 80 * 98304 &&
+                bound->guest_buffers[6].byte_size == 0x10000);
+    // An ordinary scalar write breaks descriptor provenance, even if the
+    // other three register words and shader header still match.
+    w[11] = Sop1(3, 21, 128);
+    ARMGT_CHECK(!compile().result);
+    w[11] = Wait;
+    w[15] = Args(12, 1, 0);
+    ARMGT_CHECK(!compile().result);
+    w[15] = Args(20, 1, 0);
+    w[13] = 0xbf880001u;
+    ARMGT_CHECK(!compile().result);
+    w[13] = 0xbf880000u | (459u - 14u);
+    ARMGT_CHECK(compile().result);
+    output[0] = 0x50000;
+    ARMGT_CHECK(!compile().result && !bind());
+    output[0] = 0x1000100;
+    ARMGT_CHECK(!compile().result && !bind());
+    output[0] = 0x3000000;
+    root[14] = 5;
+    ARMGT_CHECK(!compile().result && !bind());
+    root[14] = 6;
+    d.workgroup_size[0] = 64;
+    ARMGT_CHECK(!compile().result);
+}
+
+void BatchReset() {
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    constexpr U cc = 106, zero = 128, v = 256;
+    const auto branch = [&](U from) { return 0xbf880000u | (29u - from - 1); };
+    const auto wide = [](U op, U dst) { return 0xd0000000u | op << 17 | dst; };
+    w = {Sop1(3, cc + 1, 255), 0, Load(2, 8, 2, 12), Sop2(30, cc, 4, 134),
+         Wait, Load(10, 4, 8, 0), wide(349, 0), cc | zero << 9 | v << 18,
+         Wait, Load(8, 0, 4, 0), Wait, Compare(148, 0, 0), branch(12),
+         Load(10, 4, 8, 4), Wait, Buffer(12), Args(4, 1, 0), Wait, Compare(149, zero, 1),
+         branch(19), Move(1, zero), Load(2, 0, 2, 16), Wait, Load(10, 0, 0, 0), Wait,
+         wide(212, 4), 2u | v << 9, Buffer(28), Args(0, 1, 0), End};
+
+    auto d = Dispatch(4);
+    d.workgroup_size = {64, 1, 1};
+    d.group_count = {2, 1, 1};
+    d.pgm_rsrc1 = 0x2c0040;
+    d.user_data = {0, 0, 0x40000, 0};
+    std::array<U, 20> table{0};
+    std::array<U, 8> sources{0};
+    std::array<U, 4> outputs{0};
+    const auto put = [](U* slot, U base, U stride, U count, bool write = false) {
+        slot[0] = base;
+        slot[1] = (stride << 16) | (write ? 0x4400u : 0u);
+        slot[2] = count;
+        slot[3] = write ? 0x18027204 : 0x20077fac;
+    };
+    put(table.data() + 12, 0x50000, 16, 2);
+    put(table.data() + 16, 0x60000, 16, 1);
+    put(sources.data(), 0x70000, 16, 1);
+    put(sources.data() + 4, 0x80000, 4, 96);
+    put(outputs.data(), 0xa0000, 4, 96, true);
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        const auto copy = [&](const auto& words) {
+            if (bytes.size() != sizeof(words)) return false;
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            return true;
+        };
+        return (address == 0x40000 && copy(table)) || (address == 0x50000 && copy(sources)) ||
+               (address == 0x60000 && copy(outputs));
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+    ARMGT_CHECK(!Compile(d, shader, read, true).result);
+    auto kernel = compile();
+    ARMGT_CHECK(kernel.result && !kernel.overwrite);
+    const auto& stage = kernel.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 3 && !stage.buffers[1].writable && stage.buffers[2].writable);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+    };
+    auto inputs = bind();
+    ARMGT_CHECK(inputs && inputs->guest_buffers.size() == 3 &&
+                inputs->guest_buffers.back().byte_size == 384);
+    for (U pc : {2u, 3u, 7u, 11u, 12u, 13u, 16u, 18u, 20u, 25u, 28u}) {
+        w[pc] ^= 1u;
+        ARMGT_CHECK(!compile().result);
+        w[pc] ^= 1u;
+    }
+    for (U address : {0x40010, 0x50010, 0x60000, 0x70000, 0x80004}) {
+        outputs[0] = address;
+        ARMGT_CHECK(!compile().result && !bind());
+    }
+    outputs[0] = 0xa0000;
+    ARMGT_CHECK(bind());
+    table[14] = 3;
+    ARMGT_CHECK(!compile().result && !bind());
+    table[14] = 2;
+    outputs[2] = 95;
+    ARMGT_CHECK(!compile().result && !bind());
+    outputs[2] = 96;
+    d.group_count[0] = 1;
+    ARMGT_CHECK(!compile().result);
+}
+
+
+// The generated work list is bounded by the sum of an entire block.
+// This scan has two nested descriptor tables and an overflow re-scan;
+// validating the first contiguous table alone cannot prove its stores.
+void BatchScan() {
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    const auto emit = [&](std::initializer_list<U> words) { w.insert(w.end(), words); };
+    const auto branch = [&](U op, U to) {
+        w.push_back(0xbf800000u | op << 16 | ((to - U(w.size()) - 1) & 65535));
+    };
+    const auto v2 = [](U op, U dst, U x, U y) { return op << 25 | dst << 17 | y << 9 | x; };
+    const auto sc = [](U op, U x, U y) { return 0xbf000000u | op << 16 | y << 8 | x; };
+    const auto wide = [&](U op, U dst, U x, U y, U z = 0) {
+        emit({0xd0000000u | op << 17 | dst, x | y << 9 | z << 18});
+    };
+    constexpr U cc = 106, exec = 126, zero = 128, one = 129, v = 256;
+    const auto scan = [&] {
+        U shift = 0;
+        for (U bit : {5u, 6u, 1u, 2u, 3u}) {
+            U src = shift ? 9 : 8;
+            emit({0xd8000000u | (53u << 18) | (30u << shift), ((src + 1u) << 24) | src});
+            wide(197, 30, zero, v + bit);
+            emit({Wait, v2(37, src + 1, v + src + 1, src)});
+            wide(256, 9, v + src, v + src + 1, 30);
+            ++shift;
+        }
+        emit({v2(1, cc, v + 9, 159), v2(37, 10, cc, 9), Compare(197, zero, 4), v2(0, 9, v + 9, 10)});
+    };
+    emit({Sop1(3, cc + 1, 255), 0, Load(3, 8, 2, 12), Sop2(30, cc, 4, 134)});
+    wide(349, 0, cc, zero, v);
+    emit({Wait, Load(11, 0, 8, 0)});
+    wide(197, 24, zero, v);
+    emit({Sop1(8, cc, 24), Wait, Load(9, 26, 0, 0), Load(10, 8, 8, 8),
+          Load(11, 16, 12, 0), Sop1(36, cc, cc)});
+    branch(8, 23);
+    emit({Move(1, zero), Wait});
+    wide(212, 28, 18, v + 1);
+    emit({Buffer(28), Args(16, 1, 1), Sop1(4, exec, cc)});
+    for (U j = 1; j <= 4; ++j) wide(328, j, v, one + j, one);
+    emit({v2(27, 5, one, 0)});
+    wide(328, 6, v, one, one);
+    emit({Sop1(3, 35, zero), Sop1(3, 36, zero), Sop1(3, 34, zero), Wait,
+          sc(4, 35, 26), Sop2(11, 28, exec, zero), sc(6, zero, 36),
+          Sop2(11, cc, exec, zero), Sop2(15, 28, cc, 28)});
+    wide(349, 7, 35, zero, v);
+    emit({Sop1(4, cc, 28)});
+    wide(132, 28, 26, v + 7);
+    branch(6, 179);
+    emit({Move(8, zero), Sop1(36, cc, 28)});
+    branch(8, 58);
+    emit({Buffer(12), Args(4, 8, 7), Wait, Buffer(12), Args(8, 8, 8), Sop1(4, exec, cc), Wait});
+    scan();
+    wide(349, 10, 34, zero, v + 9);
+    emit({v2(1, 37, v + 9, 191), Compare(129, 27, 10)});
+    wide(256, 8, v + 8, zero, cc);
+    emit({Sop2(2, cc, 34, 37), sc(2, cc, 27), Sop2(10, 36, one, zero), sc(2, cc, 27)});
+    branch(4, 160);
+    scan();
+    emit({v2(1, 37, v + 9, 191), Sop1(36, 28, 28)});
+    branch(8, 175);
+    wide(349, 9, 34, zero, v + 9);
+    emit({v2(34, 10, one, 7), Sop1(4, 32, exec)});
+    wide(212, 30, 22, v + 7);
+    emit({Buffer(28), Args(20, 8, 7), Sop1(4, exec, 32)});
+    wide(212, 30, 18, v + 10);
+    emit({Buffer(28), Args(16, 9, 10), Sop1(4, exec, 28), Sop2(2, 35, 35, 192), Sop2(2, 34, 34, 37)});
+    branch(2, 38);
+    emit({Sop1(4, 4, exec), v2(37, 1, 35, 0), Compare(212, 26, 1)});
+    branch(8, 200);
+    emit({Move(2, zero), v2(34, 3, one, 1), Move(4, 34), Sop1(4, 8, exec)});
+    wide(212, 6, 22, v + 1);
+    emit({Buffer(28), Args(20, 2, 1), Sop1(4, exec, 8), Sop2(2, 35, 35, 192), Sop1(4, 8, exec)});
+    wide(212, 6, 18, v + 3);
+    emit({Buffer(28), Args(16, 4, 3), Sop1(4, exec, 8)});
+    branch(2, 180);
+    emit({Sop1(4, exec, 4), Sop1(8, cc, 24), Sop1(36, cc, cc)});
+    branch(8, 228);
+    emit({Move(0, 34), Load(8, 8, 0, 2), Load(11, 0, 12, 8), Sop2(38, cc, 34, 134), Wait,
+          Move(8, 8), Move(1, zero), Move(2, zero), Move(3, zero), Move(9, 8), Move(4, cc),
+          Move(5, one), Move(6, zero), Move(7, zero), Buffer(30), Args(0, 0, 8), Buffer(30),
+          Args(4, 4, 9), Move(0, 8), Move(1, zero)});
+    wide(212, 0, 6, v);
+    emit({Buffer(28) | 16u, Args(4, 1, 0), End});
+
+    auto d = Dispatch(4);
+    d.workgroup_size = {64, 1, 1};
+    d.group_count = {1, 1, 1};
+    d.pgm_rsrc1 = 0x2c0102;
+    d.user_data = {0, 0, 0x40000, 0};
+    std::array<U, 20> table{0};
+    std::array<U, 12> sources{0};
+    std::array<U, 16> outputs{0};
+    const auto put = [](U* slot, U base, U stride, U count, bool write = false) {
+        slot[0] = base;
+        slot[1] = (stride << 16) | (write ? 0x4400u : 0u);
+        slot[2] = count;
+        slot[3] = write ? 0x18027204 : 0x20077fac;
+    };
+    put(table.data() + 12, 0x50000, 16, 3);
+    put(table.data() + 16, 0x60000, 16, 4);
+    put(sources.data(), 0x70000, 16, 1);
+    put(sources.data() + 4, 0x80000, 4, 80);
+    put(sources.data() + 8, 0x90000, 4, 96);
+    put(outputs.data(), 0xa0000, 4, 97, true);
+    put(outputs.data() + 4, 0xb0000, 4, 96, true);
+    put(outputs.data() + 8, 0xc0000, 16, 8, true);
+    put(outputs.data() + 12, 0xd0000, 20, 8, true);
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        const auto copy = [&](const auto& words) {
+            if (bytes.size() != sizeof(words)) return false;
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            return true;
+        };
+        return (address == 0x40000 && copy(table)) || (address == 0x50000 && copy(sources)) ||
+               (address == 0x60000 && copy(outputs));
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility_batches = true}); };
+    ARMGT_CHECK(!Compile(d, shader, read, true).result);
+    auto kernel = compile();
+    ARMGT_CHECK(kernel.result && !kernel.overwrite);
+    const auto& stage = kernel.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 7 && !stage.buffers[2].writable && stage.buffers[3].writable);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+    };
+    auto inputs = bind();
+    ARMGT_CHECK(inputs && inputs->guest_buffers.size() == 7 &&
+                inputs->guest_buffers.back().byte_size == 160);
+    for (U pc : {19u, 53u, 60u, 107u, 111u, 125u, 166u, 196u, 218u, 226u}) {
+        w[pc] ^= 1u;
+        ARMGT_CHECK(!compile().result);
+        w[pc] ^= 1u;
+    }
+    for (U address : {0x40010, 0x50010, 0x60010, 0x70000, 0xb0004}) {
+        outputs[0] = address;
+        ARMGT_CHECK(!compile().result && !bind());
+    }
+    outputs[0] = 0xa0000;
+    ARMGT_CHECK(bind());
+    table[14] = 2;
+    ARMGT_CHECK(!compile().result && !bind());
+    table[14] = 3;
+    d.group_count[0] = 2;
+    ARMGT_CHECK(!compile().result);
+}
+
+void VisibilityScan() {
+    // Synthesise a two-half, 64-lane prefix pass. Use all-wait rather than
+    // cycle-specific waits; proving the data dependencies must still work.
+    MetalGuestShader shader{};
+    auto& w = shader.code;
+    const auto emit = [&](std::initializer_list<U> words) { w.insert(w.end(), words); };
+    const auto branch = [&](U op, U to) {
+        w.push_back(0xbf800000u | op << 16 | ((to - U(w.size()) - 1) & 65535));
+    };
+    const auto binary = [](U op, U dst, U x, U y) { return op << 25 | dst << 17 | y << 9 | x; };
+    const auto wide = [&](U op, U dst, U x, U y, U z = 0) {
+        emit({0xd0000000u | op << 17 | dst, x | y << 9 | z << 18});
+    };
+    constexpr U cc = 106, exec = 126, z = 128, one = 129, v = 256;
+    emit({Sop1(3, cc + 1, 255), 0, Sop2(30, cc, 2, 134), binary(37, 0, cc, 0), Compare(212, 192, 0)});
+    branch(8, 102);
+    wide(328, 1, v, 130, one);
+    emit({Load(0, 10, 0, 8)});
+    wide(328, 2, v, 131, one);
+    emit({Wait, Sop2(2, cc, 10, 191), Sop2(32, 11, cc, 134)});
+    wide(328, 3, v, 132, one);
+    wide(328, 4, v, 133, one);
+    emit({binary(27, 5, one, 0)});
+    wide(328, 6, v, one, one);
+    emit({Sop1(3, 12, z), Move(7, z), Sop2(30, cc, 12, 134)});
+    wide(349, 8, cc, z, v);
+    emit({0xbf040000u | (11u << 8) | 12u, Compare(196, 10, 8)});
+    branch(4, 102);
+    emit({Move(9, z), Sop1(36, 2, cc)});
+    branch(8, 38);
+    emit({Load(2, 4, 0, 21), Wait, Buffer(12), Args(4, 9, 8), Wait,
+          binary(37, 9, v + 9, 7), Sop1(4, exec, 2)});
+    U shift = 0;
+    for (U bit : {5u, 6u, 1u, 2u, 3u}) {
+        emit({0xd8000000u | (53u << 18) | (30u << shift), (10u << 24) | 9u});
+        wide(197, 2, z, v + bit);
+        emit({Wait, binary(37, 10, v + (shift ? 10 : 9), shift ? 9 : 10)});
+        wide(256, 9, v + 9, v + 10, 2);
+        ++shift;
+    }
+    emit({binary(1, cc, v + 9, 159), binary(37, 10, cc, 9), binary(34, 8, one, 8), Compare(197, z, 4)});
+    wide(196, 2, 10, v + 8);
+    emit({binary(0, 9, v + 9, 10), Sop1(36, cc, 2)});
+    branch(8, 94);
+    emit({Load(2, 4, 0, 21), Wait});
+    wide(212, 2, 6, v + 8);
+    emit({Buffer(28) | 4u, Args(4, 9, 8), Sop1(4, exec, cc), Compare(194, z, 0),
+          Sop1(36, 2, cc), binary(1, cc, v + 9, 191), Move(7, cc), Sop1(4, exec, 2), Sop2(2, 12, 12, one)});
+    branch(2, 23);
+    emit({End});
+
+    auto d = Dispatch(2);
+    d.workgroup_size = {64, 1, 1};
+    d.group_count = {1, 1, 1};
+    d.pgm_rsrc1 = 0x2c0042;
+    d.user_data = {0x40000, 0};
+    std::array<U, 25> table{};
+    table[8] = 170;
+    table[21] = 0x80000;
+    table[22] = 8u << 16 | 0x7000;
+    table[23] = 170;
+    table[24] = Format32Uint;
+    const MetalShaderInputReader read = [&](std::uint64_t address, std::span<std::byte> bytes) {
+        if (address != d.user_data[0] || bytes.size() != sizeof(table)) return false;
+        std::memcpy(bytes.data(), table.data(), bytes.size());
+        return true;
+    };
+    const auto compile = [&] { return Compile(d, shader, read, true, {.visibility = true}); };
+    ARMGT_CHECK(!Compile(d, shader, read, true).result);
+    auto kernel = compile();
+    ARMGT_CHECK(kernel.result && !kernel.overwrite);
+    const auto& stage = kernel.result->stage;
+    ARMGT_CHECK(stage.buffers.size() == 1 && stage.buffers.front().writable);
+    GuestMemoryMap map;
+    const MetalShaderInputMemory memory{map, read};
+    const auto bind = [&] {
+        return PrepareMetalShaderStageInputs(memory, Program(d), stage, {}, kernel.msl.resources, kernel.error);
+    };
+    auto inputs = bind();
+    ARMGT_CHECK(inputs && inputs->guest_buffers.size() == 1 && inputs->guest_buffers[0].byte_size == 170 * 8);
+    for (U pos : {39u, 79u, 92u, 97u, 101u}) {
+        w[pos] ^= 1;
+        ARMGT_CHECK(!compile().result);
+        w[pos] ^= 1;
+    }
+    for (U field : {8u, 21u, 22u, 23u}) {
+        const U saved = table[field];
+        table[field] = field == 8 ? 171u : field == 21 ? d.user_data[0] : 0u;
+        ARMGT_CHECK(!compile().result && !bind() && !stage.program.matches_specialization(memory, Program(d)));
+        table[field] = saved;
+    }
+    d.group_count[0] = 2;
+    ARMGT_CHECK(!compile().result);
 }
 
 void WaveReduction() {
@@ -2060,6 +3692,33 @@ void DepthOverwrite() {
     table[9] = 0x1c200000;
     changed(18, Move(0, 128)); // clobber X between comparison and store
     changed(18, Move(1, 128));
+    {
+        auto adjacent = f;
+        auto& words = adjacent.table;
+        words[0] = words[8];
+        words[1] = words[9];
+        words[2] = words[10] = 29u | (25u << 14);
+        words[3] = words[11] = 0x90e10004;
+        words[18] = 1;
+        auto& code = adjacent.guest.code;
+        code.erase(code.begin() + 15, code.begin() + 20);
+        code.insert(code.begin() + 15, {
+            0xd2ba0002u, 193u | (128u << 9) | (22u << 18), // previous level
+            0xf0040100u, 0x10300u, Wait, Move(2, 22)});
+        const auto fetch = [&](auto a, auto b) { return adjacent.Read(a, b); };
+        auto next = Compile(d, adjacent.guest, fetch, false, {.linear_depth = true, .depth_coverage = true});
+        ARMGT_CHECK(next.result && next.overwrite);
+        const auto covered = [&] {
+            const auto in = PrepareMetalShaderStageInputs({map, fetch}, Program(d), next.result->stage,
+                                                          {}, next.msl.resources, next.error);
+            ARMGT_CHECK(in && in->textures.size() == 2 && in->textures[1].mips.size() == 1);
+            const auto& mip = in->textures[0].mips.front();
+            return next.overwrite->coverage.Covers(d, {mip.width, mip.height, 1}, in->flat_words, in->aux);
+        };
+        ARMGT_CHECK(covered());
+        --words[16];
+        ARMGT_CHECK(!covered());
+    }
     s.code.insert(s.code.end() - 3, {Compare(129, 20, 0), Sop1(36, 24, 106)});
     auto nested = compile();
     ARMGT_CHECK(nested.result && !nested.overwrite);
@@ -2089,14 +3748,76 @@ void Declines() {
     d.partial_workgroup_size[1] = 1;
     reject({Move(1, 4), Buffer(28), Args(0, 1, 0), End});
 }
+
+void GenericOverwrite() {
+    auto d = Dispatch(2);
+    d.pgm_rsrc2 = 0x984;
+    d.workgroup_size = {8, 8, 1};
+    d.group_count = {4, 2, 1};
+    d.user_data = {0x80000, 0};
+    const std::array<U, 11> table{0x800a1180, 0xc0100040, 0x7003c01d, 0x90e00204, 0x1fe000,
+                                  0, 0, 0, 30, 16, 16};
+    const auto read = [&](auto addr, auto bytes) {
+        if (addr != d.user_data[0] || bytes.size() != sizeof(table)) return false;
+        std::memcpy(bytes.data(), table.data(), bytes.size());
+        return true;
+    };
+    // Mask out padded lanes, count up to a dynamic loop limit, then store R8.
+    const MetalGuestShader shader{{
+        0xbeeb03ff, 84, 0x8f6a8302, 0x8f048303, 0xc0410108, 0x4a00006a,
+        0xd2ba0001, 0x04050004, 0xbf8c007f, 0xd1860004, 0x00020203, 0x7d860002,
+        0x8dea046a, 0xbeea246a, 0xbf88000b,
+        Load(0, 24, 0, 10), Sop1(3, 106, 128), Move(2, 128),
+        0xbf04186a, 0xbf840002, Sop2(2, 106, 106, 129), 0xbf82fffc,
+        Load(3, 0, 0, 0), Wait, 0xf0200100, 0x00000200, End}, 1};
+    Compile c(d, shader, read);
+    if (!c.result) std::fprintf(stderr, "%s\n", c.error.c_str());
+    ARMGT_CHECK(c.result && c.overwrite);
+    GuestMemoryMap memory;
+    auto inputs = PrepareMetalShaderStageInputs({memory, read}, Program(d), c.result->stage, {}, c.msl.resources, c.error);
+    ARMGT_CHECK(inputs && inputs->textures.size() == 1 && inputs->flat_words.size() == 27);
+    auto& flat = inputs->flat_words;
+    const auto covers = [&] { return c.overwrite->coverage.Covers(d, {30, 16, 1}, flat, inputs->aux); };
+    ARMGT_CHECK(covers());
+    --d.group_count[0];
+    ARMGT_CHECK(!covers());
+    ++d.group_count[0];
+    for (unsigned j : {24u, 25u}) {
+        --flat[j];
+        ARMGT_CHECK(!covers());
+        ++flat[j];
+    }
+    flat[26] = 65536;
+    ARMGT_CHECK(!covers());
+    flat[26] = 0;
+    ARMGT_CHECK(covers());
+    const auto reject = [&](U pc, U word) {
+        auto bad = shader;
+        bad.code[pc] = word;
+        ARMGT_CHECK(!Compile(d, bad, read).overwrite);
+    };
+    reject(20, Sop2(2, 106, 106, 128)); // no progress
+    reject(17, Move(1, 128));           // overwrites global Y
+    reject(12, 0x8dea046b);             // wrong ballot source
+    reject(19, 0xbf850002);             // reversed loop test
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--generic-overwrite")) {
+        GenericOverwrite();
+        return 0;
+    }
     InlineClear();
     ScalarConstants();
     LiverpoolBuffers();
     Coverage();
     RootCopy();
+    IndexedMeshInputs();
+    IndexedHullRoots();
+    IndexedDepthSampler();
+    IndexedSurface();
+    StructuredRecords();
     ClearTexture();
     DepthMips();
     PyramidViews();
@@ -2105,9 +3826,23 @@ int main() {
     FilterViews();
     VolumeFilter(false);
     VolumeFilter(true);
+    RowReduce();
+    for (auto shape : {weighted_test::Shape::Plane,weighted_test::Shape::Array,weighted_test::Shape::Volume})
+        for (bool resized : {false,true}) WeightedImages(shape,resized);
+    VolumeScatter(false);
+    VolumeScatter(true);
     VolumeLight();
     ColorTransform();
     VolumeSeed();
+    VisibilityScan();
+    TriangleBins();
+    RasterBins();
+    RefineBounds();
+    DepthPyramid();
+    ObjectBounds();
+    InstanceExpansion();
+    BatchReset();
+    BatchScan();
     WaveReduction();
     CubeConvolve();
     CubeFilter();

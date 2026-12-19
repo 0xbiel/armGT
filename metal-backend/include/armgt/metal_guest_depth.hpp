@@ -79,6 +79,8 @@ struct MetalGuestDepthSurface {
 };
 
 inline constexpr std::uint32_t kMetalDepthSliceLimit = 2048;
+// Bound both CPU recovery and the GPU detile permutation table (256² D32).
+inline constexpr unsigned kMetalDirectShadowLayers = 10;
 
 struct MetalDepthSlices {
     std::uint32_t first = 0;

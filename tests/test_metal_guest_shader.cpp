@@ -500,8 +500,72 @@ void TestDirectDescriptorRetry() {
     static std::atomic_uint ms{};
     const auto clock = [] { return std::chrono::steady_clock::time_point{std::chrono::milliseconds(ms.load())}; };
     const auto owner = std::this_thread::get_id();
-    enum Mode { Header, Race, Width };
-    for (auto mode : {Header,Race,Width}) for (bool stale_again : {false,true}) {
+    {
+        metal::DirectImageFailure recipe;
+        const auto slot = header.provenance;
+        {
+            metal::DirectImageFailureScope scope(&recipe);
+            metal::DirectImageFailureScope::Observe(header,false,false,{});
+            constexpr std::array<std::uint32_t,6> fetch{
+                0xc0840300u,0xbf8c007fu,0xe00c2000u,0x80020400u,0xbf8c0000u,0xbe802000u};
+            metal::DirectImageFailureScope::ObserveTable(code,state.user_sgprs,fetch);
+        }
+        ARMGT_CHECK(recipe.table.size()==1 && recipe.fetch_slots==1);
+        storage.WriteCode(table,valid);
+        ARMGT_CHECK(recipe.Capture(storage.memory,ps.UserData().first(1)).empty());
+        storage.memory.MarkGpuWritten(table,sizeof(Words));
+        ARMGT_CHECK(recipe.Capture(storage.memory,ps.UserData()).empty());
+        storage.memory.ClearGpuWritten(table,sizeof(Words));
+        auto snapshot = recipe.Capture(storage.memory,ps.UserData());
+        ARMGT_CHECK(snapshot.images.size()==1);
+        constexpr auto vertex_table = kBase + 0x200;
+        constexpr auto vertices = kBase + kPage;
+        const std::array<std::uint32_t,4> vs{0,0,std::uint32_t(vertex_table),std::uint32_t(vertex_table>>32)};
+        const Words control{std::uint32_t(vertices),std::uint32_t(vertices>>32) | (16u<<16),3,0x20077facu};
+        storage.WriteCode(vertex_table,control);
+        ARMGT_CHECK(metal::CaptureFetchFormats(reader,std::span(vs).first(3),1).empty());
+        storage.memory.MarkGpuWritten(vertex_table,sizeof(Words));
+        ARMGT_CHECK(metal::CaptureFetchFormats(reader,vs,1).empty());
+        storage.memory.ClearGpuWritten(vertex_table,sizeof(Words));
+        snapshot.formats = metal::CaptureFetchFormats(reader,vs,recipe.fetch_slots);
+        ARMGT_CHECK(snapshot.formats.size()==1 && snapshot.formats.front().control==control[3]);
+        auto changed = control;
+        changed[3] = 0x2006f3acu;
+        storage.WriteCode(vertex_table,changed);
+        const auto fresh = metal::CaptureFetchFormats(reader,vs,recipe.fetch_slots);
+        ARMGT_CHECK(fresh.size()==1 && fresh.front().control==changed[3]);
+        ARMGT_CHECK(!metal::DirectImageFailureScope::CapturedFetch(2,0));
+        storage.WriteCode(table,invalid);
+        ARMGT_CHECK(recipe.Capture(storage.memory,ps.UserData()).empty());
+        {
+            metal::DirectImageFailureScope scope(&recipe,&snapshot);
+            ARMGT_CHECK(metal::DirectImageFailureScope::CapturedFetch(2,0)==control[3]);
+            ARMGT_CHECK(!metal::DirectImageFailureScope::CapturedFetch(0,0));
+            ARMGT_CHECK(!metal::DirectImageFailureScope::CapturedFetch(2,4));
+            const auto view = metal::DirectImageFailureScope::Captured(slot,false,false);
+            ARMGT_CHECK(view && view->kind==direct::ImageKind::D2 && !view->IsInactive());
+            ARMGT_CHECK(!metal::DirectImageFailureScope::Captured(slot,false,true));
+            ARMGT_CHECK(!metal::DirectImageFailureScope::Captured(slot,true,false));
+            auto moved=slot;
+            for (auto& word : moved.words) word.value+=8;
+            ARMGT_CHECK(!metal::DirectImageFailureScope::Captured(moved,false,false));
+        }
+        ARMGT_CHECK(!metal::DirectImageFailureScope::Captured(slot,false,false));
+    }
+    enum Mode { Header, Race, Width, Retired, RetiredVertex };
+    for (auto mode : {Header,Race,Width,Retired,RetiredVertex}) for (bool stale_again : {false,true}) {
+        // The fetch ring can be reused even before a PS is reached. Reuse
+        // the same draw key and qualify the corrected format only on retry.
+        auto& vs = draw.state.programs[static_cast<std::size_t>(MetalGuestGraphicsStage::Vs)];
+        constexpr auto vertex_table = kBase+0x200;
+        constexpr auto vertices = kBase+kPage;
+        const Words control{std::uint32_t(vertices),std::uint32_t(vertices>>32) | (16u<<16),3,0x20077facu};
+        if (mode==RetiredVertex) {
+            vs.words[3]=4u<<1;
+            vs.words[6]=std::uint32_t(vertex_table);
+            vs.words[7]=std::uint32_t(vertex_table>>32);
+            storage.WriteCode(vertex_table,invalid);
+        }
         ms = 1000;
         const bool raced = mode == Race;
         const bool same_header = raced && !stale_again;
@@ -512,6 +576,16 @@ void TestDirectDescriptorRetry() {
         callbacks.capture_direct = [&](const auto& input, const auto&, std::size_t&) -> MetalDirectRasterBuild {
             ++attempts;
             ARMGT_CHECK(std::this_thread::get_id()!=owner);
+            if (mode==RetiredVertex) {
+                constexpr std::array<std::uint32_t,6> fetch{
+                    0xc0840300u,0xbf8c007fu,0xe00c2000u,0x80020400u,0xbf8c0000u,0xbe802000u};
+                if(attempts==1) {
+                    metal::DirectImageFailureScope::ObserveFetch(fetch);
+                    return {};
+                }
+                if(stale_again) storage.WriteCode(vertex_table,invalid);
+                ARMGT_CHECK(metal::DirectImageFailureScope::CapturedFetch(2,0)==control[3]);
+            }
             auto image = header;
             bool gpu = false;
             ARMGT_CHECK(input.map.ReadSubresource(table,image.words.data(),sizeof(Words),&gpu) && !gpu);
@@ -529,10 +603,17 @@ void TestDirectDescriptorRetry() {
                 return {};
             }
             // Simulate ring reuse before every worker read.
-            if (stale_again) image.words = mode == Width ? volume : invalid;
+            if (stale_again && mode!=RetiredVertex) image.words = mode == Width ? volume : invalid;
+            const auto shape = metal::DirectImageFailureScope::Captured(image.provenance,false,false);
+            if (mode == Retired && attempts>1) {
+                // A wrapped table would supply an invalid header to the delayed reader.
+                ARMGT_CHECK(shape && shape->kind==direct::ImageKind::D2);
+                if (stale_again) ARMGT_CHECK(!ResolveMetalDirectImage(image,false,false));
+            }
             if (mode == Width && !check_shape(image.words,code)) return {};
-            if (!ResolveMetalDirectImage(image,false,false)) {
+            if (!shape && !ResolveMetalDirectImage(image,false,false)) {
                 metal::DirectImageFailureScope::Observe(image,false,false,{});
+                if (mode == Retired) metal::DirectImageFailureScope::ObserveTable(code,state.user_sgprs);
                 return {};
             }
             return []() -> std::optional<MetalVerifiedRasterPrograms> {
@@ -581,20 +662,32 @@ void TestDirectDescriptorRetry() {
         ms += 100;
         ARMGT_CHECK(!compiler.Defer(draw,false)); // changed, still unsupported
         storage.WriteCode(table,valid);
+        if(mode==RetiredVertex) storage.WriteCode(vertex_table,control);
         ARMGT_CHECK(!compiler.Defer(draw,false)); // cooldown
-        storage.memory.MarkGpuWritten(table,sizeof(Words));
+        const auto protected_table=mode==RetiredVertex ? vertex_table : table;
+        storage.memory.MarkGpuWritten(protected_table,sizeof(Words));
         ms += 100;
         ARMGT_CHECK(!compiler.Defer(draw,false)); // not CPU-readable
-        storage.memory.ClearGpuWritten(table,sizeof(Words));
+        storage.memory.ClearGpuWritten(protected_table,sizeof(Words));
         ms += 100;
         submit();
         ARMGT_CHECK(attempts==2);
-        if (!stale_again) {
+        if (!stale_again || mode==Retired || mode==RetiredVertex) {
             ARMGT_CHECK(raster.size()==1 && raster.front().direct);
         } else {
             for (int i=0; i<2; ++i) { ms += 100; submit(); }
             for (int i=0; i<16; ++i) { ms += 100; ARMGT_CHECK(!compiler.Defer(draw,false)); }
             ARMGT_CHECK(attempts==4 && raster.empty());
+            // With the queue drained, the exhausted key gets one fresh read
+            // after the revival interval, never earlier.
+            ms += 2000;
+            submit();
+            ARMGT_CHECK(attempts==5);
+            // The revival is a new bounded round, then waits twice as long.
+            for (int i=0; i<3; ++i) { ms += 100; submit(); }
+            ARMGT_CHECK(attempts==8);
+            for (int i=0; i<30; ++i) { ms += 100; ARMGT_CHECK(!compiler.Defer(draw,false)); }
+            ARMGT_CHECK(attempts==8 && raster.empty());
         }
     }
 }
@@ -740,6 +833,219 @@ void TestDirectOrdinaryJoin(const armgt::MetalShaderInputMemory& reader, const a
         request.state.programs[static_cast<std::size_t>(MetalGuestGraphicsStage::Ps)].words[4] ^= 1;
         ARMGT_CHECK(!FindOrdinaryMetalRaster(reader, request, ready, index, 1));
     }
+}
+
+// A resolve strip often occurs once at the end of a scene-size submission.
+// Even under reader saturation that one miss must reach Metal; unrelated,
+// repeated geometry and a second pass must remain independent requests.
+void TestDirectResolveAdmission() {
+    using namespace armgt;
+    using Stage = MetalGuestGraphicsStage;
+    GuestMemoryMap memory;
+    MetalShaderInputMemory reader{memory};
+    std::atomic_uint reads{}, second{}, third{};
+    std::atomic_bool release{};
+    MetalGraphicsProgramCompilers::Parallel jobs{};
+    jobs.memory = &reader;
+    jobs.capture_direct = [&](const auto&, const MetalGuestDraw& draw, std::size_t&) -> MetalDirectRasterBuild {
+        const auto id = draw.state.Program(Stage::Vs).Resources1();
+        const auto rank = ++reads;
+        if (rank == 1) {
+            for (unsigned i = 0; i < 5000 && !release; ++i) usleep(1000);
+            ARMGT_CHECK(release);
+        }
+        if (rank == 2) second = id;
+        if (rank == 3) third = id;
+        return {};
+    };
+    const auto clock = [] { return std::chrono::steady_clock::time_point{std::chrono::seconds{1}}; };
+    MetalAsyncProgramCompiler pipeline{1, std::move(jobs), {}, {}, clock};
+    MetalGuestDraw request{};
+    request.state.primitive = 5;
+    request.state.shaders.ps_input_addr = 2;
+    request.state.color_target_mask = 0xf;
+    request.state.color.extent = 1920 | (1080u << 16);
+    request.count = 6;
+    auto submit = [&](unsigned id, unsigned times = 1) {
+        request.state.programs[static_cast<std::size_t>(Stage::Vs)].words[2] = id;
+        while (times--) ARMGT_CHECK(pipeline.Defer(request, false));
+    };
+    submit(1);
+    for (unsigned i = 0; i < 2000 && reads == 0; ++i) usleep(500);
+    ARMGT_CHECK(reads == 1);
+    for (unsigned i = 2; i < 96; ++i) submit(i, 4);
+    submit(96, 3); // below the refusal count that may displace a job
+    auto full = pipeline.TakeStats();
+    ARMGT_CHECK(full.enqueued == 95 && full.queue_limit_misses >= 3 && !full.refused_displaced);
+    request.count = 4;
+    request.state.depth.control = 0x6;
+    submit(97);
+    request.state.depth.control = 0;
+    submit(98);
+    submit(99);
+    submit(100);
+    auto resolves = pipeline.TakeStats();
+    ARMGT_CHECK(resolves.enqueued == 2 && resolves.queue_limit_misses == 2);
+    release = true;
+    std::vector<MetalVerifiedRasterPrograms> ready;
+    std::vector<MetalVerifiedTessellationPrograms> patches;
+    for (unsigned n = 0; n < 4000 && pipeline.Busy(); ++n) {
+        pipeline.Merge(ready, patches, nullptr);
+        if (pipeline.Busy()) usleep(250);
+    }
+    ARMGT_CHECK(!pipeline.Busy() && reads == 97 && second == 99 && third == 98);
+    ARMGT_CHECK(ready.empty() && patches.empty());
+}
+
+// Free read slots go to whichever draw asks first in a frame. A draw refused
+// kRefusedDisplace times in a row takes the place of the newest unread job,
+// which then ages in turn and cannot be displaced again (R495 Home foam).
+void TestDirectRefusedRotation() {
+    using namespace armgt;
+    using Stage = MetalGuestGraphicsStage;
+    GuestMemoryMap memory;
+    MetalShaderInputMemory reader{memory};
+    std::atomic_uint reads{};
+    std::atomic_bool release{};
+    std::mutex order_mutex;
+    std::vector<unsigned> order;
+    MetalGraphicsProgramCompilers::Parallel jobs{};
+    jobs.memory = &reader;
+    jobs.capture_direct = [&](const auto&, const MetalGuestDraw& draw, std::size_t&) -> MetalDirectRasterBuild {
+        const auto id = draw.state.Program(Stage::Vs).Resources1();
+        if (++reads == 1) {
+            for (unsigned i = 0; i < 5000 && !release; ++i) usleep(1000);
+            ARMGT_CHECK(release);
+        }
+        std::lock_guard lock(order_mutex);
+        order.push_back(id);
+        return {};
+    };
+    const auto clock = [] { return std::chrono::steady_clock::time_point{std::chrono::seconds{1}}; };
+    MetalAsyncProgramCompiler pipeline{1, std::move(jobs), {}, {}, clock};
+    MetalGuestDraw request{};
+    request.state.primitive = 4;
+    request.state.color_target_mask = 0xf;
+    request.state.color.extent = 1920 | (1080u << 16);
+    request.count = 6;
+    auto submit = [&](unsigned id, unsigned times = 1) {
+        request.state.programs[static_cast<std::size_t>(Stage::Vs)].words[2] = id;
+        while (times--) ARMGT_CHECK(pipeline.Defer(request, false));
+    };
+    submit(1);
+    for (unsigned i = 0; i < 2000 && reads == 0; ++i) usleep(500);
+    ARMGT_CHECK(reads == 1);
+    for (unsigned i = 2; i < 96; ++i) submit(i, 4);
+    auto stats = pipeline.TakeStats();
+    const auto filled = stats.enqueued;
+    ARMGT_CHECK(filled > 80 && stats.queue_limit_misses);
+    submit(500, 5); // four refusals, then admitted in place of the newest job
+    stats = pipeline.TakeStats();
+    ARMGT_CHECK(stats.enqueued == 1 && stats.queue_limit_misses == 4 && stats.refused_displaced == 1);
+    submit(501, 5); // 500 is protected now; the next newest job yields
+    stats = pipeline.TakeStats();
+    ARMGT_CHECK(stats.enqueued == 1 && stats.queue_limit_misses == 4 && stats.refused_displaced == 1);
+    submit(502, 3); // still below the threshold
+    stats = pipeline.TakeStats();
+    ARMGT_CHECK(!stats.enqueued && stats.queue_limit_misses == 3 && !stats.refused_displaced);
+    release = true;
+    std::vector<MetalVerifiedRasterPrograms> ready;
+    std::vector<MetalVerifiedTessellationPrograms> patches;
+    for (unsigned n = 0; n < 4000 && pipeline.Busy(); ++n) {
+        pipeline.Merge(ready, patches, nullptr);
+        if (pipeline.Busy()) usleep(250);
+    }
+    ARMGT_CHECK(!pipeline.Busy() && reads == filled);
+    std::lock_guard lock(order_mutex);
+    ARMGT_CHECK(std::ranges::count(order, 500) == 1 && std::ranges::count(order, 501) == 1);
+    ARMGT_CHECK(std::ranges::count(order, 502) == 0);
+    // The two newest fill jobs were displaced and never read.
+    const unsigned last = 1 + static_cast<unsigned>(filled) - 1;
+    ARMGT_CHECK(std::ranges::count(order, last) == 0 && std::ranges::count(order, last - 1) == 0);
+    ARMGT_CHECK(std::ranges::count(order, last - 2) == 1);
+}
+
+// A draw issued once per frame must not lose every read to busier keys on a
+// saturated warm queue (R488-R491 Home water). One dropped read lets the next
+// one take the place of a waiting build with at most half its score, and it
+// links before the others. Busier keys that were never dropped do not.
+void TestDirectStarvedAdmission() {
+    using namespace armgt;
+    using Stage = MetalGuestGraphicsStage;
+    GuestMemoryMap memory;
+    MetalShaderInputMemory reader{memory};
+    static std::atomic_uint ms{};
+    ms = 1000;
+    const auto clock = [] {
+        return std::chrono::steady_clock::time_point{std::chrono::milliseconds{ms.load()}};
+    };
+    std::atomic_bool blocked{}, release{};
+    std::mutex order_mutex;
+    std::vector<unsigned> order;
+    MetalGraphicsProgramCompilers::Parallel jobs{};
+    jobs.memory = &reader;
+    jobs.capture_direct = [&](const auto&, const auto& draw, std::size_t& bytes) -> MetalDirectRasterBuild {
+        const auto id = draw.state.Program(Stage::Vs).Resources2();
+        bytes = 256;
+        return [&, id]() -> std::optional<MetalVerifiedRasterPrograms> {
+            {
+                std::lock_guard lock(order_mutex);
+                order.push_back(id);
+            }
+            if (id == 1) {
+                blocked = true;
+                for (unsigned n = 0; n < 5000 && !release; ++n) usleep(1000);
+                ARMGT_CHECK(release);
+            }
+            return {};
+        };
+    };
+    std::vector<MetalVerifiedRasterPrograms> ready;
+    std::vector<MetalVerifiedTessellationPrograms> patches;
+    bool reading = false;
+    MetalAsyncProgramCompiler pipeline{1, std::move(jobs), {}, [&](bool active) { reading = active; }, clock};
+    MetalGuestDraw request{};
+    request.state.primitive = 4;
+    const auto collect = [&](auto waiting) {
+        for (unsigned i = 0; i < 4000 && waiting(); ++i) {
+            pipeline.Merge(ready, patches, nullptr);
+            if (waiting()) usleep(250);
+        }
+        ARMGT_CHECK(!waiting());
+    };
+    const auto submit = [&](unsigned id, unsigned times) {
+        request.state.programs[static_cast<std::size_t>(Stage::Vs)].words[3] = id;
+        for (unsigned i = 0; i < times; ++i) ARMGT_CHECK(pipeline.Defer(request, false));
+        collect([&] { return reading; });
+    };
+    submit(1, 1);
+    collect([&] { return !blocked; });
+    for (unsigned id = 2; id <= 81; ++id) submit(id, 2); // Fills the warm limit.
+    // Three misses wait for a reader slot. The fourth repeats enough to be
+    // read, but no waiting build is stale, so the finished read is dropped.
+    submit(200, 4);
+    auto stats = pipeline.TakeStats();
+    ARMGT_CHECK(stats.enqueued == 82 && stats.queue_limit_misses == 3);
+    ARMGT_CHECK(stats.pressure_retries == 1 && !stats.displaced && !stats.failed);
+    // 130 ms later every waiting key is still live. An unstarved key with
+    // the same demand would be refused again; the starved one is admitted.
+    ms = 1130;
+    for (unsigned id = 2; id <= 81; ++id) submit(id, 1);
+    submit(300, 4);
+    stats = pipeline.TakeStats();
+    ARMGT_CHECK(stats.pressure_retries == 1 && !stats.displaced);
+    submit(200, 1);
+    stats = pipeline.TakeStats();
+    ARMGT_CHECK(stats.enqueued == 1 && stats.displaced == 1 && stats.pressure_retries == 1);
+    release = true;
+    collect([&] { return pipeline.Busy(); });
+    stats = pipeline.TakeStats();
+    // The stub links return no program, so each linked key records one failure.
+    ARMGT_CHECK(stats.failed == 81 && !stats.serial_attempts && !pipeline.Busy());
+    std::lock_guard lock(order_mutex);
+    ARMGT_CHECK(order.size() == 81 && order[0] == 1 && order[1] == 200);
+    ARMGT_CHECK(std::ranges::count(order, 300) == 0);
+    ARMGT_CHECK(ready.empty() && patches.empty());
 }
 
 // A saturated warm worker must not strand captured Direct work, retain a
@@ -923,6 +1229,184 @@ void TestShaderSelection() {
                     batch.first_draw == expected_first[i] && batch.draw_count == (i == 0 ? 2u : 1u));
     }
     TestDirectOrdinaryJoin(fixture.memory, draws->front(), raster.front());
+    if (auto* quads = std::getenv("ARMGT_DIRECT_QUAD"); quads && std::strcmp(quads, "1") == 0) {
+        // Different cache keys can describe the same usable four-stage pipeline.
+        // Match every stage before accepting one; do not touch Metal in this test.
+        auto marker = std::make_shared<std::uint64_t>();
+        auto draw = draws->front();
+        draw.count = 192;
+        auto& state = draw.state;
+        state.stage_enable = 0x45;
+        state.primitive = 9;
+        state.ls_hs_config = 0x4440;
+        state.tess_config = 0x4a;
+        state.color_target_mask = 0xff;
+        state.shaders.color_shader_mask = 0x3f;
+        state.color_export = 0x44;
+        state.programs[static_cast<unsigned>(Stage::Ls)] = state.Program(Stage::Vs);
+        state.programs[static_cast<unsigned>(Stage::Hs)] = state.Program(Stage::Ps);
+        auto program = raster.front();
+        program.direct = {marker, reinterpret_cast<const MetalDirectRasterPipeline*>(marker.get())};
+        program.vertex.program.spirv = MetalShaderWords{};
+        program.fragment->program.spirv = MetalShaderWords{};
+        program.fragment->program.user_registers.clear();
+        auto quad = std::make_shared<MetalDirectQuadStages>();
+        quad->ls = program.vertex.program;
+        quad->hs = program.fragment->program;
+        quad->programs = {marker, reinterpret_cast<const MetalDirectQuadPrograms*>(marker.get())};
+        const auto configure = [&](Stage stage, MetalVerifiedShaderProgram& p, unsigned r1, unsigned r2) {
+            auto& guest = state.programs[static_cast<unsigned>(stage)];
+            guest.words[2] = p.resources1 = r1;
+            guest.words[3] = p.resources2 = r2;
+        };
+        configure(Stage::Ls, quad->ls, 0x12c0003, 0xf08);
+        configure(Stage::Hs, quad->hs, 0x2c0145, 0x14);
+        configure(Stage::Vs, program.vertex.program, 0x32c0208, 0x10);
+        program.direct_quad = quad;
+        program.matches_context = [](const auto& live) { return live.stage_enable == 0x45; };
+        // A first-use Direct worker can recover this very submission, not
+        // just its successor. Timeout, inactive and stale results still skip.
+        enum class FirstUse { Ready, Timeout, Disabled, Unsupported, Stale };
+        for (auto mode : {FirstUse::Ready, FirstUse::Timeout, FirstUse::Disabled,
+                          FirstUse::Unsupported, FirstUse::Stale}) {
+            using namespace std::chrono_literals;
+            std::atomic<bool> release{mode != FirstUse::Timeout && mode != FirstUse::Disabled};
+            std::atomic<unsigned> captures{}, builds{};
+            auto owner = std::this_thread::get_id();
+            MetalGraphicsProgramCompilers::Parallel jobs{};
+            const MetalShaderInputMemory inputs(fixture.memory);
+            jobs.memory = &inputs;
+            jobs.capture_direct = [&](const auto&, const auto&, std::size_t&) -> MetalDirectRasterBuild {
+                ARMGT_CHECK(std::this_thread::get_id() != owner);
+                ++captures;
+                return [&]() -> std::optional<MetalVerifiedRasterPrograms> {
+                    ARMGT_CHECK(std::this_thread::get_id() != owner);
+                    ++builds;
+                    const auto limit = std::chrono::steady_clock::now() + 2s;
+                    while (!release && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+                    auto p = program;
+                    if (mode == FirstUse::Stale)
+                        p.fragment->program.matches_specialization = [](const auto&, const auto&) { return false; };
+                    return p;
+                };
+            };
+            MetalAsyncProgramCompiler worker{1, std::move(jobs), {}};
+            std::vector<MetalVerifiedRasterPrograms> ready;
+            std::vector<MetalVerifiedTessellationPrograms> empty;
+            MetalGraphicsProgramIndex fresh;
+            MetalDirectFirstUse window{mode == FirstUse::Timeout ? 2ms : 1s};
+            unsigned omitted{};
+            MetalGraphicsProgramCompilers strict{};
+            strict.direct_only = true;
+            strict.direct_fragment = &CompileMetalDirectFragment;
+            strict.direct_first_use = mode == FirstUse::Disabled ? nullptr : &window;
+            strict.async = &worker;
+            strict.async_can_defer = [&](auto) { return mode != FirstUse::Unsupported; };
+            strict.direct_missing = [&](auto i) { ARMGT_CHECK(i == 0); ++omitted; };
+            const auto selected = ResolveMetalGraphicsBatches(fixture.memory, {&draw,1}, ready,
+                empty, strict, error, nullptr, &fresh, 1);
+            release = true;
+            ARMGT_CHECK(selected && selected->size() == unsigned(mode == FirstUse::Ready));
+            ARMGT_CHECK(omitted == unsigned(mode != FirstUse::Ready));
+            ARMGT_CHECK(window.recovered == unsigned(mode == FirstUse::Ready));
+            ARMGT_CHECK(window.timed_out == unsigned(mode == FirstUse::Timeout));
+            ARMGT_CHECK(mode != FirstUse::Timeout || window.remaining.count() == 0);
+            if (mode == FirstUse::Unsupported || mode == FirstUse::Disabled) ARMGT_CHECK(!window.waits);
+            if (mode == FirstUse::Unsupported) ARMGT_CHECK(!captures && !builds && !worker.Busy());
+            if (mode == FirstUse::Ready || mode == FirstUse::Timeout || mode == FirstUse::Disabled) {
+                ARMGT_CHECK(worker.WaitDirectUntil(std::chrono::steady_clock::now() + 1s));
+                worker.Merge(ready, empty, nullptr);
+                ARMGT_CHECK(builds == 1 && captures == 1 && ready.size() == 1);
+                const auto next = ResolveMetalGraphicsBatches(fixture.memory, {&draw,1}, ready,
+                    empty, strict, error, nullptr, &fresh, 2);
+                ARMGT_CHECK(next && next->size() == 1 && !worker.Busy());
+            }
+        }
+        std::vector<MetalVerifiedRasterPrograms> programs{program, program, program};
+        programs[0].fragment->program.matches_specialization = [](const auto&, const auto&) { return false; };
+        std::vector<MetalVerifiedTessellationPrograms> patches;
+        MetalGraphicsProgramIndex index;
+        MetalGraphicsProgramCompilers strict{};
+        strict.direct_only = true;
+        strict.direct_fragment = &CompileMetalDirectFragment;
+        std::uint64_t epoch{};
+        const auto check = [&](const MetalGuestDraw& candidate, bool hit) {
+            const auto result = ResolveMetalGraphicsBatches(fixture.memory, {&candidate, 1}, programs,
+                patches, strict, error, nullptr, &index, ++epoch);
+            ARMGT_CHECK(result && result->size() == unsigned(hit));
+            if (hit) ARMGT_CHECK(result->front().kind == Kind::Raster && result->front().shader_set == 1);
+        };
+        check(draw, true);
+        for (const auto stage : {Stage::Ls, Stage::Hs, Stage::Vs, Stage::Ps}) {
+            auto changed = draw;
+            changed.state.programs[static_cast<unsigned>(stage)].words[0] = static_cast<std::uint32_t>(ps_b >> 8);
+            check(changed, false);
+        }
+        check(draw, true);
+        if (const auto* enabled = std::getenv("ARMGT_DIRECT_INDEXED_QUAD");
+            enabled && std::strcmp(enabled, "1") == 0) {
+            // The packed mesh variants use different LS and DS resource
+            // layouts. Accept whole patches only, including a partial group.
+            struct Shape { unsigned cfg, points, ls2, hs1, vs1; };
+            constexpr Shape shapes[] = {
+                {0x1080f,8,0xf88,0x2c030d,0x32c0318},
+                {0x1100b,16,0xf88,0x2c0312,0x32c0317}, {0x1100a,16,0xf08,0x2c0310,0x32c031a},
+                {0x11609,22,0xf08,0x2c0310,0x32c031a}, {0x11609,22,0xf08,0x2c0311,0x32c031a},
+                {0x1160a,22,0x1008,0x2c0312,0x32c0317}, {0x11809,24,0x0f08,0x2c0312,0x32c0317},
+                {0x1120d,18,0x1008,0x2c030e,0x32c0313}, {0x11809,24,0x0f08,0x2c0311,0x32c0317},
+                {0x1130d,19,0x1008,0x2c030e,0x32c0313}, {0x1140c,20,0xf08,0x2c030e,0x32c0313},
+                {0x1140a,20,0xf88,0x2c0312,0x32c0317},
+                {0x1120a,18,0xf88,0x2c0311,0x32c031a}, {0x1120a,18,0xf88,0x2c0311,0x32c031b},
+                {0x1140a,20,0x1008,0x2c0311,0x32c031c}, {0x1140a,20,0x1008,0x2c0311,0x32c031a},
+                {0x11809,24,0xf88,0x2c0311,0x32c031a},
+                {0x1160b,22,0xe88,0x2c030e,0x32c0313}, {0x1140c,20,0xf08,0x2c030f,0x32c0313},
+                {0x1160b,22,0xe88,0x2c030f,0x32c0313},
+                {0x8021120d,18,0x1008,0x2c030e,0x32c0313}, {0xbe81130d,19,0x1008,0x2c030e,0x32c0313},
+                {0x8021140c,20,0xf08,0x2c030e,0x32c0313}, {0x11a09,26,0xd08,0x2c030e,0x32c0313},
+                {0x11c09,28,0xd08,0x2c030f,0x32c0313}, {0x11e08,30,0xc08,0x2c030e,0x32c0313},
+                {0xbf31140c,20,0xf08,0x2c030e,0x32c0313}, {0xc001140c,20,0xf08,0x2c030e,0x32c0313},
+                {0x4001140c,20,0xf08,0x2c030e,0x32c0313}, {0x1100d,16,0xf88,0x2c030f,0x32c0313}};
+            for (auto shape : shapes) {
+                auto mesh = draw;
+                mesh.state.ls_hs_config = shape.cfg;
+                mesh.count = ((shape.cfg & 255) + 1) * shape.points;
+                mesh.initiator = 0;
+                mesh.indices = MetalIndexBuffer{kBase, mesh.count, 0};
+                auto& ls = mesh.state.programs[static_cast<unsigned>(Stage::Ls)].words;
+                auto& hs = mesh.state.programs[static_cast<unsigned>(Stage::Hs)].words;
+                auto& vs = mesh.state.programs[static_cast<unsigned>(Stage::Vs)].words;
+                ls[2] = 0x12c0002; ls[3] = shape.ls2;
+                hs[2] = shape.hs1; hs[3] = 0x1a; hs[10] = 0;
+                vs[2] = shape.vs1; vs[3] = 0x10;
+                const auto allowed = [&] { return metal::DirectQuadCandidate(mesh); };
+                ARMGT_CHECK(allowed());
+                for (auto* word : {&ls[2],&ls[3],&hs[2],&hs[3],&hs[10],&vs[2],&vs[3],
+                                   &mesh.state.ls_hs_config,&mesh.state.index_type,
+                                   &mesh.indices->first_index,&mesh.first_instance}) {
+                    // Both adjacent register counts occur for these layouts.
+                    // Shader-pair validation below the prefilter distinguishes them.
+                    const bool adjacent = (word == &hs[2] && (shape.cfg == 0x1140c ||
+                                          shape.cfg == 0x1160b || shape.cfg == 0x11609)) ||
+                                          (word == &vs[2] && shape.cfg == 0x1120a);
+                    const unsigned flip = adjacent ? 2 : 1;
+                    *word ^= flip;
+                    ARMGT_CHECK(!allowed());
+                    *word ^= flip;
+                }
+                --mesh.indices->capacity;
+                ARMGT_CHECK(!allowed());
+                --mesh.count;
+                ARMGT_CHECK(!allowed());
+                mesh.count -= shape.points - 1;
+                ARMGT_CHECK(allowed());
+                mesh.resolved_indirect = true;
+                ARMGT_CHECK(!allowed());
+                mesh.resolved_indirect = false;
+                mesh.indices.reset();
+                ARMGT_CHECK(!allowed());
+            }
+        }
+    }
     if (auto* lines = std::getenv("ARMGT_DIRECT_LINES"); lines && std::strcmp(lines, "1") == 0) {
         // Opaque marker pointers exercise only the selector. It must never
         // access a plan or pipeline before the encoder owns the matched draw.
@@ -958,6 +1442,10 @@ void TestShaderSelection() {
             if (expected) ARMGT_CHECK(batches->front().kind == Kind::Raster &&
                                       batches->front().shader_set == 1);
         };
+        hit(line, true);
+        // Separate captures can produce the same live ES/GS/VS/PS context.
+        // The first verified profile must remain usable in that case.
+        programs.push_back(program);
         hit(line, true);
         for (const auto stage : {Stage::Es, Stage::Gs, Stage::Vs, Stage::Ps}) {
             auto changed = line;
@@ -4934,6 +5422,9 @@ int main() {
     TestDirectRefresh();
     TestDirectDescriptorRetry();
     TestDirectAsyncFallback();
+    TestDirectResolveAdmission();
+    TestDirectRefusedRotation();
+    TestDirectStarvedAdmission();
     TestDirectQueuePressure();
     TestShaderSelection();
     TestLinearBufferDescriptors();

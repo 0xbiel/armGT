@@ -86,7 +86,13 @@ static void DepthExports() {
     CHECK(has(p.declarations,"float z [[depth(less)]]"));
     CHECK(p.steps[0].reads==std::vector<std::uint16_t>{10});
     CHECK(p.steps[0].code=="result.z = as_type<float>(v10);\n");
-    for (auto control : {0u,0x61u,0x2060u,0x2063u,0x2065u,0x20e1u,0x2161u,0x3061u,0x4061u}) {
+    auto early=s;
+    early.depth_shader_control=0x2011;
+    const auto early_plan=plan(early,seq);
+    CHECK(early_plan && early_plan.output_mask==3 && !early_plan.approximate);
+    CHECK(has(early_plan.declarations,"float z [[depth(less)]]"));
+    for (auto control : {0u,0x61u,0x2010u,0x2013u,0x2015u,0x2021u,0x2051u,
+                         0x2060u,0x2063u,0x2065u,0x20e1u,0x2161u,0x3061u,0x4061u}) {
         auto bad=s;
         bad.depth_shader_control=control;
         CHECK(!plan(bad,seq));
@@ -115,6 +121,8 @@ static void DepthExports() {
     CHECK(!plan(s,kill));
     s.null_exports_killed=true;
     CHECK(plan(s,kill));
+    early.null_exports_killed=true;
+    CHECK(!plan(early,kill));
     kill.insert(kill.begin(),*Decode(std::array{0xbf840008u},0));
     CHECK(!plan(s,kill)); // direct branch to null MRTZ bypasses EXEC=0
     kill.erase(kill.begin());
@@ -200,7 +208,7 @@ int main(){
     CHECK(has(a.init,"v0 = as_type<uint>(direct_bc.y);"));
     CHECK(has(a.init,"v3 = as_type<uint>(direct_bc.z);"));
     CHECK(has(a.init,"v4 = as_type<uint>(direct_pos.x);"));
-    CHECK(has(a.init,"v6 = as_type<uint>(direct_pos.w);"));
+    CHECK(has(a.init,"v6 = as_type<uint>(1.0f / direct_pos.w);"));
     CHECK(a.steps[0].dst==IoNoRegister && a.steps[0].expr.empty());
     CHECK(a.steps[1].dst==10 && a.steps[1].expr=="as_type<uint>(direct_in.p7.z)");
     CHECK(a.steps[2].reads==std::vector<std::uint16_t>({10,11}));

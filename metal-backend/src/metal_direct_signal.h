@@ -12,7 +12,7 @@ namespace armgt::metal {
 // Anonymous totals only. The GPU discards every sample after classifying
 // its RGB channels. A small bright feature between grid points can be missed.
 struct DirectSignalCounts {
-    std::uint32_t samples{}, nonblack{}, lit{}, nonfinite{}, varied{};
+    std::uint32_t samples{}, nonblack{}, lit{}, nonfinite{}, varied{}, bright{}, cyan{};
 };
 
 class DirectSignal {
@@ -23,13 +23,14 @@ public:
     // ARMGT_DIRECT_SIGNAL=1 are selected. No compilation occurs in Encode.
     bool Prepare(id<MTLDevice> device, bool direct_only);
     [[nodiscard]] bool Due(std::uint64_t seq) const {
-        return pipeline_ && seq && (seq <= 4 || seq % 120 == 0);
+        return pipeline_ && seq && (seq <= 4 || seq % interval_ == 0);
     }
     bool Encode(id<MTLCommandBuffer> commands, id<MTLTexture> source,
                 std::uint64_t native_frame, Completion completion = nil) const;
 
 private:
     id<MTLComputePipelineState> pipeline_ = nil, volume_ = nil;
+    unsigned interval_ = 120;
 };
 
 // A scene change must not consume another display program's first samples.

@@ -18,13 +18,17 @@ inline bool DirectArrayAccess(const direct::FragmentInfo& info, std::size_t desc
         return false;
     const auto first = b.resource.words[0];
     const bool root = first.source == direct::WordSource::RootWord;
-    if (root) {
+    const bool post = root && first.root_sgpr == 12 && first.value == 24 &&
+        !req.first_layer && req.backing_layers == 2 && req.native.layers == 2 &&
+        req.native.levels == 1 && req.native.format == MetalGuestTextureFormat::Rg11b10Float;
+    if (root && !post) {
         // Reflection pass: a complete T# in the same 32-dword table as
         // the depth views. The plan still validates the original binding.
         if (first.root_sgpr != 12 || (first.value != 0 && first.value != 24) ||
             req.native.width != 256 || req.native.height != 256 ||
             req.first_layer >= 6 || req.backing_layers != 6 - req.first_layer) return false;
-    } else if (first != direct::ResourceWord{direct::WordSource::UserSGPR, 0}) return false;
+    }
+    if (!root && first != direct::ResourceWord{direct::WordSource::UserSGPR, 0}) return false;
     for (unsigned j = 1; j < 8; ++j)
         if (b.resource.words[j] != direct::ResourceWord{first.source, first.value + j, first.root_sgpr})
             return false;
@@ -36,9 +40,12 @@ inline bool DirectArrayAccess(const direct::FragmentInfo& info, std::size_t desc
         const auto& i = op.instruction;
         if (i.unorm || i.da || i.tfe || i.r128 || i.lwe || i.comparison || i.offset || i.auxiliary_bit)
             return false;
-        if (!i.opcode && i.dmask == 7 && !i.needs_sampler && op.sampler == direct::kNoResource) {
+        // A post-process pair uses implicit derivatives, not SAMPLE_LZ.
+        // With a single mip and DA=0 this still only reads slice zero.
+        if (!post && !i.opcode && i.dmask == 7 && !i.needs_sampler && op.sampler == direct::kNoResource) {
             ++loads;
-        } else if (i.opcode == 39 && (i.dmask == 7 || i.dmask == 15) && i.needs_sampler &&
+        } else if (i.opcode == (post ? 32u : 39u) && (i.dmask == 7 || (!post && i.dmask == 15)) &&
+                   i.needs_sampler &&
                    op.sampler < info.bindings.size() && !req.lod_warning && !req.sparse_depth_status) {
             ++samples;
         } else return false;

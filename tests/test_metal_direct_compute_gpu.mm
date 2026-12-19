@@ -1,5 +1,6 @@
 #include "metal_direct_compute.h"
 #include "metal_direct_depth_fixture.h"
+#include "metal_direct_records_fixture.h"
 #include "metal_guest_texture_upload.h"
 #include "metal_msl_library.h"
 #include "metal_shader_resources.h"
@@ -13,6 +14,9 @@
 #include <cmath>
 #include "metal_direct_volume_fixture.h"
 #include "metal_direct_volume_light_fixture.h"
+#include "metal_direct_volume_scatter_fixture.h"
+#include "metal_direct_weighted_images_fixture.h"
+#include "metal_direct_row_reduce_fixture.h"
 #include "metal_direct_volume_filter_fixture.h"
 
 #include <armgt/guest_memory_map.hpp>
@@ -82,6 +86,238 @@ Pipeline Compile(id<MTLDevice> device, const MetalGuestComputeDispatch& dispatch
     MetalShaderStageLayout layout{};
     ARMGT_CHECK(ReflectMetalShaderStage(msl, reflection.bindings, {}, layout, error));
     return {state, std::move(layout), std::move(*inputs)};
+}
+
+void RowReduce(id<MTLCommandQueue> queue) API_AVAILABLE(macos(14.0)) {
+    rows_test::Fixture f;
+    std::optional<MetalDirectComputeOverwrite> proof;
+    auto kernel=Compile(queue.device,f.dispatch,f.guest,{.wave_reduction=true},
+                        [&](auto a,auto b){return f.Read(a,b);},&proof);
+    ARMGT_CHECK(proof && kernel.inputs.textures.size()==2);
+    const auto& words=kernel.inputs.flat_words;
+    auto flat=[queue.device newBufferWithBytes:words.data() length:words.size()*sizeof(U)
+                                       options:MTLResourceStorageModeShared];
+    ARMGT_CHECK(flat);
+    Resources bindings{MetalTessellationBuffer{flat,0,flat.length}};
+    id<MTLTexture> output=nil;
+    using Pixel=std::array<_Float16,4>;
+    std::vector<Pixel> input(480*16);
+    for (U y=0;y<16;++y) for (U x=0;x<480;++x) {
+        input[y*480+x]={_Float16(x),_Float16(y),_Float16((x+9*y)%30),_Float16(0)};
+    }
+    for (U slot : {0u,1u}) {
+        auto desc=[MTLTextureDescriptor new];
+        desc.textureType=MTLTextureType2D;
+        desc.pixelFormat=MTLPixelFormatRGBA16Float;
+        desc.width=slot?480:16;
+        desc.height=16;
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=slot?MTLTextureUsageShaderRead:MTLTextureUsageShaderWrite;
+        auto t=[queue.device newTextureWithDescriptor:desc];
+        ARMGT_CHECK(t);
+        bindings.push_back(t);
+        if (!slot) output=t;
+        else [t replaceRegion:MTLRegionMake2D(0,0,480,16) mipmapLevel:0 withBytes:input.data()
+                  bytesPerRow:480*sizeof(Pixel)];
+    }
+    kernel.Run(queue,f.dispatch,bindings);
+    std::array<Pixel,256> got{};
+    [output getBytes:got.data() bytesPerRow:16*sizeof(Pixel) fromRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0];
+    for (U y=0;y<16;++y) for (U x=0;x<16;++x) {
+        const auto& p=got[y*16+x];
+        ARMGT_CHECK(float(p[0])==30*y+14.5f && float(p[1])==float(x) &&
+                    float(p[2])==14.5f && float(p[3])==1.f);
+    }
+}
+
+void WeightedImages(id<MTLCommandQueue> queue, weighted_test::Shape shape, bool resize,
+                    int constant = -1) API_AVAILABLE(macos(14.0)) {
+    weighted_test::Fixture f(shape, resize);
+    const bool mask=shape==weighted_test::Shape::Volume;
+    const bool array=shape==weighted_test::Shape::Array;
+    if (constant >= 0) {
+        ARMGT_CHECK(mask && resize);
+        const std::array<U,8> view{0x1000,0x100000,0x70000000,
+            constant ? 0x94800249u : 0x94800000u,0x1fe000,0,0,0};
+        std::ranges::copy(view,f.in.begin());
+    }
+    std::optional<MetalDirectComputeOverwrite> proof;
+    auto kernel=Compile(queue.device,f.dispatch,f.guest,{.sky=true},
+                        [&](auto a,auto b){return f.Read(a,b);},&proof);
+    ARMGT_CHECK(proof && kernel.inputs.textures.size()==(constant<0?3:2));
+    const auto& words=kernel.inputs.flat_words;
+    auto flat=[queue.device newBufferWithBytes:words.data() length:words.size()*sizeof(U)
+                                       options:MTLResourceStorageModeShared];
+    ARMGT_CHECK(flat);
+    Resources bindings{MetalTessellationBuffer{flat,0,flat.length}};
+    const auto pack=[](float r,float g,float b) {
+        const auto c=[](float x,U bits) {
+            return x ? (std::bit_cast<U>(x)-(112u<<23))>>(23u-bits) : 0u;
+        };
+        return c(r,6)|(c(g,6)<<11)|(c(b,5)<<22);
+    };
+    id<MTLTexture> output=nil;
+    for (U slot=0;slot<kernel.inputs.textures.size();++slot) {
+        const bool first=slot==1 && constant<0;
+        auto desc=[MTLTextureDescriptor new];
+        desc.textureType=mask?MTLTextureType3D:array?MTLTextureType2DArray:MTLTextureType2D;
+        desc.pixelFormat=mask?MTLPixelFormatR8Unorm:MTLPixelFormatRG11B10Float;
+        desc.width=slot?f.iw:f.w;
+        desc.height=slot?f.ih:f.h;
+        desc.depth=mask?f.d:1;
+        desc.arrayLength=array?f.d:1;
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=slot?MTLTextureUsageShaderRead:MTLTextureUsageShaderWrite;
+        auto t=[queue.device newTextureWithDescriptor:desc];
+        ARMGT_CHECK(t);
+        bindings.push_back(t);
+        if (!slot) {
+            output=t;
+        } else if (mask) {
+            std::vector<std::uint8_t> pixels(f.iw*f.ih*f.d,first?255:0);
+            [t replaceRegion:MTLRegionMake3D(0,0,0,f.iw,f.ih,f.d) mipmapLevel:0 slice:0
+                   withBytes:pixels.data() bytesPerRow:f.iw bytesPerImage:f.iw*f.ih];
+        } else {
+            std::vector<U> pixels(f.iw*f.ih);
+            for (U z=0;z<f.d;++z) {
+                for (U i=0;i<pixels.size();++i) {
+                    pixels[i]=first?pack(i%f.iw<f.iw/2?4:8,0,0):pack(0,z<f.d/2?4:8,0);
+                }
+                [t replaceRegion:MTLRegionMake2D(0,0,f.iw,f.ih) mipmapLevel:0 slice:z
+                     withBytes:pixels.data() bytesPerRow:f.iw*4 bytesPerImage:f.iw*f.ih*4];
+            }
+        }
+    }
+    const auto check=[&](float alpha) {
+        auto* u=static_cast<U*>(flat.contents)+16;
+        u[20]=std::bit_cast<U>(alpha);
+        u[21]=std::bit_cast<U>(1-alpha);
+        kernel.Run(queue,f.dispatch,bindings);
+        if (mask) {
+            std::vector<std::uint8_t> got(f.w*f.h*f.d,0xa5);
+            [output getBytes:got.data() bytesPerRow:f.w bytesPerImage:f.w*f.h
+                 fromRegion:MTLRegionMake3D(0,0,0,f.w,f.h,f.d) mipmapLevel:0 slice:0];
+            const int expected=constant==0?0:int(std::lround(alpha*255));
+            ARMGT_CHECK(std::ranges::all_of(got,[&](int v){return std::abs(expected-v)<=1;}));
+            return;
+        }
+        std::vector<U> got(f.w*f.h);
+        for (U z=0;z<f.d;++z) {
+            [output getBytes:got.data() bytesPerRow:f.w*4 bytesPerImage:f.w*f.h*4
+                 fromRegion:MTLRegionMake2D(0,0,f.w,f.h) mipmapLevel:0 slice:z];
+            for (U i=0;i<got.size();++i) {
+                const U x=i%f.w;
+                float red=x<f.w/2?4:8;
+                if (f.iw!=f.w && x+1==f.w/2) red=5;
+                if (f.iw!=f.w && x==f.w/2) red=7;
+                ARMGT_CHECK(got[i]==pack(alpha*red,(1-alpha)*(z<f.d/2?4:8),0));
+            }
+        }
+    };
+    check(.25f);
+    check(.50f);
+}
+
+void VolumeScatter(id<MTLCommandQueue> queue, bool half, bool volume=false, bool zero_ramp=false)
+    API_AVAILABLE(macos(14.0)) {
+    scatter_test::Fixture f(half);
+    if (volume) f.ShadowVolume(zero_ramp);
+    // The short path requests mip 1 when the independent lighting term is 1.
+    if (!half) f.guest.code[56]=(f.guest.code[56]&~511u) | 242u;
+    std::optional<MetalDirectComputeOverwrite> proof;
+    auto kernel = Compile(queue.device, f.dispatch, f.guest, {.volume_light = true},
+                          [&](auto a, auto b) { return f.Read(a, b); }, &proof);
+    ARMGT_CHECK(proof && proof->additional.size()==1 && kernel.inputs.textures.size()==(volume?7:6));
+    const U w=f.words[100], h=f.words[101], d=f.words[102];
+    const auto region=MTLRegionMake3D(0,0,0,w,h,d);
+    const auto& words=kernel.inputs.flat_words;
+    auto flat=[queue.device newBufferWithBytes:words.data() length:words.size()*sizeof(U)
+                                        options:MTLResourceStorageModeShared];
+    ARMGT_CHECK(flat);
+    Resources bindings{MetalTessellationBuffer{flat,0,flat.length}};
+    id<MTLTexture> outputs[2]={nil,nil};
+    const auto pack=[](float r,float g,float b) {
+        const auto c=[](float x,U bits) {
+            return x ? (std::bit_cast<U>(x)-(112u<<23))>>(23u-bits) : 0u;
+        };
+        return c(r,6)|(c(g,6)<<11)|(c(b,5)<<22);
+    };
+    for(U slot=0;slot<kernel.inputs.textures.size();++slot) {
+        const bool cube=slot==2 || slot==3;
+        auto desc=[MTLTextureDescriptor new];
+        desc.textureType=slot<2?MTLTextureType3D:cube?MTLTextureType2DArray:MTLTextureType2D;
+        desc.pixelFormat=slot==5 ? MTLPixelFormatR16Float : MTLPixelFormatRG11B10Float;
+        desc.width=slot<2?w:slot==5?16:64;
+        desc.height=slot<2?h:slot==5?1:64;
+        desc.depth=slot<2?d:1;
+        desc.arrayLength=cube?6:1;
+        desc.mipmapLevelCount=cube?2:1;
+        if (slot==6) {
+            desc.textureType=MTLTextureType3D;
+            desc.pixelFormat=MTLPixelFormatR8Unorm;
+            desc.width=w; desc.height=h; desc.depth=d;
+        } else if (slot==5 && zero_ramp) {
+            desc.pixelFormat=MTLPixelFormatR8Unorm;
+            desc.width=1;
+        }
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=slot<2?MTLTextureUsageShaderWrite:MTLTextureUsageShaderRead;
+        id<MTLTexture> t=[queue.device newTextureWithDescriptor:desc];
+        ARMGT_CHECK(t);
+        bindings.push_back(t);
+        if(slot<2) {
+            outputs[slot]=t;
+        } else if(slot==6) {
+            std::vector<std::uint8_t> shadow(w*h*d,255);
+            [t replaceRegion:region mipmapLevel:0 slice:0 withBytes:shadow.data()
+                  bytesPerRow:w bytesPerImage:w*h];
+        } else if(slot==5 && zero_ramp) {
+            const std::uint8_t white = 255;
+            [t replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&white bytesPerRow:1];
+        } else if(slot==5) {
+            std::array<std::uint16_t,16> pixels{};
+            pixels.fill(0x3800); // 0.5
+            [t replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0
+                   withBytes:pixels.data() bytesPerRow:32];
+        } else {
+            for(U level=0;level<desc.mipmapLevelCount;++level) {
+                const auto len=64u>>level;
+                const U value=slot==2 ? pack(level ? 2 : 1, 0, 0) :
+                              slot==3 ? pack(0,level ? 4 : 3,0) : pack(5,6,7);
+                const std::vector<U> pixels(len*len,value);
+                for(U face=0;face<desc.arrayLength;++face) {
+                    [t replaceRegion:MTLRegionMake2D(0,0,len,len) mipmapLevel:level slice:face
+                           withBytes:pixels.data() bytesPerRow:len*4 bytesPerImage:len*len*4];
+                }
+            }
+        }
+    }
+    const auto check=[&](U a,U b) {
+        std::vector<U> result(w*h*d,0xffffffffu);
+        for(auto t:outputs)
+            [t replaceRegion:region mipmapLevel:0 slice:0 withBytes:result.data()
+                      bytesPerRow:w*4 bytesPerImage:w*h*4];
+        kernel.Run(queue,f.dispatch,bindings);
+        for(U j=0;j<2;++j) {
+            [outputs[j] getBytes:result.data() bytesPerRow:w*4 bytesPerImage:w*h*4
+                      fromRegion:region mipmapLevel:0 slice:0];
+            ARMGT_CHECK(std::ranges::all_of(result,[&](U v){return v==(j?b:a);}));
+        }
+    };
+    U* u=static_cast<U*>(flat.contents)+16;
+    const float ramp = zero_ramp ? 0.0f : 0.5f;
+    check(pack(5,6,7),pack(1,3,ramp));
+    u[64]=u[66]=std::bit_cast<U>(1.0f);
+    check(pack(5,6,7),half ? pack(1,3,ramp):pack(2,4,ramp));
+    if (volume) {
+        std::vector<std::uint8_t> mask(w*h*d);
+        id<MTLTexture> shadow=std::get<id<MTLTexture>>(bindings.back());
+        [shadow replaceRegion:region mipmapLevel:0 slice:0 withBytes:mask.data()
+                   bytesPerRow:w bytesPerImage:w*h];
+    } else u[123]=0x94800000u;
+    check(pack(5,6,7),half ? pack(1,3,0):pack(2,4,0));
+    u[76]=0;
+    check(pack(1,1,1),0);
 }
 
 void VolumeLight(id<MTLCommandQueue> queue, bool depth, bool zero_history) API_AVAILABLE(macos(14.0)) {
@@ -647,6 +883,44 @@ void Reduction(id<MTLCommandQueue> queue) API_AVAILABLE(macos(14.0)) {
     }
 }
 
+void StructuredRecords(id<MTLCommandQueue> queue) API_AVAILABLE(macos(14.0)) {
+    record_test::Fixture f;
+    constexpr U sentinel = 0xada0ffffu;
+    f.aux[22] |= 0xa500u; // V# padding, not the high address
+    f.table[2] = 37;     // first store enables lanes [0,37)
+    f.aux[23] = 51;      // tail loads read zero
+    f.table[6] = 60;     // physical destination has additional sentinel records
+    auto kernel = Compile(queue.device, f.dispatch, f.guest, {},
+                          [&](auto a, auto b) { return f.Read(a, b); });
+    const auto& words = kernel.inputs.flat_words;
+    auto flat = [queue.device newBufferWithBytes:words.data() length:words.size() * sizeof(U)
+                                          options:MTLResourceStorageModeShared];
+    std::array<U, 64*3> src{};
+    std::array<U, 64*2> aux{};
+    for (U i=0; i<src.size(); ++i) src[i] = 0x34000000u + i;
+    for (U i=0; i<aux.size(); ++i) aux[i] = 0x57000000u + i;
+    auto first = [queue.device newBufferWithBytes:src.data() length:sizeof(src) options:MTLResourceStorageModeShared];
+    auto second = [queue.device newBufferWithBytes:aux.data() length:sizeof(aux) options:MTLResourceStorageModeShared];
+    auto dst = [queue.device newBufferWithLength:64 * 5 * sizeof(U) options:MTLResourceStorageModeShared];
+    ARMGT_CHECK(flat && first && second && dst && kernel.inputs.guest_buffers.size()==3);
+    auto* out = static_cast<U*>(dst.contents);
+    std::fill_n(out, 64*5, sentinel);
+    const auto& buffers = kernel.inputs.guest_buffers;
+    kernel.Run(queue, f.dispatch, {
+        MetalTessellationBuffer{flat, 0, flat.length},
+        MetalTessellationBuffer{first, 0, first.length, false, buffers[0].byte_size},
+        MetalTessellationBuffer{second, 0, second.length, false, buffers[1].byte_size},
+        MetalTessellationBuffer{dst, 0, dst.length, false, buffers[2].byte_size}});
+    for (U i=0; i<64; ++i) {
+        ARMGT_CHECK(out[5*i] == (i<37 ? src[3*i+1] : sentinel));
+        ARMGT_CHECK(out[5*i+1] == (i<37 ? src[3*i+2] : sentinel));
+        ARMGT_CHECK(out[5*i+2] == (i<37 ? aux[2*i] : sentinel));
+        ARMGT_CHECK(out[5*i+3] == (i<37 ? aux[2*i+1] : sentinel));
+        // The last scalar store must use the restored EXEC and clamped bound.
+        ARMGT_CHECK(out[5*i+4] == (i>=60 ? sentinel : i<51 ? aux[2*i] : 0u));
+    }
+}
+
 void WaveOverwrite(id<MTLCommandQueue> queue) API_AVAILABLE(macos(14.0)) {
     wave_test::HalfSize f;
     std::optional<MetalDirectComputeOverwrite> proof;
@@ -1157,6 +1431,17 @@ int main() {
             if (!device) return 77;
             auto queue = [device newCommandQueue];
             ARMGT_CHECK(queue);
+            RowReduce(queue);
+            for (auto shape : {weighted_test::Shape::Plane,weighted_test::Shape::Array,
+                               weighted_test::Shape::Volume}) {
+                for (bool resize : {false,true}) WeightedImages(queue,shape,resize);
+            }
+            WeightedImages(queue,weighted_test::Shape::Volume,true,0);
+            WeightedImages(queue,weighted_test::Shape::Volume,true,1);
+            VolumeScatter(queue, false);
+            VolumeScatter(queue, true);
+            VolumeScatter(queue, false, true);
+            VolumeScatter(queue, false, true, true);
             for (bool depth : {false, true}) {
                 VolumeLight(queue, depth, false);
                 VolumeLight(queue, depth, true);
@@ -1165,6 +1450,7 @@ int main() {
                 VolumeSeed(queue, false, reverse);
                 VolumeSeed(queue, true, reverse);
             }
+            StructuredRecords(queue);
             Reduction(queue);
             CubeConvolve(queue);
             CubeFilter(queue, false);
