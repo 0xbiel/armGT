@@ -6,12 +6,81 @@ enum Renderer: String, CaseIterable {
     var folder: String { self == .main ? "main" : "direct" }
 }
 
+/// Pixel size of the image the renderer presents. GT7 draws at 1920 × 1080, so larger
+/// sizes are filled by the upscaler (or plain scaling when upscaling is off).
+enum OutputResolution: String, CaseIterable, Identifiable {
+    case hd720 = "720p", hd1080 = "1080p", qhd = "1440p", uhd = "4K", display = "Display"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .hd720: "1280 × 720"
+        case .hd1080: "1920 × 1080"
+        case .qhd: "2560 × 1440"
+        case .uhd: "3840 × 2160"
+        case .display: "Match display"
+        }
+    }
+    /// `display` is the largest 16:9 size that fits the screen's pixels.
+    func size(screenPixels: CGSize?) -> (width: Int, height: Int) {
+        switch self {
+        case .hd720: return (1280, 720)
+        case .hd1080: return (1920, 1080)
+        case .qhd: return (2560, 1440)
+        case .uhd: return (3840, 2160)
+        case .display:
+            guard let px = screenPixels, px.width >= 640, px.height >= 360 else { return (1920, 1080) }
+            let width = min(px.width, px.height * 16 / 9)
+            let w = Int(width) & ~15
+            return (w, w * 9 / 16 & ~1)
+        }
+    }
+}
+
+/// MetalFX modes; the raw values are the renderer's `--metalfx` arguments.
+enum Upscaler: String, CaseIterable, Identifiable {
+    case off, spatial, temporal
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: "Off"
+        case .spatial: "MetalFX Spatial"
+        case .temporal: "MetalFX Temporal"
+        }
+    }
+}
+
+struct GraphicsOptions: Equatable {
+    var width = 1920, height = 1080
+    var upscaler = Upscaler.off
+    var frameGeneration = false
+
+    static var frameGenerationAvailable: Bool {
+        if #available(macOS 26.0, *) { return true }
+        return false
+    }
+
+    var arguments: [String] {
+        var args = ["--fullscreen", "--width", String(width), "--height", String(height), "--metalfx", upscaler.rawValue]
+        if frameGeneration && Self.frameGenerationAvailable { args.append("--metalfx-frame-interp") }
+        return args
+    }
+
+    var summary: String {
+        var parts = ["\(width) × \(height)", "Fullscreen"]
+        if upscaler != .off { parts.append(upscaler.label) }
+        if frameGeneration && Self.frameGenerationAvailable { parts.append("Frame generation") }
+        if parts.count == 2 { parts.append("Metal") }
+        return parts.joined(separator: "   ·   ")
+    }
+}
+
 struct Session {
     let game, stage, daemon, fonts, modules, checkout: String
     let renderer: Renderer
     let hud: Bool
     let workers: Int
     let data: URL
+    var graphics = GraphicsOptions()
     static let fm = FileManager.default
 
     static func folder(_ path: String) -> Bool {
@@ -104,8 +173,7 @@ struct Session {
         var args = ["--stage", stage, "--app0", game, daemon.hasSuffix(".app") ? "--daemon-app" : "--daemon-bin", daemon,
                     "--guest-data", data.appendingPathComponent("saves").path,
                     "--daemon-log", data.appendingPathComponent("renderer.log").path,
-                    "--fullscreen", "--width", "1920", "--height", "1080", "--metalfx", "off",
-                    "--async-shaders", "--duration", "0", "--startup-timeout", "240"]
+                    "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
         if renderer == .main { args += ["--user-dir", data.appendingPathComponent("shaders").path] }
         else { args += ["--no-shader-cache"] }
         if hud { args += ["--metal-hud"] }

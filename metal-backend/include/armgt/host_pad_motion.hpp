@@ -20,11 +20,49 @@ struct HostVec3 {
 constexpr HostVec3 Ps4Acceleration(HostVec3 a) { return {-a.x, -a.z, a.y}; }
 constexpr HostVec3 Ps4AngularVelocity(HostVec3 w) { return {w.x, w.z, -w.y}; }
 
-// Integrates body-frame angular velocity into the orientation scePadReadState reports. It
-// starts at identity and returns there on scePadResetOrientation, as in shadPS4.
+// Integrates body-frame angular velocity into the orientation scePadReadState reports.
+// Identity is the controller lying flat, face up. The game turns on tilt correction
+// (scePadSetTiltCorrectionState), so pitch and roll follow gravity: Align() snaps them to
+// the measured gravity at connection and on scePadResetOrientation, and Update() pulls them
+// back toward it (Mahony filter) so gyro drift can't leave "straight" tilted. Only yaw is
+// relative to the last reset.
 class PadOrientation {
 public:
     void Reset() { q_ = {0, 0, 0, 1}; }
+
+    // Shortest rotation that takes the measured "up" (the accelerometer's gravity reaction,
+    // in the PS4 frame) to world up (+y). Falls back to identity without a usable reading.
+    void Align(HostVec3 accel) {
+        const float n = std::sqrt(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
+        if (!(n > 0.5f && n < 2.0f)) {
+            Reset();
+            return;
+        }
+        const HostVec3 u{accel.x / n, accel.y / n, accel.z / n};
+        // u x (0,1,0) = (-u.z, 0, u.x); 1 + u.(0,1,0) = 1 + u.y
+        const float w = 1.0f + u.y;
+        if (w < 1e-4f) {
+            q_ = {1, 0, 0, 0}; // upside down: half turn about x
+            return;
+        }
+        const float m = std::sqrt(u.z * u.z + u.x * u.x + w * w);
+        q_ = {-u.z / m, 0.0f, u.x / m, w / m};
+    }
+
+    // Gyro integration with a gravity correction. accel is in g; readings far from 1 g
+    // (shaking, turning hard) are ignored for the correction.
+    void Update(HostVec3 w, HostVec3 accel, float dt) {
+        const float n = std::sqrt(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
+        if (n > 0.85f && n < 1.15f && std::isfinite(n)) {
+            const HostVec3 a{accel.x / n, accel.y / n, accel.z / n};
+            const auto [x, y, z, qw] = q_;
+            // World up expressed in the body frame: R(q)^T * (0,1,0).
+            const HostVec3 v{2 * (x * y + qw * z), 1 - 2 * (x * x + z * z), 2 * (y * z - qw * x)};
+            const HostVec3 e{a.y * v.z - a.z * v.y, a.z * v.x - a.x * v.z, a.x * v.y - a.y * v.x};
+            w = {w.x + kTiltGain * e.x, w.y + kTiltGain * e.y, w.z + kTiltGain * e.z};
+        }
+        Integrate(w, dt);
+    }
 
     void Integrate(HostVec3 w, float dt) {
         const float rate = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z);
@@ -43,8 +81,46 @@ public:
 
     const std::array<float, 4>& Value() const { return q_; }
 
+    // rad/s of correction per unit of tilt error: about a 1 s time constant, slow enough
+    // that steering stays gyro-driven, fast enough that drift never builds up.
+    static constexpr float kTiltGain = 1.0f;
+
 private:
     std::array<float, 4> q_{0, 0, 0, 1}; // x, y, z, w
+};
+
+// Learns the gyro's zero-rate offset while the controller rests (still, reading 1 g) and
+// subtracts it, so a pad that isn't moving reports no rotation and yaw doesn't creep.
+class GyroBias {
+public:
+    HostVec3 Correct(HostVec3 w, HostVec3 accel, float dt) {
+        const HostVec3 c{w.x - bias_.x, w.y - bias_.y, w.z - bias_.z};
+        const float rate = std::sqrt(c.x * c.x + c.y * c.y + c.z * c.z);
+        const float g = std::sqrt(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
+        if (rate < kStillRate && std::fabs(g - 1.0f) < 0.06f && dt > 0) {
+            still_ += dt;
+            if (still_ >= kSettle) {
+                const float k = std::min(1.0f, dt / kTimeConstant);
+                bias_ = {Clamp(bias_.x + (w.x - bias_.x) * k), Clamp(bias_.y + (w.y - bias_.y) * k),
+                         Clamp(bias_.z + (w.z - bias_.z) * k)};
+            }
+        } else {
+            still_ = 0;
+        }
+        return {w.x - bias_.x, w.y - bias_.y, w.z - bias_.z};
+    }
+
+    HostVec3 Value() const { return bias_; }
+
+private:
+    static constexpr float kStillRate = 0.06f;    // rad/s, about 3.4 deg/s
+    static constexpr float kSettle = 0.5f;        // s still before learning
+    static constexpr float kTimeConstant = 2.0f;  // s
+    static constexpr float kMaxBias = 0.15f;      // rad/s
+    static float Clamp(float v) { return std::clamp(v, -kMaxBias, kMaxBias); }
+
+    HostVec3 bias_{};
+    float still_ = 0;
 };
 
 // Maps GameController touchpad positions (-1..1, +y at the top, exactly 0,0 with no finger)

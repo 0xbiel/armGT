@@ -89,6 +89,9 @@ struct Launcher: View {
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
     @AppStorage("workers") var workers = 6
+    @AppStorage("resolution") var resolution = OutputResolution.hd1080
+    @AppStorage("upscaler") var upscaler = Upscaler.off
+    @AppStorage("frameGeneration") var frameGeneration = false
     @AppStorage("checkout") var checkout = ""
     @AppStorage("trustedPaths") var trustedPaths = Data()
     @State private var showTrust = false
@@ -125,10 +128,24 @@ struct Launcher: View {
         if !dataRoot.isEmpty { return URL(fileURLWithPath: dataRoot).appendingPathComponent("armGT Data") }
         return URL.applicationSupportDirectory.appendingPathComponent("armGT Player")
     }
+    var screenPixels: CGSize? {
+        NSScreen.main.map { CGSize(width: $0.frame.width * $0.backingScaleFactor, height: $0.frame.height * $0.backingScaleFactor) }
+    }
+    var upscalerDetail: String {
+        switch upscaler {
+        case .off: "The game image is scaled to the output resolution without extra processing."
+        case .spatial: "Sharpens and upscales each frame on its own. Low cost and no ghosting."
+        case .temporal: "Combines several frames for a smoother, anti-aliased image. Motion is estimated from the image, so fast movement can ghost."
+        }
+    }
+    var graphicsOptions: GraphicsOptions {
+        let size = resolution.size(screenPixels: screenPixels)
+        return GraphicsOptions(width: size.width, height: size.height, upscaler: upscaler, frameGeneration: frameGeneration)
+    }
     var config: Session {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
-                data: root.appendingPathComponent(renderer.folder))
+                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -432,7 +449,7 @@ struct Launcher: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("ARMGT   /   PS4", systemImage: "flag.checkered").tracking(1.3).font(.system(size: 10, weight: .semibold)).foregroundStyle(.mint)
             Text("Gran Turismo 7").font(.system(size: 30, weight: .semibold))
-            Text("1920 × 1080   ·   Fullscreen   ·   Metal").font(.callout).foregroundStyle(.white.opacity(0.75))
+            Text(graphicsOptions.summary).font(.callout).foregroundStyle(.white.opacity(0.75))
             Button { page = .files } label: {
                 HStack { Text(game.isEmpty ? "Import game" : "Game files"); Image(systemName: "arrow.up.right") }.font(.callout.weight(.medium))
             }.buttonStyle(.plain).padding(.top, 7)
@@ -442,6 +459,8 @@ struct Launcher: View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack { Text("Graphics").font(.headline); Spacer(); Button("Edit") { page = .graphics }.buttonStyle(.borderless) }
+                HStack { Text("Resolution"); Spacer(); Text("\(graphicsOptions.width) × \(graphicsOptions.height)").monospacedDigit() }
+                HStack { Text("Upscaling"); Spacer(); Text(upscaler.label) }
                 HStack { Text("Shader workers"); Spacer(); Text("\(workers) + \(workers)").monospacedDigit() }
                 HStack { Text("Metal HUD"); Spacer(); Toggle("Metal HUD", isOn: $hud).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(busy) }
             }.panel()
@@ -539,8 +558,33 @@ struct Launcher: View {
         heading("Graphics", "Settings apply the next time you press Play.")
         rendererPicker.disabled(busy)
         VStack(alignment: .leading, spacing: 16) {
-            LabeledContent("Display", value: "1920 × 1080  ·  Fullscreen")
+            Text("Display").font(.headline)
+            Picker("Output resolution", selection: $resolution) {
+                ForEach(OutputResolution.allCases) { r in
+                    if r == .display {
+                        Text("Match display (\(r.size(screenPixels: screenPixels).width) × \(r.size(screenPixels: screenPixels).height))").tag(r)
+                    } else {
+                        Text(r.label).tag(r)
+                    }
+                }
+            }
+            Text("GT7 renders at 1920 × 1080 and always runs fullscreen. Higher output resolutions are filled in by the upscaler, or by plain scaling when upscaling is off.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
+            Text("Upscaling").font(.headline)
+            Picker("Upscaling", selection: $upscaler) {
+                ForEach(Upscaler.allCases) { Text($0.label).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            Text(upscalerDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Toggle("Frame generation · Experimental", isOn: $frameGeneration).toggleStyle(.switch).controlSize(.small)
+                .disabled(!GraphicsOptions.frameGenerationAvailable)
+            Text(GraphicsOptions.frameGenerationAvailable
+                 ? "MetalFX Frame Interpolation adds a generated frame between real ones whenever the game drops below about 55 FPS. Motion is estimated from the image, so fast scenes can show artifacts, and it adds a little input latency."
+                 : "Frame generation requires macOS 26 or newer.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.panel().disabled(busy)
+        VStack(alignment: .leading, spacing: 16) {
             Toggle("Metal performance HUD", isOn: $hud).toggleStyle(.switch).controlSize(.small)
             Divider()
             Picker("Shader workers", selection: $workers) {

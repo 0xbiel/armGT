@@ -209,6 +209,15 @@ struct SessionTests {
         for url in [bundle, inner] { precondition(getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) < 0) }
         precondition(getxattr(neighbor.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
         print("Quarantine clearing checks passed")
+        // Graphics options reach the renderer as its own flags.
+        precondition(GraphicsOptions().arguments == ["--fullscreen", "--width", "1920", "--height", "1080", "--metalfx", "off"])
+        let fx = GraphicsOptions(width: 3840, height: 2160, upscaler: .temporal, frameGeneration: true).arguments
+        precondition(fx.contains("3840") && fx.contains("2160") && fx.contains("temporal"))
+        precondition(fx.contains("--metalfx-frame-interp") == GraphicsOptions.frameGenerationAvailable)
+        precondition(OutputResolution.display.size(screenPixels: CGSize(width: 3456, height: 2234)) == (3456, 1944))
+        precondition(OutputResolution.display.size(screenPixels: CGSize(width: 5120, height: 2160)) == (3840, 2160))
+        precondition(OutputResolution.display.size(screenPixels: nil) == (1920, 1080))
+        print("Graphics option checks passed")
         let configured = session(.main, .main, tools: checkout, optional: tmp.path)
         precondition(configured.inputError == nil && configured.environment["ARMGT_JIT_SCRIPT"] == configured.jitScript)
         precondition(configured.arguments.contains("--fonts-dir") && configured.arguments.contains("--sys-modules-dir"))
