@@ -2,6 +2,11 @@ add_executable(test_protocol_ring test_protocol_ring.cpp)
 target_link_libraries(test_protocol_ring PRIVATE armgt_protocol)
 add_test(NAME protocol_ring COMMAND test_protocol_ring)
 
+add_executable(test_host_pad_motion test_host_pad_motion.cpp)
+target_include_directories(test_host_pad_motion PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/include")
+target_link_libraries(test_host_pad_motion PRIVATE armgt_protocol)
+add_test(NAME host_pad_motion COMMAND test_host_pad_motion)
+
 add_executable(test_aot_target_index test_aot_target_index.cpp)
 target_include_directories(test_aot_target_index PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
 add_test(NAME aot_target_index COMMAND test_aot_target_index)

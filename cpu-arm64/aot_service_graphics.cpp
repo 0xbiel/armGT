@@ -143,6 +143,7 @@ Libraries::VideoOut::VideoOutPort* g_active_vo_port = nullptr;
 // Latest pad input received from armgt-daemon.
 std::mutex g_pad_mutex;
 armgt::PadInput g_latest_pad{};
+std::optional<armgt::PadMotion> g_latest_motion;
 
 struct GuestPageProtection {
     int prot = PROT_READ | PROT_WRITE;
@@ -510,6 +511,11 @@ void ProcessOneReversePacket(const armgt::ReversePacket& pkt) {
         g_latest_pad = pkt.payload.pad;
         break;
     }
+    case armgt::ReverseOpcode::GuestPadMotion: {
+        std::scoped_lock lk{g_pad_mutex};
+        g_latest_motion = pkt.payload.motion;
+        break;
+    }
     case armgt::ReverseOpcode::GuestProtect: {
         ApplyGuestProtect(pkt.payload.protect.guest_vaddr, pkt.payload.protect.size_bytes,
                           pkt.payload.protect.perms);
@@ -861,6 +867,24 @@ void notify_runtime_ready() {
 armgt::PadInput latest_pad_input() {
     std::scoped_lock lk{g_pad_mutex};
     return g_latest_pad;
+}
+
+std::optional<armgt::PadMotion> latest_pad_motion() {
+    std::scoped_lock lk{g_pad_mutex};
+    return g_latest_motion;
+}
+
+void set_pad_vibration(uint8_t large_motor, uint8_t small_motor) {
+    g_client.SetPadVibration(large_motor, small_motor);
+}
+
+void set_pad_light_bar(std::optional<std::array<uint8_t, 3>> rgb) {
+    if (rgb) g_client.SetPadLightBar((*rgb)[0], (*rgb)[1], (*rgb)[2]);
+    else g_client.ResetPadLightBar();
+}
+
+void reset_pad_orientation() {
+    g_client.ResetPadOrientation();
 }
 
 }  // namespace armgt::aot

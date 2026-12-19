@@ -75,6 +75,7 @@ enum class ReverseOpcode : std::uint32_t {
     GuestPadInput = 6,
     VideoOutFlipCompleted = 7,
     VideoOutFlipRejected = 8,
+    GuestPadMotion = 9,
 };
 
 enum class GraphicsInterrupt : std::uint64_t {
@@ -93,6 +94,65 @@ struct PadInput {
     bool operator==(const PadInput&) const = default;
 };
 static_assert(sizeof(PadInput) == 12);
+
+// One touchpad contact in DS4 touchpad pixels (1920x950).
+struct PadTouchPoint {
+    std::uint16_t x;
+    std::uint16_t y;
+    std::uint8_t id;
+    std::uint8_t active;
+    std::uint8_t reserved[2];
+
+    bool operator==(const PadTouchPoint&) const = default;
+};
+static_assert(sizeof(PadTouchPoint) == 8);
+
+// Motion sensors and touchpad in the PS4 controller frame: x right, y out of the face
+// (up when the pad lies flat), z toward the player.
+struct PadMotion {
+    std::array<float, 4> orientation;      // x, y, z, w
+    std::array<float, 3> acceleration;     // g; reaction to gravity, so flat reads +1 on y
+    std::array<float, 3> angular_velocity; // rad/s
+    std::array<PadTouchPoint, 2> touches;
+    std::uint64_t reserved;
+
+    bool operator==(const PadMotion&) const = default;
+};
+static_assert(sizeof(PadMotion) == 64);
+
+// Controller output requested by the game. The guest stores these words in spare
+// bytes of SharedSessionLayout; the daemon applies the latest values.
+inline constexpr std::uint32_t kPadLightBarSet = 1u << 24;
+constexpr std::uint32_t PackPadVibration(std::uint8_t large_motor, std::uint8_t small_motor) {
+    return large_motor | (std::uint32_t{small_motor} << 8);
+}
+constexpr std::uint32_t PackPadLightBar(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    return kPadLightBarSet | r | (std::uint32_t{g} << 8) | (std::uint32_t{b} << 16);
+}
+
+struct PadFeedback {
+    std::uint8_t large_motor = 0;
+    std::uint8_t small_motor = 0;
+    bool light_bar_set = false; // false: restore the controller's own colour
+    std::array<std::uint8_t, 3> light_bar{};
+    std::uint32_t orientation_resets = 0;
+
+    bool operator==(const PadFeedback&) const = default;
+};
+
+constexpr PadFeedback UnpackPadFeedback(std::uint32_t vibration, std::uint32_t light_bar,
+                                        std::uint32_t orientation_resets) {
+    PadFeedback out{};
+    out.large_motor = static_cast<std::uint8_t>(vibration);
+    out.small_motor = static_cast<std::uint8_t>(vibration >> 8);
+    out.light_bar_set = (light_bar & kPadLightBarSet) != 0;
+    if (out.light_bar_set) {
+        out.light_bar = {static_cast<std::uint8_t>(light_bar), static_cast<std::uint8_t>(light_bar >> 8),
+                         static_cast<std::uint8_t>(light_bar >> 16)};
+    }
+    out.orientation_resets = orientation_resets;
+    return out;
+}
 
 enum class Status : std::int32_t {
     Ok = 0,
@@ -257,6 +317,7 @@ struct alignas(64) ReversePacket {
             std::uint8_t bytes[64];
         } writeback;
         PadInput pad;
+        PadMotion motion;
         VideoOutFlipPayload video_flip;
         std::array<std::uint8_t, 96> raw;
     } payload{};
@@ -344,6 +405,11 @@ struct alignas(64) SharedSessionLayout {
     alignas(64) std::atomic<std::uint64_t> rev_ring_write_idx{0};
     alignas(64) std::atomic<std::uint64_t> rev_ring_read_idx{0};
     alignas(64) std::atomic<std::uint64_t> protect_ack_seq{0};
+    // Guest -> daemon controller output in this cache line's spare bytes, so the layout and
+    // protocol version stay unchanged. Older peers leave them zero or ignore them.
+    std::atomic<std::uint32_t> pad_vibration{0};          // PackPadVibration
+    std::atomic<std::uint32_t> pad_light_bar{0};          // PackPadLightBar, 0 = controller default
+    std::atomic<std::uint32_t> pad_orientation_resets{0}; // incremented by scePadResetOrientation
 
     // Dedicated synchronous RPC mailbox (guest threads serialize via client mutex)
     alignas(64) RpcMailbox rpc{};
@@ -357,5 +423,8 @@ struct alignas(64) SharedSessionLayout {
     // Lock-free SPSC reverse notification ring (daemon -> guest)
     alignas(64) ReversePacket rev_ring[kReverseRingCapacity]{};
 };
+// The pad output words must stay inside protect_ack_seq's cache line.
+static_assert(offsetof(SharedSessionLayout, pad_orientation_resets) + 4 <= offsetof(SharedSessionLayout, rpc));
+static_assert(offsetof(SharedSessionLayout, rpc) == 384);
 
 } // namespace armgt

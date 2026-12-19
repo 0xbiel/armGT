@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -712,6 +713,20 @@ int main(int argc, char** argv) {
                     last_metal_pad = host_pad;
                 }
 #endif
+#ifdef ARMGT_HAS_SHADGT_RECOMPILER
+                const bool host_controller = !live_input_only; // Scripted runs stay deterministic.
+#else
+                const bool host_controller = true;
+#endif
+                if (host_controller) {
+                    const auto feedback = bridge.ReadPadFeedback();
+                    static std::optional<armgt::PadMotion> sent_motion;
+                    const auto motion = metal_backend->ReadHostPadMotion(feedback.orientation_resets);
+                    if (motion && motion != sent_motion && bridge.TryEmitGuestPadMotion(*motion)) {
+                        sent_motion = motion;
+                    }
+                    metal_backend->ApplyHostPadFeedback(feedback);
+                }
             }
 #endif
             std::this_thread::sleep_for(std::chrono::milliseconds(4));

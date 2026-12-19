@@ -259,6 +259,26 @@ bool RendererBridge::EmitGuestPadInput(const PadInput& input) {
     return PushReversePacket(pkt);
 }
 
+bool RendererBridge::TryEmitGuestPadMotion(const PadMotion& motion) {
+    // Sensor samples are frequent and replaceable. Never let them fill the ring ahead of a
+    // guest that is not draining it yet, or crowd out protects and GPU events.
+    if (!session_ || session_->client_connected.load(std::memory_order_acquire) == 0) return false;
+    const auto used = session_->rev_ring_write_idx.load(std::memory_order_relaxed) -
+                      session_->rev_ring_read_idx.load(std::memory_order_acquire);
+    if (used >= kReverseRingCapacity / 4) return false;
+    ReversePacket pkt{};
+    pkt.opcode = ReverseOpcode::GuestPadMotion;
+    pkt.payload.motion = motion;
+    return TryPushReversePackets({&pkt, 1});
+}
+
+PadFeedback RendererBridge::ReadPadFeedback() const noexcept {
+    if (!session_) return {};
+    return UnpackPadFeedback(session_->pad_vibration.load(std::memory_order_relaxed),
+                             session_->pad_light_bar.load(std::memory_order_relaxed),
+                             session_->pad_orientation_resets.load(std::memory_order_relaxed));
+}
+
 bool RendererBridge::EmitGuestEqueueAdd(std::int64_t eq, std::uint64_t ident, std::int16_t filter,
                                         std::uint16_t flags, std::uint32_t fflags,
                                         std::int64_t data, std::uint64_t udata, int mode,
