@@ -49,6 +49,62 @@ void CheckOrientation() {
     ARMGT_CHECK(o.Value()[3] == 1.0f && o.Value()[0] == 0.0f);
 }
 
+// R(q) * v: body vector to world.
+armgt::HostVec3 Rotate(const std::array<float, 4>& q, armgt::HostVec3 v) {
+    const auto [x, y, z, w] = q;
+    return {(1 - 2 * (y * y + z * z)) * v.x + 2 * (x * y - w * z) * v.y + 2 * (x * z + w * y) * v.z,
+            2 * (x * y + w * z) * v.x + (1 - 2 * (x * x + z * z)) * v.y + 2 * (y * z - w * x) * v.z,
+            2 * (x * z - w * y) * v.x + 2 * (y * z + w * x) * v.y + (1 - 2 * (x * x + y * y)) * v.z};
+}
+
+bool IsLevelUp(const std::array<float, 4>& q, armgt::HostVec3 accel, float eps) {
+    const float n = std::sqrt(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z);
+    const auto up = Rotate(q, {accel.x / n, accel.y / n, accel.z / n});
+    return Near(up.x, 0, eps) && Near(up.y, 1, eps) && Near(up.z, 0, eps);
+}
+
+void CheckTiltCorrection() {
+    using armgt::HostVec3;
+    // Held like a wheel: pitched 40 deg toward the player and rolled 25 deg to the right.
+    const float p = 0.698f, r = 0.436f;
+    const HostVec3 held{-std::sin(r) * std::cos(p), std::cos(r) * std::cos(p), std::sin(p)};
+    armgt::PadOrientation o;
+    o.Align(held);
+    ARMGT_CHECK(IsLevelUp(o.Value(), held, 1e-4f));
+    // Pure roll: the right side goes down, so body +x points below the horizon.
+    o.Align({-std::sin(r), std::cos(r), 0});
+    const auto right = Rotate(o.Value(), {1, 0, 0});
+    ARMGT_CHECK(Near(right.y, -std::sin(r)) && Near(right.z, 0));
+    o.Align({0, -1, 0}); // face down
+    ARMGT_CHECK(IsLevelUp(o.Value(), {0, -1, 0}, 1e-4f));
+    o.Align({0, 0, 0});
+    ARMGT_CHECK(o.Value()[3] == 1.0f);
+
+    // Started flat (the old identity) while actually held tilted, with a biased gyro: the
+    // correction brings "up" back to gravity instead of keeping the start pose forever.
+    o.Reset();
+    for (int i = 0; i < 2500; ++i) o.Update({0.02f, -0.01f, 0.03f}, held, 0.004f); // 10 s
+    ARMGT_CHECK(IsLevelUp(o.Value(), held, 0.05f));
+    // Shaking (not 1 g) doesn't feed the correction.
+    armgt::PadOrientation shaken;
+    shaken.Update({0, 0, 0}, {0, 3.0f, 0}, 0.004f);
+    ARMGT_CHECK(shaken.Value()[3] == 1.0f);
+}
+
+void CheckGyroBias() {
+    armgt::GyroBias bias;
+    const armgt::HostVec3 rest{0, 1, 0};
+    const armgt::HostVec3 offset{0.02f, -0.015f, 0.01f};
+    armgt::HostVec3 w{};
+    for (int i = 0; i < 5000; ++i) w = bias.Correct(offset, rest, 0.004f); // 20 s at rest
+    ARMGT_CHECK(Near(w.x, 0, 2e-3f) && Near(w.y, 0, 2e-3f) && Near(w.z, 0, 2e-3f));
+    // A real turn isn't learned as bias and passes through (minus the learned offset).
+    const auto turning = bias.Correct({1.5f, 0, 0}, rest, 0.004f);
+    ARMGT_CHECK(Near(turning.x, 1.5f - 0.02f, 2e-3f));
+    for (int i = 0; i < 250; ++i) bias.Correct({1.5f, 0, 0}, rest, 0.004f);
+    ARMGT_CHECK(Near(bias.Value().x, 0.02f, 2e-3f));
+}
+
 void CheckTouch() {
     armgt::PadTouchTracker touch;
     ARMGT_CHECK(!touch.Update(0, 0, 0).active);
@@ -96,6 +152,8 @@ void CheckSharedWords() {
 int main() {
     CheckAxes();
     CheckOrientation();
+    CheckTiltCorrection();
+    CheckGyroBias();
     CheckTouch();
     CheckFeedbackWords();
     CheckSharedWords();

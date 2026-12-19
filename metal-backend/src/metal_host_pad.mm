@@ -139,6 +139,8 @@ struct HostPad::State {
     bool split_motors = false;
 
     PadOrientation orientation;
+    GyroBias gyro_bias;
+    bool align_orientation = true; // snap tilt to gravity on the first motion sample
     PadTouchTracker touch;
     std::uint32_t orientation_resets = 0;
     std::chrono::steady_clock::time_point last_poll{};
@@ -153,6 +155,8 @@ struct HostPad::State {
         ReleaseController();
         controller = c;
         orientation.Reset();
+        gyro_bias = {};
+        align_orientation = true;
         touch = {};
         applied.reset();
         if (!c) return;
@@ -210,7 +214,7 @@ PadMotion HostPad::Poll(std::uint32_t orientation_resets) {
         if (orientation_resets != s.orientation_resets) {
             if (s.logged_resets++ < 3) std::fprintf(stderr, "[armgt-input] Game reset controller orientation\n");
             s.orientation_resets = orientation_resets;
-            s.orientation.Reset();
+            s.align_orientation = true;
         }
         if (!c) return NeutralPadMotion();
 
@@ -219,9 +223,15 @@ PadMotion HostPad::Poll(std::uint32_t orientation_resets) {
         if (motion && motion.hasRotationRate) {
             const GCRotationRate r = motion.rotationRate;
             const GCAcceleration a = motion.acceleration;
-            const HostVec3 w = Ps4AngularVelocity({float(r.x), float(r.y), float(r.z)});
             const HostVec3 g = Ps4Acceleration({float(a.x), float(a.y), float(a.z)});
-            s.orientation.Integrate(w, dt);
+            const HostVec3 w =
+                s.gyro_bias.Correct(Ps4AngularVelocity({float(r.x), float(r.y), float(r.z)}), g, dt);
+            if (s.align_orientation && (g.x != 0 || g.y != 0 || g.z != 0)) {
+                s.orientation.Align(g);
+                s.align_orientation = false;
+            } else {
+                s.orientation.Update(w, g, dt);
+            }
             out.orientation = s.orientation.Value();
             out.acceleration = {g.x, g.y, g.z};
             out.angular_velocity = {w.x, w.y, w.z};
@@ -246,10 +256,11 @@ PadMotion HostPad::Poll(std::uint32_t orientation_resets) {
             s.next_trace = now + std::chrono::seconds(1);
             std::fprintf(stderr,
                          "[armgt-input] motion q=(%.2f %.2f %.2f %.2f) accel=(%.2f %.2f %.2f) gyro=(%.2f %.2f %.2f) "
-                         "touch=%u:%u,%u %u:%u,%u\n",
+                         "bias=(%.3f %.3f %.3f) touch=%u:%u,%u %u:%u,%u\n",
                          out.orientation[0], out.orientation[1], out.orientation[2], out.orientation[3],
                          out.acceleration[0], out.acceleration[1], out.acceleration[2], out.angular_velocity[0],
-                         out.angular_velocity[1], out.angular_velocity[2], out.touches[0].active, out.touches[0].x,
+                         out.angular_velocity[1], out.angular_velocity[2], s.gyro_bias.Value().x,
+                         s.gyro_bias.Value().y, s.gyro_bias.Value().z, out.touches[0].active, out.touches[0].x,
                          out.touches[0].y, out.touches[1].active, out.touches[1].x, out.touches[1].y);
         }
         return out;

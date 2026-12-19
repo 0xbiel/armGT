@@ -77,11 +77,11 @@ The helper downloads pinned CPU dependencies, builds the compiler and stages the
 
 ## Play and troubleshoot
 
-- The app starts fullscreen at **1920 × 1080** with the Metal HUD. Lower **Shader workers** if other apps slow down. The two numbers control separate worker pools.
+- The app starts fullscreen at **1920 × 1080** with the Metal HUD. In **Graphics**, choose the output resolution (up to 4K, or match your display), MetalFX upscaling (Spatial or Temporal) and experimental frame generation (macOS 26 or later). GT7 renders at 1920 × 1080, so larger outputs are filled in by the upscaler. Lower **Shader workers** if other apps slow down. The two numbers control separate worker pools.
 - The app doesn’t impose the development memory cutoff, free-space reserve or shader-cache budget. Keep space available for swap, shaders and saves.
 - **Storage** shows the shadGT cache size on disk and file count. Choose **Clear Cache** and confirm while no session is running. This removes recognized shader and pipeline files from the app’s current data location, not saves, game files, logs or CPU code. Expect some stutter as shaders rebuild. Direct has no persistent shader cache.
 - **Open Data** opens this renderer’s saves and logs (`session.log`, `renderer.log`). The default is `~/Library/Application Support/armGT Player/main/`. Changing data location does not move existing saves.
-- **Controllers.** DualShock 4 (tested) and DualSense work over Bluetooth or USB, including motion sensors (gyro steering), touchpad touches, rumble and the light bar. Other controllers that macOS recognizes work for buttons and sticks. The keyboard works too: arrows are the D-pad, WASD the left stick, Return ✕, Esc ○, Shift throttle and Option brake. Motion, touches, rumble and the light bar need the 0.3.1 renderer and a native stage built from armGT 0.3.1 or later; older stages keep working without them.
+- **Controllers.** DualShock 4 (tested) and DualSense work over Bluetooth or USB, including motion sensors (gyro steering, with tilt kept level by gravity), touchpad touches, rumble and the light bar. Other controllers that macOS recognizes work for buttons and sticks. The keyboard works too: arrows are the D-pad, WASD the left stick, Return ✕, Esc ○, Shift throttle and Option brake. Motion, touches, rumble and the light bar need the 0.3.1 renderer and a native stage built from armGT 0.3.1 or later; older stages keep working without them.
 - If a renderer is missing, choose `armGT Renderer.app`, **not** `armGT.app`. If an external drive is missing, reconnect it before starting.
 
 <details>
