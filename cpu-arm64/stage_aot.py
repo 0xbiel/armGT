@@ -379,6 +379,8 @@ def parallel_targets(images, roots, host_exports, instruction_limit, observed, g
     import multiprocessing
     starts = sorted({im.base + offset for im in images for offset in roots[im.path.name]
                      if im.base + offset in im.function_starts})
+    if not starts:  # No unwind table: discover from entry points instead of splitting empty ranges.
+        return startup_targets(images, roots, host_exports, instruction_limit, observed, guard_acquire)
     size = (len(starts) + jobs - 1) // jobs
     chunks = []
     for i in range(0, len(starts), size):
@@ -673,11 +675,11 @@ def build_runtime_dylib(runtime_dir: Path, dylib_path: Path, jobs: int | None = 
     return rebuilt
 
 
-def link_runtime(include_dir, object_list, output):
+def link_runtime(include_dir, object_list, output, jobs=None):
     """Build libarmgt_runtime.dylib and link the thin guest Mach-O executable against it."""
     include_dir = Path(include_dir)
     dylib_path = include_dir / "libarmgt_runtime.dylib"
-    build_runtime_dylib(include_dir, dylib_path)
+    build_runtime_dylib(include_dir, dylib_path, jobs)
     clang = subprocess.check_output(["xcrun", "--find", "clang++"], text=True).strip()
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     here = Path(__file__).resolve().parent
@@ -997,7 +999,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
                 obj = copy.relative_to(package)
             kept.append(obj)
         (runtime / "objects.txt").write_text("".join(f"{obj}\n" for obj in kept))
-        link_runtime(runtime, object_list, package / "armgt-game")
+        link_runtime(runtime, object_list, package / "armgt-game", jobs)
         os.rename(package, destination)
     print(f"Staged {len(targets)} native entry points in {destination}")
 

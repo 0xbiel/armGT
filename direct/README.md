@@ -1,21 +1,10 @@
 # armGT Direct
 
-The native Metal renderer can run a second, experimental shader compiler on its background workers. For a supported draw it decodes GCN, verifies the vertex fetch and fragment inputs, generates AIR, then uses the installed Metal tools to assemble and link a library. The renderer still creates and validates the Metal pipeline. A cached pipeline saves compilation work but each draw must supply its current descriptors, vertices and indices.
+For a normal build and launch, follow the [Direct quick start](../README.md). This branch decodes supported GCN draws into Metal AIR and skips unsupported passes. It does not fall back to shadGT. The renderer uses the installed Metal tools to assemble and link libraries. Even cached pipelines need current descriptors, vertices and indices.
 
-## Trying both shader stages
+## Shader cache diagnostics
 
-The current AIR target requires macOS 27.2 or later and a compatible Metal toolchain. Use the native renderer with asynchronous shaders. Add these variables to the environment of a single test launch.
-
-```sh
-export ARMGT_METAL_ASYNC_SHADERS=1
-export ARMGT_DIRECT_SHADERS=1
-export ARMGT_DIRECT_VERTEX=1
-export ARMGT_DIRECT_VERTEX_CACHE=1
-export ARMGT_DIRECT_COMBINE_STAGES=1
-export ARMGT_DIRECT_TRACE=1
-```
-
-With only the fragment option enabled, the ordinary compiler still produces the vertex stage. With both stages enabled, a worker can assemble a new vertex and fragment pair together. A vertex cache hit lets the worker build just the new fragment. If combining fails, the worker tries separate libraries. Unsupported shaders and failed draw checks retain the ordinary compiler path.
+Use `ARMGT_DIRECT_TRACE=1` for diagnostics, not as a requirement for normal launches. The Direct-only renderer selects both shader stages automatically.
 
 The vertex cache is scoped to the current renderer and device. It holds up to 192 entries and shares the 256 MiB shader input budget with the pipeline cache. This budget covers charged shader inputs. Metal objects, native tool processes and renderer allocations also use memory.
 

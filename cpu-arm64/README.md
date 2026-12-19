@@ -2,12 +2,27 @@
 
 The GT7 launcher executes a thin arm64 Mach-O built from the supplied PS4 ELF files. Rellume lifts startup functions into LLVM IR at build time. Clang and LLVM produce the executable's arm64 instructions. The stage also contains relocated ELF segments used as data. The host maps these pages without execute permission. Calls to PS4 libraries use their module-qualified import identities.
 
-## Build and stage
+## Quick setup
+
+If `armgt-game`, `image-*.bin` and `runtime/` already exist, use the [launcher guide](../README.md) instead of rebuilding. For CUSA24769 v1.71, install Xcode and Homebrew, then run from the project root:
+
+```sh
+brew install cmake python meson ninja llvm freetype
+bash macos/prepare-stage.sh "/path/to/Game/elf"
+```
+
+The input must contain a decrypted `eboot.bin` and matching `sce_module/*.prx`. This does not unpack a ZIP or PKG. The helper uses LLVM 22 or 23 (`LLVM_PREFIX` selects the installation), builds patched Rellume, prepares fallback fonts and compiles the full stage with two jobs by default. `CMAKE_BUILD_PARALLEL_LEVEL` sets the job count. The first run needs network access. Without `ARMGT_SHADGT_DIR` the helper fetches a pinned shadGT **runtime** checkout, not a graphics compiler for main.
+
+Choose `local/native-cpu-tools/aot-stage` as **Native stage**. Keep the checkout and `Game/elf` available for on-demand compilation. The helper accepts an optional second argument for an unused absolute output path. Never publish the stage, game, local dependencies or caches.
+
+## Manual compiler setup (advanced)
+
+The example below builds a minimal startup stage, not the full game. For graphics and font services, use the helper above, which sets up the shadGT sources and generated font inputs.
 
 The verified compiler uses LLVM 22.1.4 and Rellume commit `62a32d40154ef4735c2ee230ee090c12375e695b`. Apply `rellume-high-byte.patch`, `rellume-count-zeros.patch`, `rellume-vex-compare.patch`, `rellume-bextr.patch`, and `rellume-report-unsupported.patch` from this directory in that order and build Rellume with x86-64 input enabled. Point CMake at that build's library and the Rellume headers.
 
 ```sh
-cmake -S . -B local/native-cpu-build -DARMGT_BUILD_GUEST_CPU=ON \
+cmake -S . -B local/native-cpu-build -DARMGT_CPU_ONLY=ON \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_DIR=/path/to/llvm/lib/cmake/llvm \
   -DRELLUME_INCLUDE_DIR=/path/to/rellume/include \
@@ -19,8 +34,6 @@ local/native-cpu-tools/venv/bin/python cpu-arm64/stage_aot.py /path/to/elf \
   local/native-cpu-tools/aot-stage \
   --compiler local/native-cpu-build/cpu-arm64/armgt-recompile \
   --entry eboot.bin+0x33499a0
-python3 scripts/launch_gt7_armgt.py --preflight
-python3 scripts/launch_gt7_armgt.py
 ```
 
 Use a fresh staging directory for each build and pass `--stage DIRECTORY` to the launcher to select it. The extra entry above is an indirect allocator callback observed in GT7 CUSA24769 v1.71. Other versions need their own indirect targets. Keep stages private alongside the source dump.
@@ -66,7 +79,7 @@ With `ARMGT_STUB_UNKNOWN=1`, an unimplemented import returns 0 and is logged onc
 
 ## Verified scope
 
-The staged v1.71 executable initialized `libSceFios2.prx` and `libc.prx`, entered `eboot.bin`, and called GT7's allocator through its relocated callback table. Native runs with Direct Metal reached the World Map and completed races at Blue Moon Bay and Special Stage Route X. The native stage uses Rellume and LLVM at build time and calls compiled arm64 functions at runtime. The Unicorn files in this checkout belong to the earlier CPU prototype.
+The staged v1.71 executable initialized `libSceFios2.prx` and `libc.prx`, entered `eboot.bin`, and called GT7's allocator through its relocated callback table. Native runs with the shadGT-based Metal renderer on `main` reached the World Map and completed races at Blue Moon Bay and Special Stage Route X. The native stage uses Rellume and LLVM at build time and calls compiled arm64 functions at runtime. The Unicorn files in this checkout belong to the earlier CPU prototype.
 
 The runtime reports seven logical guest CPUs. Default thread attributes use the same affinity mask (`0x7f`) as the current-thread query. This matters for software that derives its worker pool size by counting bits in the mask. Relink an existing stage after changing the runtime.
 

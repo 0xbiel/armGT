@@ -525,3 +525,4 @@ inline std::optional<MetalVerifiedComputeProgram> Compile(
     return out;
 }
 } // namespace armgt::metal::cube_projection
+

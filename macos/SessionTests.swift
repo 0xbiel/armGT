@@ -1,0 +1,257 @@
+// Build with Session.swift and ShaderCache.swift. Optional integration arguments: build-root, game, stage, checkout.
+import Foundation
+
+@main
+struct SessionTests {
+    static func main() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("armGT test \(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        func file(_ path: String, _ contents: String = "") throws {
+            let url = tmp.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        let args = CommandLine.arguments
+        precondition(args.count == 1 || args.count == 5)
+        let integration = args.count == 5
+        let build = integration ? args[1] : tmp.path
+        let game = integration ? args[2] : tmp.path + "/game"
+        let stage = integration ? args[3] : tmp.path + "/stage"
+        let checkout = integration ? args[4] : tmp.path + "/repo"
+        func session(_ mode: Renderer, _ binary: Renderer, tools: String = "", optional: String = "") -> Session {
+            Session(game: game, stage: stage, daemon: build + "/\(binary.folder)/daemon/armGT Renderer.app",
+                    fonts: optional, modules: optional, checkout: tools, renderer: mode, hud: mode == .main,
+                    workers: 6, data: tmp.appendingPathComponent(mode.folder))
+        }
+        if !integration {
+            precondition(session(.main, .main).inputError != nil)
+            try file("game/sce_sys/param.sfo")
+            try file("game/elf/eboot.bin")
+            try file("stage/armgt-game")
+            try file("stage/runtime/libarmgt_runtime.dylib")
+            try file("main/daemon/armGT Renderer.app/Contents/MacOS/armgt-daemon", "[armgt-shader-delay]")
+            try file("direct/daemon/armGT Renderer.app/Contents/MacOS/armgt-daemon", "[armgt-direct-only]")
+            precondition(session(.main, .main).inputError != nil) // Missing stage image.
+            try file("stage/image-1-0.bin")
+            try file("repo/local/native-cpu-tools/venv/bin/python")
+            try file("repo/local/native-cpu-build/cpu-arm64/armgt-recompile")
+            try file("repo/cpu-arm64/jit_one.py")
+        }
+        precondition(session(.main, .main, tools: tmp.path).inputError != nil)
+        precondition(session(.main, .main, optional: tmp.path + "/offline").inputError != nil)
+        let picked = try Session.gameFolder(from: URL(fileURLWithPath: game + "/sce_sys/param.sfo"))
+        precondition(picked.path == game)
+        do { _ = try Session.gameFolder(from: tmp.appendingPathComponent("GAME.PKG")); fatalError("accepted package") }
+        catch let error as LaunchError { precondition(error.message.contains(".pkg")) }
+
+        let cache = ShaderCache(root: tmp.appendingPathComponent("test data"))
+        let empty = try cache.measure()
+        precondition(empty.files == 0 && empty.bytes == 0)
+        for path in ["main/saves/save.bin", "main/renderer.log", "main/jit/function.dylib", "direct/shaders/armgt_spirv_msl_v1.bin", "main/shaders/personal.bin"] {
+            try file("test data/" + path, "keep")
+        }
+        let stores = ["armgt_gcn_stages_0a1bcdef.bin", "armgt_spirv_msl_v2.bin", "armgt_msl_warm_v1.bin",
+                      "armgt_spirv_msl_v2.bin.idx", "armgt_gcn_stages_0a1bcdef.bin.idx",
+                      "armgt_metal_pipeline_archives_v2/\(UUID().uuidString).bin", "armgt_pso_v1/block-12.metalarc",
+                      "armgt_metallib_31_safe_v1/\(String(repeating: "b", count: 64)).metallib"]
+        for name in stores { try file("test data/main/shaders/" + name, String(repeating: "x", count: 16384)) }
+        let save = cache.root.appendingPathComponent("main/saves/save.bin")
+        let linked = cache.directory.appendingPathComponent("armgt_spirv_msl_v1.bin")
+        try fm.createSymbolicLink(at: linked, withDestinationURL: save)
+        let initial = try cache.measure()
+        precondition(initial.files == stores.count && initial.bytes > 0)
+        let locks = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/armGT")
+        try fm.createDirectory(at: locks, withIntermediateDirectories: true)
+        let lock = open(locks.appendingPathComponent("launch.lock").path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0o600)
+        precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0, "Run tests with armGT sessions closed")
+        do { try cache.clear(); fatalError("cleared a running session’s files") } catch is LaunchError {}
+        close(lock)
+        let unchanged = try cache.measure()
+        precondition(unchanged.files == stores.count)
+        try cache.clear()
+        let cleared = try cache.measure()
+        precondition(cleared.files == 0 && cleared.bytes == 0)
+        for path in ["main/saves/save.bin", "main/renderer.log", "main/jit/function.dylib", "direct/shaders/armgt_spirv_msl_v1.bin", "main/shaders/personal.bin"] {
+            let value = try String(contentsOf: cache.root.appendingPathComponent(path), encoding: .utf8)
+            precondition(value == "keep")
+        }
+        precondition(fm.fileExists(atPath: linked.path))
+        let otherRoot = tmp.appendingPathComponent("other data")
+        try fm.createSymbolicLink(at: otherRoot, withDestinationURL: cache.root)
+        do { try ShaderCache(root: otherRoot).clear(); fatalError("followed symlink") } catch is LaunchError {}
+        print("Import, shader size, session lock and selective cache clearing passed")
+        // Package installs through a stand-in tool that speaks PkgTool.Core's output format.
+        let fake = tmp.appendingPathComponent("fake-pkgtool")
+        try Data(#"""
+        #!/bin/bash
+        verb=$1; shift
+        if [[ $1 == --passcode ]]; then
+          if [[ $2 != AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ]]; then
+            echo "System.Security.Cryptography.CryptographicException: Padding is invalid and cannot be removed."; exit 134
+          fi
+          shift 2
+        fi
+        pkg=$1; tag=$(basename "$pkg")
+        [[ $tag == slow* ]] && sleep 5
+        if [[ $verb == pkg_listentries ]]; then
+          echo "Offset      Size      Flags      Index Enc? Name"
+          i=0
+          while IFS=$'\t' read -r size name; do
+            if [[ $name == ENTRY:* ]]; then printf '0x1000      0x%X      00000000   %s          %s\n' "$size" "$i" "${name#ENTRY:}"; fi
+            i=$((i+1))
+          done < "$pkg"
+          printf '0x2800      0x100     E0000000   99    3    IMAGE_KEY\n'
+          exit 0
+        fi
+        if [[ $verb == pkg_extractentry ]]; then
+          size=$(sed -n "$(( $2 + 1 ))p" "$pkg" | cut -f1)
+          yes "$tag" | head -c "$size" > "$3"; exit 0
+        fi
+        total=0; n=0
+        while IFS=$'\t' read -r size name; do
+          [[ $name == ENTRY:* ]] && continue
+          if [[ $verb == pkg_list ]]; then printf '%s\t%s\n' "$size" "$name"
+          else
+            rel=${name#/uroot/}; out="$2/$rel"
+            if [[ -f $out && $(stat -f %z "$out") == "$size" ]]; then total=$((total+size)); continue; fi
+            mkdir -p "$(dirname "$out")"
+            yes "$tag" | head -c "$size" > "$out.partial"; mv "$out.partial" "$out"
+            total=$((total+size)); printf 'PROGRESS\t%s\tTOTAL\t%s\n' "$total" "$name"
+          fi
+          n=$((n+1))
+        done < "$pkg"
+        [[ $verb == pkg_list ]] && printf 'TOTAL\t%s files\t%s bytes\n' "$n" "$(awk -F'\t' '$2 !~ /^ENTRY:/ {s+=$1} END{print s+0}' "$pkg")"
+        exit 0
+        """#.utf8).write(to: fake)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fake.path)
+        // PROGRESS carries the running and total byte counts; fill in the total per package.
+        func package(_ name: String, _ files: [(Int, String)]) throws -> URL {
+            let url = tmp.appendingPathComponent("pkgs/" + name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(files.map { "\($0.0)\t\($0.1)\n" }.joined().utf8).write(to: url)
+            let total = files.filter { !$0.1.hasPrefix("ENTRY:") }.reduce(0) { $0 + $1.0 }
+            var script = try String(contentsOf: fake, encoding: .utf8)
+            script = script.replacingOccurrences(of: "\\tTOTAL\\t", with: "\\t\(total)\\t")
+            try Data(script.utf8).write(to: tmp.appendingPathComponent("tool-" + name))
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmp.appendingPathComponent("tool-" + name).path)
+            return url
+        }
+        func importer(_ pkg: URL, _ code: String = "") -> PackageImport {
+            PackageImport(tool: tmp.appendingPathComponent("tool-" + pkg.lastPathComponent), package: pkg, passcode: code)
+        }
+        precondition(PackageImport.toolError("") != nil && PackageImport.toolError(fake.path) == nil)
+        precondition(PackageImport.passcodeError("") == nil && PackageImport.passcodeError(String(repeating: "A", count: 32)) == nil)
+        precondition(PackageImport.passcodeError("short") != nil && PackageImport.passcodeError(String(repeating: "/", count: 32)) != nil)
+        let baseFiles = [(10, "ENTRY:PARAM_SFO"), (100, "/uroot/eboot.bin"), (50, "/uroot/data/a.bin"), (0, "/uroot/data/empty.bin"), (7, "ENTRY:ICON0_PNG"), (5, "ENTRY:LICENSE_DAT")]
+        let basePkg = try package("BASE.pkg", baseFiles)
+        let listing = try await importer(basePkg).list()
+        precondition(listing.game && listing.bytes == 167 && listing.entries.count == 3 && listing.sys.count == 2)
+        let gameDir = tmp.appendingPathComponent("installed/BASE")
+        try importer(basePkg).claim(gameDir)
+        let seen = ProgressBox()
+        try await importer(basePkg).extract(listing, into: gameDir) { seen.set($0) }
+        precondition(seen.last.done == 150 && seen.last.total == 150 && seen.last.fraction == 1)
+        precondition(PackageImport.size(gameDir.appendingPathComponent("sce_sys/param.sfo")) == 10)
+        precondition(PackageImport.size(gameDir.appendingPathComponent("sce_sys/icon0.png")) == 7)
+        precondition(PackageImport.remaining(listing, in: gameDir) == 0)
+        let pickedGame = try Session.gameFolder(from: gameDir)
+        precondition(pickedGame.path == gameDir.path)
+        // An interrupted install resumes; another package can't take over the folder.
+        try fm.removeItem(at: gameDir.appendingPathComponent("data/a.bin"))
+        precondition(PackageImport.remaining(listing, in: gameDir) == 50)
+        try importer(basePkg).claim(gameDir)
+        try await importer(basePkg).extract(listing, into: gameDir) { _ in }
+        precondition(PackageImport.remaining(listing, in: gameDir) == 0)
+        let otherPkg = try package("OTHER.pkg", baseFiles)
+        do { try importer(otherPkg).claim(gameDir); fatalError("mixed two packages") } catch is LaunchError {}
+        // Updates replace same-size files, keep the rest and leave no staging folder behind.
+        let updatePkg = try package("PATCH.pkg", [(12, "ENTRY:PARAM_SFO"), (100, "/uroot/eboot.bin")])
+        let updateListing = try await importer(updatePkg).list()
+        let staging = tmp.appendingPathComponent("installed/.BASE update PATCH")
+        try importer(updatePkg).claim(staging)
+        try await importer(updatePkg).extract(updateListing, into: staging) { _ in }
+        try PackageImport.merge(updateListing, from: staging, into: gameDir)
+        let eboot = try String(contentsOf: gameDir.appendingPathComponent("eboot.bin"), encoding: .utf8)
+        precondition(eboot.hasPrefix("PATCH.pkg") && PackageImport.size(gameDir.appendingPathComponent("sce_sys/param.sfo")) == 12)
+        precondition(PackageImport.size(gameDir.appendingPathComponent("data/a.bin")) == 50 && !fm.fileExists(atPath: staging.path))
+        let addon = try package("ADDON.pkg", [(4, "/uroot/data/extra.bin")])
+        let addonListing = try await importer(addon).list()
+        precondition(!addonListing.game)
+        // Unsafe paths, wrong passcodes and cancellation.
+        let evil = try package("EVIL.pkg", [(1, "ENTRY:PARAM_SFO"), (1, "/uroot/../../escape")])
+        do { _ = try await importer(evil).list(); fatalError("accepted unsafe path") } catch let e as LaunchError { precondition(e.message.contains("unsafe")) }
+        do { _ = try await importer(basePkg, String(repeating: "B", count: 32)).list(); fatalError("wrong passcode") }
+        catch let e as LaunchError { precondition(e.message.contains("decrypted")) }
+        let unlocked = try await importer(basePkg, String(repeating: "A", count: 32)).list()
+        precondition(unlocked.bytes == 167)
+        let slow = try package("slow.pkg", baseFiles)
+        let started = Date()
+        let pending = Task { try await importer(slow).list() }
+        try await Task.sleep(for: .milliseconds(300))
+        pending.cancel()
+        do { _ = try await pending.value; fatalError("not cancelled") } catch is CancellationError {}
+        precondition(Date().timeIntervalSince(started) < 3, "cancel didn't stop the tool")
+        print("Package listing, install, resume, update, passcode and cancel checks passed")
+        // Trusting a renderer clears the download flag inside its bundle only.
+        let bundle = tmp.appendingPathComponent("Downloaded Renderer.app")
+        let inner = bundle.appendingPathComponent("Contents/MacOS/armgt-daemon")
+        let neighbor = tmp.appendingPathComponent("neighbor.bin")
+        try file("Downloaded Renderer.app/Contents/MacOS/armgt-daemon")
+        try file("neighbor.bin")
+        let flag = Array("0081;00000000;Safari;".utf8)
+        for url in [bundle, inner, neighbor] {
+            precondition(setxattr(url.path, "com.apple.quarantine", flag, flag.count, 0, 0) == 0)
+        }
+        Session.clearQuarantine(bundle.path)
+        for url in [bundle, inner] { precondition(getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) < 0) }
+        precondition(getxattr(neighbor.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
+        print("Quarantine clearing checks passed")
+        let configured = session(.main, .main, tools: checkout, optional: tmp.path)
+        precondition(configured.inputError == nil && configured.environment["ARMGT_JIT_SCRIPT"] == configured.jitScript)
+        precondition(configured.arguments.contains("--fonts-dir") && configured.arguments.contains("--sys-modules-dir"))
+        for mode in Renderer.allCases {
+            let config = session(mode, mode)
+            precondition(config.inputError == nil)
+            let values = config.arguments
+            for flag in ["--stage-cache-mib", "--min-free-space-mib", "--memory-limit-mib", "--memory-limit-only"] {
+                precondition(!values.contains(flag))
+            }
+            precondition(values.contains("--fullscreen") && values.contains("1920") && values.contains("1080"))
+            precondition(values.contains(game) && values.contains(stage) && values.contains(config.daemon))
+            precondition(values.contains("--no-shader-cache") == (mode == .direct))
+            precondition(values.contains("--user-dir") == (mode == .main))
+            precondition(values.contains("--metal-hud") == (mode == .main))
+            precondition(!values.contains("--fonts-dir") && !values.contains("--sys-modules-dir"))
+            precondition(config.environment["ARMGT_JIT_CACHE_DIR"]?.hasPrefix(config.data.path + "/jit/") == true)
+            precondition(config.environment["ARMGT_JIT_PYTHON"] == "/usr/bin/false")
+            precondition(config.environment["ARMGT_METAL_COMPILE_THREADS"] == "6")
+            precondition(config.environment["ARMGT_METAL_ASYNC_SHADER_THREADS"] == "6")
+            let other = session(mode, mode == .main ? .direct : .main)
+            do { try other.checkRenderer(); fatalError("accepted wrong renderer") } catch is LaunchError {}
+            if mode == .direct {
+                guard #available(macOS 27.2, *) else { continue }
+            }
+            try config.checkRenderer()
+            if integration {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.arguments = ["-E", "-s", "-B", build + "/armGT.app/Contents/Resources/launch_gt7_armgt.py", "--preflight"] + values
+                proc.environment = config.environment
+                try proc.run()
+                proc.waitUntilExit()
+                precondition(proc.terminationStatus == 0)
+            }
+            print("\(mode.rawValue) session checks passed")
+        }
+    }
+}
+
+final class ProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = PackageImport.Progress()
+    func set(_ p: PackageImport.Progress) { lock.withLock { value = p } }
+    var last: PackageImport.Progress { lock.withLock { value } }
+}

@@ -1,51 +1,103 @@
-# armGT Direct
+# armGT · Direct
 
-Experimental **Gran Turismo 7 (PS4) → Apple Silicon** port for macOS.
-This branch translates supported PS4 shaders directly to Metal AIR. The game
-and renderer run as native arm64 processes, without Wine or Rosetta.
+Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silicon Mac. The native arm64 game process and Metal renderer run without Wine or Rosetta.
 
-## What works
+**Experimental renderer.** This branch translates supported shaders directly to Metal AIR. Unsupported passes are skipped, not sent to shadGT. Lighting, scenery, menus and some tracks are still incomplete. For the more complete renderer, use [main](https://github.com/0xbiel/armGT/tree/main). The published race measurements are for main.
 
-The Direct renderer reaches a race at Suzuka. The HUD, circuit outlines and
-parts of the cars render, but the road, sky and surrounding scenery can be
-missing. Home lighting and the pre-race camera are also incomplete.
+[Direct compiler](direct/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Offline comparisons](compare/README.md)
 
-For the more complete shadGT-based renderer, use [`main`](https://github.com/0xbiel/armGT/tree/main).
-The race results in this repository describe that renderer, not Direct.
+## Download
 
-[Direct compiler notes](direct/README.md) · [Renderer architecture](docs/ARCHITECTURE.md) · [Offline comparisons](compare/README.md)
+Get `armGT-<version>-macOS-arm64.zip` from [Releases](https://github.com/0xbiel/armGT/releases). It contains the launcher and both renderers with their libraries included, so you don't need Homebrew to play. Keep the unzipped folder together. macOS asks once before opening an app that isn't notarized: open **armGT.app**, then choose **Open Anyway** in **System Settings → Privacy & Security**. No game files, native stages, firmware, fonts, keys or package tools are included.
 
-## Build on Mac
+## Already have the app?
 
-Use an Apple Silicon Mac with Xcode, Python 3, CMake 3.24 or newer, and
-Homebrew installations of SPIRV-Tools, SPIRV-Cross and glslang.
-The Direct daemon builds without shadGT. Preparing a native game stage is a
-separate step and still uses external dependencies.
+Unzip the launcher if necessary, open **armGT.app**, and choose **Direct**. You need three things:
+
+| Choose | What to select |
+| --- | --- |
+| Game folder | Your **extracted game**, the parent of `sce_sys/param.sfo`, with the rest of the game data. Not a ZIP or just the `elf` folder. To start from a `.pkg`, see [Install from your own package](#install-from-your-own-package). |
+| Native stage | A matching folder containing `armgt-game`, `image-*.bin` and `runtime/libarmgt_runtime.dylib`. [Make one below](#prepare-a-native-stage-once) if needed. |
+| Direct renderer | `build/direct/daemon/armGT Renderer.app` from this branch. This is separate from the launcher. |
+
+In **Game files**, drop the extracted game folder or its `sce_sys/param.sfo` file to import it in place. The original files stay where they are. Switch renderers in **Overview** or **Graphics**.
+
+Use only trusted builds: the stage and renderer execute native code. Press **Play**. The app remembers your choices. Use **Stop** or close the game window to finish.
+
+**Do I need a PS4 system folder?** No full firmware folder or separate PS4 fonts are required for this setup. The stage builder generates fallback font data locally. Optional fonts and system modules can be selected under **Game files → Optional files**. They are **not** the game’s own `sce_module/*.prx`, which you need when building a stage. armGT itself includes no package tool or keys.
+
+### Install from your own package
+
+If you dumped the game from your own console as a `.pkg`, the launcher can extract it with a package tool you supply:
+
+1. Build or download [LibOrbisPkg](https://github.com/maxton/LibOrbisPkg)'s `PkgTool.Core` with the `pkg_list` and `pkg_extract_resumable` verbs. It needs the .NET runtime.
+2. In **Game files → Install from package**, choose `PkgTool.Core`. Enter the passcode only if your package needs one.
+3. Click **Install Game…**, choose the base `.pkg`, then a destination drive with room for the whole game. Then click **Apply Update…** with the v1.71 update `.pkg`. You can also drop a `.pkg` onto the page.
+
+Interrupted installs resume where they stopped. An update is extracted next to the game folder first and then replaces the older files, so the base game stays usable if it's interrupted. Packages that need console-bound keys can't be opened by `PkgTool.Core`.
+
+## Build the app and renderer
+
+Use a native Apple Silicon Terminal, Xcode, Homebrew, CMake 3.24+ and Python 3.10+. The launcher itself targets macOS 14+. The renderer also needs the Homebrew SPIRV-Tools libraries at run time.
+
+Direct requires **macOS 27.2 or newer** and the Xcode Metal toolchain. Check that `xcrun --find metal-as` and `xcrun --find metallib` both return paths. Building the renderer does not require shadGT. The separate CPU staging step uses some shadGT runtime sources.
 
 ```sh
-cmake -S . -B build/direct -DCMAKE_BUILD_TYPE=Release \
-  -DARMGT_SPIRV_ROOT="$(brew --prefix)"
-cmake --build build/direct --target armgt-daemon --parallel 2
+git clone --branch armgt-direct https://github.com/0xbiel/armGT.git armGT-direct
+cd armGT-direct
+brew install cmake python spirv-cross spirv-tools
+bash macos/build.sh
+open build/armGT.app
 ```
 
-This builds the renderer only. Follow the [native CPU guide](cpu-arm64/README.md)
-to prepare a game stage with LLVM and patched Rellume. Keep the stage and
-all game data outside Git.
+Already have a renderer? From the repository root run `bash macos/build.sh --launcher-only` instead. This builds just the launcher. If you move it, choose the renderer manually. The local build is ad-hoc signed, not notarized.
 
-## Run with a prepared stage
+To package just the launcher and its matching source, run `bash macos/package.sh`. It creates `build/armGT-launcher.zip` and `build/armGT-launcher-source.zip` from a fixed file list. Neither ZIP includes a renderer, game, native stage, fonts, firmware, keys, saves or caches.
 
-From the repository root, replace the two example paths with your own:
+## Prepare a native stage once
+
+**Skip this if you have a matching stage.** Start in the repository root. Supply your own prepared, decrypted ELF files from the tested game version:
+
+```text
+Game/
+  sce_sys/param.sfo
+  elf/
+    eboot.bin
+    sce_module/*.prx
+  …other game files
+```
+
+```sh
+brew install meson ninja llvm freetype
+bash macos/prepare-stage.sh "/path/to/Game/elf"
+```
+
+The helper downloads pinned CPU dependencies, builds the compiler and stages the game under `local/native-cpu-tools/aot-stage`. This is a long build. Use LLVM 22 or 23, allow space for temporary objects, and keep the checkout and stage private. Pass a **new absolute directory** as the second argument to stage elsewhere. Existing stages are never overwritten. For on-demand compilation select this repository’s root under **Compiler checkout** in the app. [CPU details and manual setup](cpu-arm64/README.md).
+
+## Play and troubleshoot
+
+- The app starts fullscreen at **1920 × 1080** with the Metal HUD. Lower **Shader workers** if other apps slow down. The two numbers control separate worker pools.
+- The app doesn’t impose the development memory cutoff, free-space reserve or shader-cache budget. Keep space available for swap, shaders and saves.
+- **Storage** shows the shadGT cache size on disk and file count. Choose **Clear Cache** and confirm while no session is running. This removes recognized shader and pipeline files from the app’s current data location, not saves, game files, logs or CPU code. Expect some stutter as shaders rebuild. Direct has no persistent shader cache.
+- **Open Data** opens this renderer’s saves and logs (`session.log`, `renderer.log`). The default is `~/Library/Application Support/armGT Player/direct/`. Changing data location does not move existing saves.
+- If a renderer is missing, choose `armGT Renderer.app`, **not** `armGT.app`. If an external drive is missing, reconnect it before starting.
+
+<details>
+<summary>Run from Terminal instead of the app</summary>
+
+Run from the checkout root. Adjust both paths. Add `--preflight` to check the native executable, renderer path and any requested resource limits without starting a game. It does not validate game content. Remove that flag to play; press Ctrl+C to stop.
 
 ```sh
 python3 scripts/launch_gt7_armgt.py \
-  --stage /path/to/arm64-stage \
-  --app0 /path/to/game-data \
-  --daemon-bin build/direct/daemon/armgt-daemon \
-  --fullscreen --width 1920 --height 1080 --duration 0
+  --app0 "/path/to/Game" --stage "$PWD/local/native-cpu-tools/aot-stage" \
+  --daemon-app "$PWD/build/direct/daemon/armGT Renderer.app" --no-shader-cache \
+  --guest-data "$HOME/Library/Application Support/armGT Player/direct/saves" \
+  --fullscreen --width 1920 --height 1080 --metal-hud --async-shaders --duration 0
 ```
 
-The stage contains `armgt-game`; the game data directory contains `sce_sys`.
-Close the game window or press Ctrl+C in the terminal to stop.
+For a bounded development run, append `--memory-limit-mib 10490 --memory-limit-only --min-free-space-mib 23842`. These flags are optional and aren’t used by the app.
+
+</details>
 
 ## Credits
 

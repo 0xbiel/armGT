@@ -499,3 +499,4 @@ bool DirectQuadCommands::Encode(id<MTLCommandBuffer> commands, const MetalDirect
     return true;
 }
 } // namespace armgt::metal
+

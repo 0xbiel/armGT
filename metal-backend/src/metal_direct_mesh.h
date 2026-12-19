@@ -588,3 +588,5 @@ kernel void indexed_surface(device const uint* d [[buffer(0)]],
     }
 };
 } // namespace armgt::metal::surface
+
+
