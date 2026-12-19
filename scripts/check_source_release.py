@@ -11,6 +11,8 @@ def git(*args):
 allowed = {'.c', '.cpp', '.mm', '.h', '.hpp', '.inc', '.S', '.metal', '.py', '.sh',
            '.zsh', '.cmake', '.in', '.patch', '.plist', '.md'}
 blocked = {'assets', 'local', 'build', 'dist', 'launcher', '.codex', 'external'}
+launcher_sources = {PurePosixPath('macos') / name for name in
+                    ('Launcher.swift', 'Session.swift', 'ShaderCache.swift', 'PackageImport.swift', 'Icon.swift', 'SessionTests.swift')}
 seen = set()
 for rev in git('rev-list', *(sys.argv[1:] or ['HEAD'])).splitlines():
     for row in git('ls-tree', '-rz', rev).split(b'\0'):
@@ -22,7 +24,7 @@ for rev in git('rev-list', *(sys.argv[1:] or ['HEAD'])).splitlines():
         path = PurePosixPath(name.decode())
         if (mode not in (b'100644', b'100755') or blocked.intersection(path.parts)
                 or path.name in ('package_app.py', 'extract_ps4_pkg.py')
-                or (path.suffix not in allowed and path.name not in {'CMakeLists.txt', 'requirements.txt', 'LICENSE', 'VERSION', '.gitignore'})):
+                or (path not in launcher_sources and path.suffix not in allowed and path.name not in {'CMakeLists.txt', 'requirements.txt', 'LICENSE', 'VERSION', '.gitignore'})):
             sys.exit(f'Unexpected release entry: {path}')
         data = git('cat-file', 'blob', oid)
         if b'\0' in data or b'/Users/' + b'biel/' in data:

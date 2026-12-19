@@ -35,8 +35,12 @@ if(ARMGT_BUILD_SHADGT_RENDERER)
 endif()
 
 option(ARMGT_BUILD_GUEST_CPU "Build the native macOS arm64 guest CPU recompiler" OFF)
-if(ARMGT_BUILD_GUEST_CPU)
+option(ARMGT_CPU_ONLY "Configure only the CPU staging tools, without renderer dependencies" OFF)
+if(ARMGT_BUILD_GUEST_CPU OR ARMGT_CPU_ONLY)
     add_subdirectory(cpu-arm64)
+endif()
+if(ARMGT_CPU_ONLY)
+    return()
 endif()
 
 if(ARMGT_BUILD_TESTS)

@@ -7,3 +7,5 @@ The following files carry GPL-2.0-or-later notices from the shadPS4 Emulator Pro
 
 - [Metal display detiling](metal-backend/src/metal_display_detile.metal) — © 2025
 - [Fragment shader runtime](shadgt-arm64/src/shadgt_fragment_runtime.hpp) — © 2024–2026
+
+The launcher can run a separately installed [LibOrbisPkg](https://github.com/maxton/LibOrbisPkg) `PkgTool.Core` (LGPL-3.0) that you choose. armGT does not include or distribute it.
