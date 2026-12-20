@@ -1,4 +1,8 @@
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    add_executable(test_aot_livery test_aot_livery.cpp)
+    target_include_directories(test_aot_livery PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    add_test(NAME aot_livery COMMAND test_aot_livery)
+
     add_executable(test_aot_direct_output test_aot_direct_output.cpp
         "${PROJECT_SOURCE_DIR}/cpu-arm64/native_direct_memory.cpp")
     target_include_directories(test_aot_direct_output PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")

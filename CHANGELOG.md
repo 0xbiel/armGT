@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.8 · December 20, 2026
+
+- Car customization: speed up livery texture compression on Apple Silicon. The runtime checks for the supported GT7 1.71 encoder and uses the original code when it doesn't match.
+- Existing compatible stages receive the optimization through **Update runtime on Play**. No stage rebuild is needed.
+
 ## 0.3.7 · December 20, 2026
 
 - shadGT: keep compute counter updates and interrupts in order across batches. This fixed the idle screensaver freeze in local testing.

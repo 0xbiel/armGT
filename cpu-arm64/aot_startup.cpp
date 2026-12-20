@@ -2,6 +2,7 @@
 #include "aot_runtime_api.hpp"
 #include "aot_direct_output.hpp"
 #include "aot_target_index.hpp"
+#include "aot_livery.hpp"
 #include "native_direct_memory.hpp"
 #include "aot_memory_access.hpp"
 #include <mach/mach_time.h>
@@ -1072,6 +1073,40 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                              static_cast<unsigned long long>(kMacPrtAperture1));
             } else {
                 mach_vm_deallocate(mach_task_self(), probe, 0x4000);
+            }
+        }
+    }
+    if (!std::getenv("ARMGT_DISABLE_LIVERY_SIMD") && !runtime.coverage.file) {
+        namespace liv = armgt::aot::livery;
+        static Runtime::TargetFn original, finish;
+        const auto pc = desc->executable_base + liv::entry;
+        finish = runtime.lookup_fast_target(desc->executable_base + liv::last);
+        const auto* text = reinterpret_cast<const unsigned char*>(pc);
+        constexpr size_t length = liv::end - liv::entry;
+        if (finish && runtime.lookup_fast_target(pc) && armgt::aot::accessible(text, length, VM_PROT_READ) &&
+            liv::matches({text, length})) {
+            original = runtime.override_fast_target(pc, [](ThreadState* s) {
+                if (armgt::aot::livery::project(*s)) finish(s);
+                else original(s);
+            });
+            static Runtime::TargetFn fitOriginal, fitFinish;
+            static Address guard;
+            const auto base = desc->executable_base;
+            const auto* fitText = reinterpret_cast<const unsigned char*>(base + liv::fit);
+            const auto* slot = reinterpret_cast<const void*>(base + liv::guardSlot);
+            constexpr size_t fitLength = liv::entry - liv::fit;
+            fitFinish = runtime.lookup_fast_target(base + liv::fitLast);
+            if (fitFinish && runtime.lookup_fast_target(base + liv::fit) &&
+                armgt::aot::accessible(fitText, fitLength, VM_PROT_READ) &&
+                armgt::aot::accessible(slot, sizeof(Address), VM_PROT_READ) &&
+                liv::load<Address>(base + liv::guardSlot) == desc->guard_address &&
+                armgt::aot::accessible(reinterpret_cast<const void*>(base + liv::scales), 64, VM_PROT_READ) &&
+                liv::matchesFit({fitText, fitLength}, base + liv::scales)) {
+                guard = desc->guard_address;
+                fitOriginal = runtime.override_fast_target(base + liv::fit, [](ThreadState* s) {
+                    if (armgt::aot::livery::covariance(*s, guard)) fitFinish(s);
+                    else fitOriginal(s);
+                });
             }
         }
     }
