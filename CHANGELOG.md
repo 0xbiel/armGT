@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.7 · December 20, 2026
+
+- shadGT: keep compute counter updates and interrupts in order across batches. This fixed the idle screensaver freeze in local testing.
+- Native runtime: return a display buffer to the game only after the renderer confirms the flip, rather than at submission.
+
 ## 0.3.6 · December 20, 2026
 
 - Garage: skip draws that require unsupported graphics storage writes instead of discarding the whole frame. The affected effect may still be missing.

@@ -107,9 +107,6 @@ armgt::Client g_client;
 std::mutex g_connect_mutex;
 std::atomic<bool> g_connected{false};
 std::atomic<bool> g_stop_reverse{false};
-std::mutex g_early_flip_mutex;
-std::condition_variable g_early_flip_cv;
-uint32_t g_early_flips_in_flight = 0;
 std::atomic<uint64_t> g_submit_count{0};
 thread_local bool g_notify_submit_idle = false;
 
@@ -167,7 +164,6 @@ std::atomic<bool> g_fault_handler_installed{false};
 
 void CleanupScratchFile() {
     g_stop_reverse.store(true, std::memory_order_release);
-    g_early_flip_cv.notify_all();
     if (g_scratch_fd >= 0) {
         ::close(g_scratch_fd);
         g_scratch_fd = -1;
@@ -467,14 +463,6 @@ u64* FindVideoOutLabel(std::uintptr_t address) {
     return &port->buffer_labels[offset / sizeof(u64)];
 }
 
-bool EarlySubmitFlipEnabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("ARMGT_EARLY_SUBMIT_FLIP");
-        return !env || std::strcmp(env, "0") != 0;
-    }();
-    return enabled;
-}
-
 void CompleteVideoOutFlip(Libraries::VideoOut::VideoOutPort& port, s32 buffer_index,
                           s64 flip_arg, bool is_eop, u64 ident, int16_t filter, u64 udata) {
     if (FramePacingTrace()) g_pace_last_flip_ns.store(PaceNowNs(), std::memory_order_relaxed);
@@ -539,15 +527,6 @@ void ProcessOneReversePacket(const armgt::ReversePacket& pkt) {
     }
     case armgt::ReverseOpcode::VideoOutFlipCompleted: {
         const auto& flip = pkt.payload.video_flip;
-        if (flip.handle == 1 && !flip.is_eop && flip.buffer_index >= 0) {
-            std::unique_lock elk{g_early_flip_mutex};
-            if (g_early_flips_in_flight > 0) {
-                --g_early_flips_in_flight;
-                elk.unlock();
-                g_early_flip_cv.notify_all();
-                break;
-            }
-        }
         auto* port = g_active_vo_port;
         if (port && flip.handle == 1 && flip.buffer_index >= -1 &&
             flip.buffer_index < static_cast<s32>(port->buffer_labels.size())) {
@@ -562,18 +541,6 @@ void ProcessOneReversePacket(const armgt::ReversePacket& pkt) {
     }
     case armgt::ReverseOpcode::VideoOutFlipRejected: {
         const auto& flip = pkt.payload.video_flip;
-        if (flip.handle == 1 && !flip.is_eop && flip.buffer_index >= 0) {
-            std::unique_lock elk{g_early_flip_mutex};
-            if (g_early_flips_in_flight > 0) {
-                --g_early_flips_in_flight;
-                elk.unlock();
-                g_early_flip_cv.notify_all();
-                std::fprintf(stderr, "[armgt-native-gpu] VideoOut flip rejected (early, buffer=%d arg=%lld status=%d)\n",
-                             flip.buffer_index, static_cast<long long>(flip.flip_arg),
-                             static_cast<int32_t>(pkt.flags));
-                break;
-            }
-        }
         auto* port = g_active_vo_port;
         if (port && flip.handle == 1 && !flip.is_eop) {
             std::scoped_lock lk{port->port_mutex};
@@ -1192,6 +1159,9 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, boo
         if (is_eop) ++port->flip_status.gc_queue_num;
         ++port->flip_status.flip_pending_num;
     }
+    // A successful ring push only queues the flip. The reverse reader can receive
+    // its result before this call returns; only that reader may retire the flip,
+    // release the previous buffer and wake display waiters.
     const auto result = armgt::aot::EnsureClientConnected()
         ? armgt::aot::g_client.VideoOutSubmitFlip(1, index, flip_arg, is_eop)
         : armgt::Status::Disconnected;
@@ -1203,29 +1173,6 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, boo
             return false;
         }
         port->flip_status.submit_tsc = armgt::aot::active_read_tsc();
-    }
-    if (armgt::aot::EarlySubmitFlipEnabled() && !is_eop && index >= 0 &&
-        index < static_cast<s32>(port->buffer_labels.size())) {
-        uint32_t registered_bufs = 0;
-        for (const auto& b : port->buffer_slots) {
-            if (b.group_index >= 0) ++registered_bufs;
-        }
-        if (registered_bufs >= 3 && port->prev_index != index) {
-            {
-                std::unique_lock elk{armgt::aot::g_early_flip_mutex};
-                armgt::aot::g_early_flip_cv.wait(elk, [] {
-                    return armgt::aot::g_early_flips_in_flight == 0 ||
-                           armgt::aot::g_stop_reverse.load(std::memory_order_acquire);
-                });
-                if (armgt::aot::g_stop_reverse.load(std::memory_order_acquire)) return true;
-                ++armgt::aot::g_early_flips_in_flight;
-            }
-            constexpr auto ident =
-                static_cast<u64>(Libraries::VideoOut::OrbisVideoOutInternalEventId::Flip);
-            constexpr auto filter = armgt::aot::EventFilter::VideoOut;
-            const auto udata = (static_cast<u64>(flip_arg) << 16) | ident;
-            armgt::aot::CompleteVideoOutFlip(*port, index, flip_arg, false, ident, filter, udata);
-        }
     }
     return true;
 }

@@ -5740,7 +5740,7 @@ void CheckConcurrentAceDispatches(bool concurrent) {
     ARMGT_CHECK(backend.GetTelemetry().uma_nocopy_buffers_created > after_neighbor);
 }
 
-void CheckAceReleaseBeforeWriteback(bool block_first_irq) {
+void CheckAceReleaseBeforeWriteback(bool block_first_irq, bool separate_batches = false) {
     using namespace armgt;
     constexpr auto shader = kGuestBase + 0x100;
     constexpr auto first = kGuestBase + 0x200;
@@ -5802,9 +5802,11 @@ void CheckAceReleaseBeforeWriteback(bool block_first_irq) {
         backend.SubmitAsc(q, packet.data(), packet.size());
     };
     backend.SetDeferComputeFlush(true);
+    // A separate GPU-only batch must not bypass an earlier batch stalled on IRQ delivery.
+    another = !separate_batches;
     submit(1, direct, 16, first, 11, block_first_irq);
     another = false;
-    submit(2, staged, 4, last, 22, true);
+    submit(2, staged, separate_batches ? 16 : 4, last, 22, true);
     backend.SetDeferComputeFlush(false);
     backend.SynchronizeGuestMemory();
     backend.PollCompletions();
@@ -8554,6 +8556,7 @@ int main(int argc, char** argv) {
         CheckConcurrentAceDispatches(true);
         CheckAceReleaseBeforeWriteback(false);
         CheckAceReleaseBeforeWriteback(true);
+        CheckAceReleaseBeforeWriteback(true, true);
         CheckInteriorAceRelease(false);
         CheckInteriorAceRelease(true);
         CheckGraphicsComputeReadsPendingFence(memory);

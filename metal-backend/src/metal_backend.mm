@@ -4050,6 +4050,17 @@ struct DirectMetalBackend::Impl {
                                            std::size_t bytes);
     std::deque<RetainedComputeBuffer> retained_compute_buffers;
     std::deque<PendingComputeFence> pending_compute_fences;
+    struct ReleaseTrace {
+        std::uint64_t address, value;
+        std::uint32_t pipe, vqueue;
+        const char* phase;
+    };
+    std::array<ReleaseTrace, 128> release_trace{};
+    std::uint64_t release_count = 0, last_dump_count = 0;
+    void TraceRelease(const MetalComputeFence& f, std::uint32_t pipe, std::uint32_t vqueue, const char* phase) {
+        if (!f.address || !f.signal_interrupt) return;
+        release_trace[release_count++ % release_trace.size()] = {f.address, f.value, pipe, vqueue, phase};
+    }
     std::deque<InFlightComputeCmd> in_flight_compute_cmds;
     std::uint64_t open_ended_epoch = 1;
     std::uint64_t shader_code_epoch = 1;
@@ -6373,7 +6384,9 @@ struct DirectMetalBackend::Impl {
     }
     bool CanGpuWriteComputeFence(const MetalComputeFence& f) const {
         using Kind = MetalComputeFence::DataKind;
-        if (!uma_graphics || pending_ace_release || !memory_map) return false;
+        // Interrupt releases must retire in pipe order. A GPU store cannot be held
+        // back if an earlier IRQ is still waiting for space in the reverse ring.
+        if (f.signal_interrupt || !uma_graphics || pending_ace_release || !memory_map) return false;
         if (f.data_kind != Kind::Data32 && f.data_kind != Kind::Data64) return false;
         if (ResolveVideoOutLabel(f.address)) return false;
         const std::uint64_t fbytes = f.data_kind == Kind::Data32 ? 4u : 8u;
@@ -6392,7 +6405,7 @@ struct DirectMetalBackend::Impl {
             return false;
         }
         for (const auto& pcf : pending_compute_fences) {
-            if (!pcf.gpu_written_in_cmd && pcf.fence.data_kind != Kind::None) {
+            if (pcf.fence.data_kind != Kind::None) {
                 const std::uint64_t pb = pcf.fence.data_kind == Kind::Data32 ? 4u : 8u;
                 if (memory_map->MayAlias({f.address, fbytes}, {pcf.fence.address, pb})) return false;
             }
@@ -20644,6 +20657,20 @@ bool DirectMetalBackend::PollCompletions() {
             s_last_progress = now;
         } else if (cur_frames > 10 && now - s_last_progress >= std::chrono::seconds(5)) {
             s_last_progress = now;
+            if (impl_->last_dump_count != impl_->release_count) {
+                const auto end = impl_->release_count;
+                const auto capacity = impl_->release_trace.size();
+                const auto start = std::max(impl_->last_dump_count, end > capacity ? end - capacity : 0);
+                impl_->last_dump_count = end;
+                std::fprintf(stderr, "[armgt-asc-history] batch=%zu releases=%zu defer=%d\n",
+                             impl_->pending_compute_batch.dispatches.size(),
+                             impl_->pending_compute_batch.deferred_fences.size(), impl_->defer_compute_flush);
+                for (auto i = start; i < end; ++i) {
+                    const auto& r = impl_->release_trace[i % capacity];
+                    std::fprintf(stderr, "[armgt-asc-history] %s pipe=%u q=%u label=%#llx value=%llu\n",
+                                 r.phase, r.pipe, r.vqueue, r.address, r.value);
+                }
+            }
             std::size_t asc_ops = 0, asc_def = 0;
             for (const auto& q : impl_->compute_queues) {
                 asc_ops += q.pending_ops.size();
@@ -21398,6 +21425,7 @@ bool DirectMetalBackend::Impl::ApplyComputeFence(MetalComputeFence& fence, std::
         if (config.publish_graphics_irq && !config.publish_graphics_irq(pipe_id)) {
             return false;
         }
+        TraceRelease(fence, pipe_id, 0, "notified");
         fence.signal_interrupt = false;
     }
     return true;
@@ -26834,7 +26862,10 @@ bool DirectMetalBackend::Impl::RetireAceRelease(bool wait) {
         FailComputeQueue(queue);
         std::fprintf(stderr, "[armgt-metal] ASC queue %u release writeback failed: %s\n",
                      queue.vqueue_id, last_error.c_str());
-    } else if (!release.batch.deferred_fences.empty()) {
+    } else if (!release.batch.deferred_fences.empty() ||
+               std::ranges::any_of(pending_compute_fences, [&](const auto& pending) {
+                   return pending.pipe_id == queue.pipe_id;
+               })) {
         // A later dispatch can add a CPU writeback to a batch that already carries
         // releases from other queues. Publish them before the terminating release.
         // Keeping all of them in the same FIFO also preserves ordering on IRQ retry.
@@ -31556,6 +31587,9 @@ ComputeSubmission DirectMetalBackend::Impl::DecodeComputeSubmission(
         }
     } else {
         for (auto& op : ops) {
+            if (const auto* f = std::get_if<MetalComputeFence>(&op)) {
+                TraceRelease(*f, queue.pipe_id, vqueue_id, "decoded");
+            }
             queue.pending_ops.push_back(std::move(op));
         }
     }
