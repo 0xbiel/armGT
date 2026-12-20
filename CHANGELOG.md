@@ -1,6 +1,6 @@
 # armGT releases
 
-## Unreleased
+## 0.3.9 · December 21, 2026
 
 - **Experimental LAN Battle** lets players test GT7’s room discovery and entry with a private relay. It’s off by default. [Setup and known limitations](server/LAN.md)
 - Switch local accounts from the sidebar, keep separate saves and choose a driver name and flag. Try two-player controls or type in supported game dialogs with a controller or Mac keyboard.

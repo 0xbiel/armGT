@@ -6,8 +6,8 @@ This experimental shadGT build uses GT7’s **Multiplayer → LAN Battle** menu.
 
 ## Connect with friends
 
-1. Use the same GT7 version on every Mac. The development build targets 1.71. Refresh the native runtime on each Mac before testing.
-2. On one computer, start the relay from the checkout or extracted test folder with `python3 -B server/lan.py --bind PRIVATE_IPV4`. Substitute that computer’s private LAN or VPN IPv4 address. Leave the terminal open. The default port is 7891 for both TCP and UDP. The default address without `--bind` is loopback, which only works on the same computer.
+1. Use the same GT7 version on every Mac. armGT 0.3.9 targets GT7 1.71. Refresh the native runtime on each Mac before testing.
+2. On one computer, start the relay from the extracted [armGT 0.3.9 source archive](https://github.com/0xbiel/armGT/archive/refs/tags/v0.3.9.zip) or checkout with `python3 -B server/lan.py --bind PRIVATE_IPV4`. Substitute that computer’s private LAN or VPN IPv4 address. Leave the terminal open. The default port is 7891 for both TCP and UDP. The default address without `--bind` is loopback, which only works on the same computer.
 3. Share the printed `ARMGT_LAN=…` line privately with the other players. In armGT choose **shadGT**, one local player and **Overview → Local accounts → Private LAN Battle**. Enable it and paste the same invite on each Mac. Choose a different player number from 1 to 16 on each. Only the room creator should select **I’ll create the room**.
 4. Press **Play**, then open **Multiplayer → LAN Battle**. The invite applies to this launch only. An unavailable relay or occupied player number starts the game offline.
 5. The host chooses **Create Room**, enters a room name such as `armGT1` and chooses a circuit. The local room-name dictionary accepts armGT, Race, Practice, Friends, Room, Test or Grand Prix with up to three digits. Once the circuit loads, select **Host Menu** (the crown) → **Allow Track Entry**. The host stays on “Preparing Room” until this step.

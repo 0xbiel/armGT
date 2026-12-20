@@ -116,11 +116,11 @@ Choose split screen in the game if available. Only P1’s save is mounted. Switc
 
 ## Used Cars
 
-In the development build, **World Map → Used Cars** uses the stock included in GT7 1.71 when the sales summary is missing. Purchases use the active profile’s credits and save. This does not fetch a rotating online lineup. Set `ARMGT_LOCAL_SHOP=0` for the command-line launcher to disable the local fallback.
+In armGT 0.3.9 and later, **World Map → Used Cars** uses the stock included in GT7 1.71 when the sales summary is missing. Purchases use the active profile’s credits and save. This does not fetch a rotating online lineup. Set `ARMGT_LOCAL_SHOP=0` for the command-line launcher to disable the local fallback.
 
 ## Typing in the game
 
-The development build opens a keyboard over supported single-line text fields. Type on the Mac and use **Return** to finish or **Esc** to cancel. You can switch between the Mac and a controller while editing.
+armGT 0.3.9 and later open a keyboard over supported single-line text fields. Type on the Mac and use **Return** to finish or **Esc** to cancel. You can switch between the Mac and a controller while editing.
 
 | DualShock 4 | Action |
 | --- | --- |
@@ -133,7 +133,7 @@ The keyboard needs the updated launcher, shadGT renderer and runtime. It skips p
 
 ## LAN Battle · Experimental
 
-In the development build, select **shadGT** and one local player. Open **Overview → Local accounts → Private LAN Battle** to enable it for one session. Follow the [relay setup guide](server/LAN.md) on a trusted LAN or private VPN, then open **Multiplayer → LAN Battle** in GT7.
+In armGT 0.3.9 or later, select **shadGT** and one local player. Open **Overview → Local accounts → Private LAN Battle** to enable it for one session. Follow the [relay setup guide](server/LAN.md) on a trusted LAN or private VPN, then open **Multiplayer → LAN Battle** in GT7.
 
 If the host sees **Preparing Room**, open the crown menu and choose **Allow Track Entry**. Two games on one Mac reached the same room and the guest saw **Entry accepted**. The host roster can still show blank names and 0/16. Host driving and racing together on separate Macs remain unverified.
 
