@@ -2275,6 +2275,35 @@ void RunMultipleRenderTargets(id<MTLDevice> device, id<MTLCommandQueue> queue,
     target.extra_colors[1].load = MetalRasterLoad::DontCare;
     ExpectPixel(ReadColor(defer(target), second, 3), 8, 8, {60, 50, 40, 20});
     ExpectPixel(ReadColor([queue commandBuffer], first, 1), 8, 8, {10, 33, 30, 255});
+
+    // A smaller secondary target clips the pass, not the primary backing.
+    MetalColorRenderArea area;
+    area.Include(kExtent, kExtent);
+    ARMGT_CHECK(!area.mixed && area.OverwriteRows(kExtent, kExtent, 0) == 0);
+    area.Include(16, 24);
+    ARMGT_CHECK(area.mixed && area.width == 16 && area.height == 24);
+    ARMGT_CHECK(!area.OverwriteRows(kExtent, kExtent, 0));
+    ARMGT_CHECK(!area.OverwriteRows(kExtent, kExtent, 4));
+    ARMGT_CHECK(area.OverwriteRows(16, 24, 4) == 4);
+    auto* small = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bgra
+                                                                    width:16 height:24 mipmapped:NO];
+    small.textureType = MTLTextureType2DArray;
+    small.arrayLength = 2;
+    small.usage = MTLTextureUsageRenderTarget;
+    auto& secondary = target.extra_colors[1];
+    secondary.texture = [device newTextureWithDescriptor:small];
+    secondary.slices = {0, 2};
+    secondary.load = MetalRasterLoad::Clear;
+    auto* clipped = MakeMetalRasterPass(target, device, formats, MTLPixelFormatInvalid, error);
+    ARMGT_CHECK(clipped && clipped.renderTargetWidth == area.width && clipped.renderTargetHeight == area.height);
+    commands = [queue commandBuffer];
+    ARMGT_CHECK(pipeline->Encode(commands, target, {3, 3}, error));
+    const auto pixels = ReadColor(commands, first, 1);
+    ExpectPixel(pixels, 8, 8, {223, 33, 7, 255});
+    ExpectPixel(pixels, 17, 8, {10, 33, 30, 255});
+    ExpectPixel(pixels, 8, 25, {10, 33, 30, 255});
+    ExpectPixel(ReadColor([queue commandBuffer], secondary.texture, 0, MTLSizeMake(16, 24, 1)),
+                8, 8, {60, 151, 40, 131});
 }
 
 void RunReversedAlphaFetch(id<MTLDevice> device, id<MTLCommandQueue> queue,

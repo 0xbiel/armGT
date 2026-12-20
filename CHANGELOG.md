@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.5 · December 20, 2026
+
+- shadGT now draws to the common area of differently sized color targets instead of rejecting the whole frame. Larger targets retain pixels outside that area.
+- The native runtime now wakes the requested guest thread instead of broadcasting a targeted signal to every waiter.
+
 ## 0.3.4 · December 20, 2026
 
 - Drag a single app from the themed DMG to Applications. Both renderers are bundled.

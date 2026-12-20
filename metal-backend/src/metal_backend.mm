@@ -10783,14 +10783,17 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
     const MetalColorSurface* color = nullptr;
     std::uint32_t layers = depth->surface ? depth_slices.count :
                             depth->stencil ? depth->stencil->slices.count : kMetalDepthSliceLimit;
+    MetalColorRenderArea area;
     for (const auto& surface : colors) {
         if (!surface) continue;
-        if (color && (surface->width != color->width || surface->height != color->height)) {
-            last_error = "Metal color attachments need matching extents";
-            return std::nullopt;
-        }
+        area.Include(surface->width, surface->height);
         layers = std::min(layers, surface->slices.count);
         if (!color) color = &*surface;
+    }
+    if (area.mixed) {
+        // Unlike a guest depth surface, the implicit depth buffer is ours to
+        // size. A larger stencil surface must retain its untouched border.
+        discard_stencil = false;
     }
     if (depth->surface) depth_slices.count = layers;
     for (std::size_t slot = 0; slot < colors.size(); ++slot) {
@@ -10807,7 +10810,8 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
                 return std::nullopt;
             }
         }
-        const bool discard_slot = overwrite_rows[slot] == 0;
+        const auto rows = area.OverwriteRows(surface.width, surface.height, overwrite_rows[slot]);
+        const bool discard_slot = rows == 0;
         static const bool merge_color_clear = [] {
             const char* value = std::getenv("ARMGT_METAL_MERGE_COLOR_CLEAR");
             return value && std::strcmp(value, "1") == 0;
@@ -10821,7 +10825,7 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
             surface.slices == MetalColorSlices{0, 1} && !surface.IsMultisampled() &&
             surface.encoding == MetalColorEncoding::Rg11b10Float &&
             std::none_of(colors.begin() + 1, colors.end(), [](const auto& c) { return bool(c); });
-        auto* attachment = PrepareColorAttachment(frame, surface, discard_slot, overwrite_rows[slot].value_or(0),
+        auto* attachment = PrepareColorAttachment(frame, surface, discard_slot, rows.value_or(0),
                                                   initialize_on_load);
         const MetalColorSlices slices{surface.slices.first, layers};
         if (!attachment || (!discard_slot && !SeedCpuColorSlices(frame, *attachment, slices))) return std::nullopt;
@@ -10858,10 +10862,13 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
         }
         if (!color->IsScanoutFormat()) {
             target.depth = nil;
-        } else if (!frame.target.depth || frame.target.depth.width != color->width ||
-                   frame.target.depth.height != color->height ||
+        } else if (!frame.target.depth || frame.target.depth.width != area.width ||
+                   frame.target.depth.height != area.height ||
                    frame.target.depth.sampleCount != color->RasterSampleCount()) {
-            frame.target.depth = NewRasterTexture(device, *color, MTLPixelFormatDepth32Float,
+            auto extent = *color;
+            extent.width = area.width;
+            extent.height = area.height;
+            frame.target.depth = NewRasterTexture(device, extent, MTLPixelFormatDepth32Float,
                                                   MTLTextureUsageRenderTarget);
             if (!frame.target.depth) {
                 last_error = "Could not allocate implicit Metal depth attachment";
