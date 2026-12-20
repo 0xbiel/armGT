@@ -1,6 +1,9 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+#if ARMGT_UPDATES
+import Sparkle
+#endif
 
 @main
 struct ArmGT: App {
@@ -10,11 +13,29 @@ struct ArmGT: App {
             .windowStyle(.hiddenTitleBar)
             .defaultSize(width: 940, height: 660)
             .windowResizability(.contentMinSize)
+            #if ARMGT_UPDATES
+            .commands {
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…") { app.checkUpdates() }
+                        .disabled(app.task != nil || app.installing != nil)
+                }
+            }
+            #endif
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    #if ARMGT_UPDATES
+    private lazy var updates = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    func checkUpdates() {
+        guard task == nil, installing == nil else {
+            notice = "Finish the current session before checking for updates."
+            return
+        }
+        updates.checkForUpdates(nil)
+    }
+    #endif
     @Published var task: Process?
     @Published var notice: String?
     @Published var stopping = false
@@ -132,6 +153,7 @@ struct Launcher: View {
     @AppStorage("modules") var modules = ""
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
+    @AppStorage("autoRuntimeUpdates") var autoRuntimeUpdates = true
     @AppStorage("autoPrepareShaders") var autoPrepare = true
     @State private var confirmPreparation = false
     @AppStorage("workers") var workers = 6
@@ -188,10 +210,11 @@ struct Launcher: View {
         let size = resolution.size(screenPixels: screenPixels)
         return GraphicsOptions(width: size.width, height: size.height, upscaler: upscaler, frameGeneration: frameGeneration)
     }
+    var hasRuntimeUpdate: Bool { Bundle.main.url(forResource: "runtime", withExtension: "a") != nil }
     var config: Session {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
-                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions)
+                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -406,12 +429,19 @@ struct Launcher: View {
         .frame(minWidth: 850, minHeight: 580)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea(.container, edges: .top)
         .onAppear {
-            let build = Bundle.main.bundleURL.deletingLastPathComponent()
+            // A packaged app owns both helpers. Keep user-selected standalone builds.
             for choice in Renderer.allCases {
-                let url = build.appendingPathComponent("\(choice.folder)/daemon/armGT Renderer.app")
-                if Session.folder(url.path) {
-                    if choice == .main && mainPath.isEmpty { mainPath = url.path }
-                    if choice == .direct && directPath.isEmpty { directPath = url.path }
+                let selected = choice == .main ? mainPath : directPath
+                let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/armGT-\(choice.folder).app")
+                let sibling = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("\(choice.folder)/daemon/armGT Renderer.app")
+                let managed = selected.hasSuffix("/armGT.app/Contents/Helpers/armGT-\(choice.folder).app")
+                let legacy = selected.hasSuffix("/\(choice.folder)/daemon/armGT Renderer.app") &&
+                    Session.folder(URL(fileURLWithPath: selected).deletingLastPathComponent().deletingLastPathComponent()
+                        .deletingLastPathComponent().appendingPathComponent("\(choice == .main ? "direct" : "main")/daemon/armGT Renderer.app").path)
+                if Session.folder(helper.path) && (selected.isEmpty || managed || legacy || !Session.folder(selected)) {
+                    if choice == .main { mainPath = helper.path } else { directPath = helper.path }
+                } else if selected.isEmpty && Session.folder(sibling.path) {
+                    if choice == .main { mainPath = sibling.path } else { directPath = sibling.path }
                 }
             }
             if mainPath.isEmpty && !directPath.isEmpty { renderer = .direct }
@@ -461,10 +491,17 @@ struct Launcher: View {
 
     var sidebar: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 36, height: 36)
-                Text("armGT").font(.system(size: 18, weight: .semibold))
-            }.padding(.top, 40).padding(.bottom, 10).padding(.leading, 5)
+            Canvas { context, size in
+                context.withCGContext { cg in
+                    let scale = size.width / 81
+                    cg.scaleBy(x: scale, y: scale)
+                    cg.translateBy(x: 6.6, y: 0)
+                    drawWorksMark(cg, lightInk: context.environment.colorScheme == .dark)
+                }
+            }
+            .frame(width: 89, height: 46)
+            .accessibilityLabel("armGT")
+            .padding(.top, 40).padding(.bottom, 10).padding(.leading, 11)
             ForEach(Page.allCases, id: \.self) { item in
                 if item == .overview || item == .graphics {
                     Text(item == .overview ? "WORKSPACE" : "SETTINGS").tracking(1).font(.system(size: 10, weight: .medium))
@@ -480,10 +517,14 @@ struct Launcher: View {
             }
             Spacer()
             VStack(alignment: .leading, spacing: 13) {
+                #if ARMGT_UPDATES
+                Button("Check for Updates…", systemImage: "arrow.triangle.2.circlepath") { app.checkUpdates() }
+                    .buttonStyle(.plain).disabled(busy)
+                #endif
                 Button("Setup guide", systemImage: "book") { showGuide = true }.buttonStyle(.plain)
                 Divider()
                 Label(renderer.rawValue, systemImage: "cpu").fontWeight(.medium)
-                Text("Metal  ·  Apple Silicon").foregroundStyle(.secondary).font(.caption)
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")  ·  Apple Silicon").foregroundStyle(.secondary).font(.caption)
             }.padding(10).padding(.bottom, 12)
         }.padding(.horizontal, 12)
     }
@@ -495,7 +536,7 @@ struct Launcher: View {
             Button("Open Data", systemImage: "folder") { revealData() }.buttonStyle(.borderless).foregroundStyle(.secondary)
             if app.task == nil {
                 Button("Play", systemImage: "play.fill") { play() }
-                    .buttonStyle(.borderedProminent).tint(Color(red: 0.02, green: 0.52, blue: 0.47))
+                    .buttonStyle(.borderedProminent).tint(Color(red: 0.08, green: 0.39, blue: 0.96))
                     .keyboardShortcut(.defaultAction).disabled(validation != nil || busy)
             } else {
                 Button(app.preparation == nil ? "Stop" : "Cancel", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
@@ -510,7 +551,12 @@ struct Launcher: View {
     }
     @ViewBuilder var overview: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("ARMGT   /   PS4", systemImage: "flag.checkered").tracking(1.3).font(.system(size: 10, weight: .semibold)).foregroundStyle(.mint)
+            HStack(spacing: 8) {
+                Image(systemName: "flag.checkered")
+                Text("ARMGT")
+                Text("/").foregroundStyle(.white.opacity(0.65))
+                Text("PS4").foregroundStyle(CircuitArt.red)
+            }.tracking(1.3).font(.system(size: 10, weight: .semibold)).foregroundStyle(CircuitArt.blue)
             Text("Gran Turismo 7").font(.system(size: 30, weight: .semibold))
             Text(graphicsOptions.summary).font(.callout).foregroundStyle(.white.opacity(0.75))
             Button { page = .files } label: {
@@ -552,6 +598,12 @@ struct Launcher: View {
             Divider()
             row("cpu", "Native stage", "The folder containing armgt-game and runtime/", $stage)
             Divider()
+            if hasRuntimeUpdate {
+                Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates)
+                Text("Uses the runtime included with this launcher. Keeps the previous library as a backup and leaves the compiled game untouched. Requires Xcode command line tools and FreeType.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+            }
             row("display", "\(renderer.rawValue) renderer", "armGT Renderer.app or armgt-daemon", renderer == .main ? $mainPath : $directPath, file: true)
         }.panel().disabled(busy)
         Label("Drop an extracted game folder, its param.sfo or your .pkg here.", systemImage: "square.and.arrow.down")
@@ -709,7 +761,7 @@ struct Launcher: View {
             Text("2. Select your matching native stage. If you need one, follow the README and run this from your armGT source checkout with prepared ELF files:")
             Text("bash macos/prepare-stage.sh \"/path/to/Game/elf\"").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             Text("Choose local/native-cpu-tools/aot-stage when the build finishes. For on-demand compilation, set Compiler checkout to that trusted source folder.")
-            Text("3. Pick shadGT or Direct in Graphics. Choose the corresponding armGT Renderer.app in Game files. Only use stages and renderers you trust.")
+            Text("3. Pick shadGT or Direct in Graphics. Release builds include both renderers. Only use stages and renderers you trust.")
             HStack { Spacer(); Button("Done") { showGuide = false }.keyboardShortcut(.defaultAction) }
         }.padding(26).frame(width: 490)
     }
@@ -725,6 +777,9 @@ private extension View {
 
 /// An original abstract circuit, independent of any game artwork or track data.
 private struct CircuitArt: View {
+    static let blue = Color(red: 0.31, green: 0.67, blue: 1)
+    static let red = Color(red: 1, green: 0.36, blue: 0.41)
+
     var body: some View {
         Canvas { context, size in
             let unit = min(size.width * 0.42 / 240, size.height / 155)
@@ -738,15 +793,22 @@ private struct CircuitArt: View {
             route.addCurve(to: CGPoint(x: -30, y: 36), control1: CGPoint(x: 4, y: 58), control2: CGPoint(x: -2, y: 27))
             route.addLine(to: CGPoint(x: -78, y: 55))
             route.addCurve(to: CGPoint(x: -92, y: 30), control1: CGPoint(x: -106, y: 65), control2: CGPoint(x: -112, y: 40))
+            let livery = Gradient(stops: [
+                .init(color: Self.blue, location: 0), .init(color: .blue, location: 0.48),
+                .init(color: .red, location: 0.52), .init(color: Self.red, location: 1)
+            ])
+            let ink = GraphicsContext.Shading.linearGradient(livery, startPoint: CGPoint(x: -85, y: -42), endPoint: CGPoint(x: 85, y: 42))
+            context.opacity = 0.42
             for i in 1...14 {
                 let scale = 1 + CGFloat(i) * 0.115
                 let line = route.applying(.init(scaleX: scale, y: scale))
-                context.stroke(line, with: .color(.mint.opacity(0.13)), lineWidth: 0.65)
+                context.stroke(line, with: ink, lineWidth: 0.65)
             }
-            context.stroke(route, with: .color(.mint.opacity(0.18)), lineWidth: 10)
-            context.stroke(route, with: .color(.mint), lineWidth: 3)
-            context.fill(Path(ellipseIn: CGRect(x: 76, y: -60, width: 8, height: 8)), with: .color(.white))
-        }.background(LinearGradient(colors: [Color(red: 0.045, green: 0.10, blue: 0.16), Color(red: 0.04, green: 0.28, blue: 0.31)], startPoint: .leading, endPoint: .trailing))
+            context.stroke(route, with: ink, lineWidth: 10)
+            context.opacity = 1
+            context.stroke(route, with: .color(.white), lineWidth: 3)
+            context.fill(Path(ellipseIn: CGRect(x: 76, y: -60, width: 8, height: 8)), with: .color(.red))
+        }.background(LinearGradient(colors: [Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.30, green: 0.065, blue: 0.12)], startPoint: .leading, endPoint: .trailing))
         .accessibilityHidden(true)
     }
 }

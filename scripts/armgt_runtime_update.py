@@ -1,0 +1,104 @@
+"""Relink only the host runtime. Caller holds the launch lock and has checked for running games."""
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+NAME = 'libarmgt_runtime.dylib'
+INSTALL_NAME = '@executable_path/runtime/' + NAME
+FREETYPE = Path('/opt/homebrew/lib/libfreetype.dylib')
+ABI = 1  # Bump when the executable's AotImageDesc / guest calling convention changes.
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, timeout=30)
+
+
+def version(library):
+    lines = output('/usr/bin/otool', '-L', library).splitlines()
+    if len(lines) < 2 or not lines[1].strip().startswith(INSTALL_NAME + ' '):
+        raise ValueError('not an armGT runtime')
+    match = re.search(r'current version (\d+)\.(\d+)\.(\d+)\)', lines[1])
+    if not match:
+        raise ValueError('unrecognized runtime version')
+    return tuple(map(int, match.groups()))
+
+
+def update(stage, archive, build):
+    runtime = stage / 'runtime'
+    current = runtime / NAME
+    binary = stage / 'armgt-game'
+    if runtime.is_symlink() or binary.is_symlink() or current.is_symlink() or not current.is_file():
+        return 'Skipped: not a standalone native stage.'
+    if not 0 < build <= 65535:
+        raise ValueError('invalid launcher build')
+    # Store the ABI and monotonic launcher build in the dylib itself. A rollback or
+    # manual replacement cannot leave a stale marker claiming the update succeeded.
+    target = (ABI, build >> 8, build & 255)
+    old = version(current)
+    if old[0] != ABI and old != (0, 0, 0):
+        return 'Skipped: different runtime ABI.'
+    if old >= target:
+        return 'Already current or newer.'
+    marker = runtime / 'armgt-abi.txt'
+    if marker.is_symlink() or (marker.exists() and marker.read_text().strip() != str(ABI)):
+        return 'Skipped: different stage ABI.'
+    if not marker.exists():
+        # Pre-marker release stages used the same thin entry point and import layout.
+        image = runtime / 'aot_image.inc'
+        if image.is_symlink() or not image.is_file() or image.stat().st_size > 8 << 20:
+            return 'Skipped: unknown legacy stage.'
+        desc = image.read_bytes()
+        if not all(token in desc for token in (b'extern "C" const Target targets[', b'constexpr Address executable_base',
+                                                b'std::array<TlsTemplate,', b'std::array<Import,', b' imports = ')):
+            return 'Skipped: unknown legacy stage layout.'
+    if not any(line.strip().startswith(INSTALL_NAME + ' ') for line in output('/usr/bin/otool', '-L', binary).splitlines()[1:]):
+        return 'Skipped: executable does not use a separate runtime.'
+    font = runtime / 'obj/font_data.o'
+    if font.parent.is_symlink() or font.is_symlink() or not font.is_file():
+        return 'Skipped: stage has no local font object.'
+    if not FREETYPE.is_file():
+        return 'Skipped: Homebrew FreeType is missing.'
+    backup = runtime / (NAME + '.previous')
+    if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+        return 'Skipped: unsafe backup location.'
+    original = current.stat()
+    with tempfile.TemporaryDirectory(prefix='.armgt-update-', dir=runtime) as work:
+        candidate = Path(work) / NAME
+        subprocess.run(['/usr/bin/xcrun', 'clang++', '-arch', 'arm64', '-dynamiclib',
+                        '-install_name', INSTALL_NAME, '-current_version', '.'.join(map(str, target)),
+                        '-Xlinker', '-force_load', '-Xlinker', archive, font, '-lz', '-framework', 'AudioToolbox',
+                        '-framework', 'CoreAudio', '-L/opt/homebrew/lib', '-lfreetype', '-o', candidate],
+                       check=True, timeout=90)
+        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', candidate], check=True, timeout=30)
+        if (version(candidate) != target or output('/usr/bin/lipo', '-archs', candidate).strip() != 'arm64'
+                or '_armgt_aot_main' not in output('/usr/bin/nm', '-gjU', candidate).splitlines()):
+            raise ValueError('runtime validation failed')
+        saved = Path(work) / 'previous'
+        shutil.copy2(current, saved)
+        if current.is_symlink() or not os.path.samestat(original, current.stat()):
+            raise ValueError('stage changed during update')
+        os.replace(saved, backup)
+        os.replace(candidate, current)
+    return f'Updated to launcher build {build}. Backup: {backup.name}'
+
+
+def update_on_play(stage):
+    resources = Path(__file__).resolve().parent
+    try:
+        archive = resources / 'runtime.a'
+        if not archive.is_file() or archive.is_symlink():
+            raise ValueError('no bundled runtime archive')
+        if tuple(map(int, platform.mac_ver()[0].split('.')[:2])) < (14, 4):
+            raise ValueError('runtime updates require macOS 14.4 or newer')
+        info = plistlib.loads((resources.parent / 'Info.plist').read_bytes())
+        if info['CFBundleIdentifier'] != 'org.armgt.player':
+            raise ValueError('unexpected launcher')
+        result = update(stage, archive, int(info['CFBundleVersion']))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
+        result = f'Keeping installed runtime: {exc}'
+    print(f'[armGT runtime] {result}', flush=True)

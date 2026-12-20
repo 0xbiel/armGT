@@ -237,6 +237,10 @@ struct SessionTests {
         for mode in Renderer.allCases {
             let config = session(mode, mode)
             precondition(config.inputError == nil)
+            var updating = config
+            precondition(!updating.arguments.contains("--update-runtime"))
+            updating.updateRuntime = true
+            precondition(updating.arguments.contains("--update-runtime"))
             let values = config.arguments
             for flag in ["--stage-cache-mib", "--min-free-space-mib", "--memory-limit-mib", "--memory-limit-only"] {
                 precondition(!values.contains(flag))

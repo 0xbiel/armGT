@@ -36,11 +36,26 @@ trap 'rm -rf "$tmp"' EXIT
 app="$tmp/armGT.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$tmp/armGT.iconset"
 cp macos/Info.plist "$app/Contents/"
-cp LICENSE NOTICE.md scripts/{launch_gt7_armgt,armgt_memory,armgt_renderer_app}.py "$app/Contents/Resources/"
-xcrun swift macos/Icon.swift "$tmp/armGT.iconset"
+cp LICENSE NOTICE.md scripts/{launch_gt7_armgt,armgt_memory,armgt_renderer_app,armgt_runtime_update}.py "$app/Contents/Resources/"
+# A standalone launcher build can omit the runtime. Never copy a private stage.
+if [[ ${branch:-} == main || ( ${1:-} == --launcher-only && -n ${ARMGT_SHADGT_DIR:-} && -f cpu-arm64/runtime_build.py ) ]]; then
+  python3 cpu-arm64/runtime_build.py "$output/runtime-build" "$app/Contents/Resources/runtime.a" "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+fi
+xcrun swiftc -parse-as-library -D ARMGT_ICON_TOOL macos/Icon.swift -o "$tmp/icon-tool"
+"$tmp/icon-tool" "$tmp/armGT.iconset"
 iconutil -c icns "$tmp/armGT.iconset" -o "$app/Contents/Resources/armGT.icns"
-xcrun swiftc -O -j 1 -target arm64-apple-macosx14.0 -parse-as-library \
-  macos/Session.swift macos/ShaderCache.swift macos/PackageImport.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
+# Official builds opt into the signed release channel. Local builds stay offline.
+updater=()
+if [[ -n ${ARMGT_SPARKLE_DIR:-} ]]; then
+  framework="$ARMGT_SPARKLE_DIR/Sparkle.framework"
+  codesign --verify --deep --strict "$framework"
+  mkdir -p "$app/Contents/Frameworks"
+  ditto "$framework" "$app/Contents/Frameworks/Sparkle.framework"
+  cp "$ARMGT_SPARKLE_DIR/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
+  updater=(-D ARMGT_UPDATES -F "$ARMGT_SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+fi
+xcrun swiftc ${updater[@]+"${updater[@]}"} -O -j 1 -target arm64-apple-macosx14.0 -parse-as-library \
+  macos/Session.swift macos/ShaderCache.swift macos/PackageImport.swift macos/Icon.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 if [[ -e "$output/armGT.app" || -L "$output/armGT.app" ]]; then

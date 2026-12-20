@@ -13,6 +13,7 @@ allowed = {'.c', '.cpp', '.mm', '.h', '.hpp', '.inc', '.S', '.metal', '.py', '.s
 blocked = {'assets', 'local', 'build', 'dist', 'launcher', '.codex', 'external'}
 launcher_sources = {PurePosixPath('macos') / name for name in
                     ('Launcher.swift', 'Session.swift', 'ShaderCache.swift', 'PackageImport.swift', 'Icon.swift', 'SessionTests.swift')}
+launcher_sources.add(PurePosixPath('docs/armgt-banner.svg'))
 seen = set()
 for rev in git('rev-list', *(sys.argv[1:] or ['HEAD'])).splitlines():
     for row in git('ls-tree', '-rz', rev).split(b'\0'):

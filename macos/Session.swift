@@ -81,6 +81,7 @@ struct Session {
     let workers: Int
     let data: URL
     var graphics = GraphicsOptions()
+    var updateRuntime = false
     static let fm = FileManager.default
 
     static func folder(_ path: String) -> Bool {
@@ -176,6 +177,7 @@ struct Session {
                     "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
         if renderer == .main { args += ["--user-dir", data.appendingPathComponent("shaders").path] }
         else { args += ["--no-shader-cache"] }
+        if updateRuntime { args.append("--update-runtime") }
         if hud { args += ["--metal-hud"] }
         if !fonts.isEmpty { args += ["--fonts-dir", fonts] }
         if !modules.isEmpty { args += ["--sys-modules-dir", modules] }

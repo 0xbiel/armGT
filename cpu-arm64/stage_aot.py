@@ -28,6 +28,7 @@ from capstone import (
 from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_EFLAGS, X86_REG_RIP
 from elf_image import RELOC, Image
 from guest_memory import retail_memory_pools
+from runtime_build import build_runtime_dylib
 
 
 def relative_jump_table(instructions, find_base=None):
@@ -547,134 +548,6 @@ def import_row(key, address):
     return f"{{{address},{json.dumps(str(key))},KernelFunction::{function},SyncOp::{sync},ThreadOp::{thread},{str(encoded).lower()}}}"
 
 
-RUNTIME_SOURCES = ("aot_startup.cpp", "native_direct_memory.cpp", "native_sync.cpp", "aot_threads.cpp",
-                   "aot_semaphore.cpp", "aot_services.cpp", "aot_service_kernel.cpp",
-                   "aot_service_equeue.cpp", "aot_service_system.cpp", "aot_service_io.cpp",
-                   "aot_service_fiber.cpp", "aot_service_online_save.cpp")
-
-
-def _dep_is_fresh(obj_path: Path, dep_path: Path, src_path: Path, flags_path: Path, flags_text: str) -> bool:
-    if not obj_path.is_file() or not dep_path.is_file() or not flags_path.is_file():
-        return False
-    if flags_path.read_text() != flags_text:
-        return False
-    obj_mtime = obj_path.stat().st_mtime
-    if src_path.stat().st_mtime > obj_mtime:
-        return False
-    # Parse Make-style .d depfile emitted by clang -MMD -MF.
-    raw = dep_path.read_text().replace("\\\n", " ")
-    _, _, rhs = raw.partition(":")
-    for token in rhs.split():
-        p = Path(token)
-        if not p.is_file() or p.stat().st_mtime > obj_mtime:
-            return False
-    return True
-
-
-def build_runtime_dylib(runtime_dir: Path, dylib_path: Path, jobs: int | None = None):
-    """Incrementally compile the native runtime sources in parallel and link libarmgt_runtime.dylib."""
-    here = Path(__file__).resolve().parent
-    repo_root = here.parent
-    shadgt_root = Path(os.environ.get("ARMGT_SHADGT_DIR", "external/shadGT"))
-    obj_dir = runtime_dir / "obj"
-    obj_dir.mkdir(parents=True, exist_ok=True)
-    clang = subprocess.check_output(["xcrun", "--find", "clang++"], text=True).strip()
-    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
-    base_flags = [
-        "-std=c++20", "-O2", "-arch", "arm64", "-fPIC",
-        "-isysroot", sdk,
-        "-I", str(here),
-        "-I", str(repo_root / "protocol/include"),
-        "-I", str(repo_root / "client/include"),
-    ]
-    if (shadgt_root / "externals/stb").is_dir():
-        base_flags.extend(["-I", str(shadgt_root / "externals/stb")])
-    shadgt_flags = [
-        "-std=c++23", "-O2", "-arch", "arm64", "-fPIC",
-        "-isysroot", sdk,
-        "-DFMT_HEADER_ONLY=1", "-DRYTY_GPU=1",
-        "-Wno-deprecated-declarations", "-Wno-unused-parameter",
-        "-Wno-unused-variable", "-Wno-missing-field-initializers",
-        "-Wno-ignored-attributes",
-        "-I", str(here / "shadgt_compat"),
-        "-I", str(repo_root / "proxy-win64/include_override"),
-        "-I", str(here),
-        "-I", str(repo_root / "protocol/include"),
-        "-I", str(repo_root / "client/include"),
-        "-I", str(shadgt_root / "src"),
-        "-I", str(shadgt_root),
-        "-I", str(shadgt_root / "externals/fmt/include"),
-        "-I", str(shadgt_root / "externals/magic_enum/include"),
-    ]
-
-    compile_items: list[tuple[Path, list[str]]] = [
-        (here / name, base_flags) for name in RUNTIME_SOURCES
-    ]
-    compile_items.append((repo_root / "client/src/client.cpp", base_flags))
-    if (shadgt_root / "src/core/libraries/gnmdriver/gnmdriver.cpp").is_file():
-        compile_items.append((here / "aot_service_graphics.cpp", shadgt_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/gnmdriver/gnmdriver.cpp", shadgt_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/videoout/video_out.cpp", shadgt_flags))
-
-    ft_inc = Path("/opt/homebrew/include/freetype2")
-    ft_lib = Path("/opt/homebrew/lib/libfreetype.dylib")
-    extra_link_flags: list[str] = []
-    if (
-        ft_inc.is_dir()
-        and ft_lib.is_file()
-        and (shadgt_root / "src/core/libraries/font/font.cpp").is_file()
-    ):
-        font_flags = [*shadgt_flags, "-I", str(ft_inc)]
-        compile_items.append((here / "aot_service_font.cpp", font_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/font/font.cpp", font_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/font/font_internal.cpp", font_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/font/fontft.cpp", font_flags))
-        compile_items.append((shadgt_root / "src/core/libraries/font/fontft_internal.cpp", font_flags))
-        gen_fonts_dir = repo_root / "local/generated_fonts"
-        if (gen_fonts_dir / "imgui_fonts/notosans_regular.ttf.g.cpp").is_file():
-            font_data_flags = ["-std=c++20", "-O2", "-arch", "arm64", "-fPIC", "-isysroot", sdk,
-                               "-I", str(gen_fonts_dir),
-                               "-I", str(shadgt_root / "src/imgui/renderer")]
-            compile_items.append((shadgt_root / "src/imgui/renderer/font_data.cpp", font_data_flags))
-        extra_link_flags.extend(["-L/opt/homebrew/lib", "-lfreetype", "-Wl,-rpath,/opt/homebrew/lib"])
-
-    def compile_one(item: tuple[Path, list[str]]):
-        src, flags = item
-        flags_text = "\n".join([clang, *flags]) + "\n"
-        stem = src.stem
-        obj = obj_dir / f"{stem}.o"
-        dep = obj_dir / f"{stem}.d"
-        flg = obj_dir / f"{stem}.flags"
-        if _dep_is_fresh(obj, dep, src, flg, flags_text):
-            return obj, False
-        tmp_obj = obj.with_suffix(".o.tmp")
-        subprocess.run(
-            [clang, *flags, "-MMD", "-MF", str(dep), "-c", str(src), "-o", str(tmp_obj)],
-            check=True,
-        )
-        os.replace(tmp_obj, obj)
-        flg.write_text(flags_text)
-        return obj, True
-
-    max_workers = jobs or min(len(compile_items), os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        results = list(pool.map(compile_one, compile_items))
-    objs = [obj for obj, _ in results]
-    rebuilt = sum(1 for _, did in results if did)
-    if rebuilt == 0 and dylib_path.is_file():
-        return rebuilt
-    tmp_dylib = dylib_path.with_suffix(".dylib.tmp")
-    subprocess.run(
-        [clang, "-arch", "arm64", "-isysroot", sdk, "-dynamiclib",
-         "-install_name", "@executable_path/runtime/libarmgt_runtime.dylib",
-         *map(str, objs), "-lz", "-framework", "AudioToolbox", "-framework", "CoreAudio",
-         *extra_link_flags, "-o", str(tmp_dylib)],
-        check=True,
-    )
-    os.replace(tmp_dylib, dylib_path)
-    return rebuilt
-
-
 def link_runtime(include_dir, object_list, output, jobs=None):
     """Build libarmgt_runtime.dylib and link the thin guest Mach-O executable against it."""
     include_dir = Path(include_dir)
@@ -985,6 +858,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         # Keep the link inputs so relink_aot.py can rebuild the runtime alone.
         runtime = package / "runtime"
         runtime.mkdir()
+        (runtime / "armgt-abi.txt").write_text("1\n")
         (runtime / "aot_image.inc").write_bytes((work / "aot_image.inc").read_bytes())
         # The game directory (/app0) holds sce_sys beside the decrypted ELF directory.
         app0 = elf_dir.resolve().parent

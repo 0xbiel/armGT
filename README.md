@@ -1,4 +1,6 @@
-# armGT · shadGT
+![armGT — Apple Silicon / Metal](docs/armgt-banner.svg)
+
+<p align="center"><a href="https://github.com/0xbiel/armGT/releases/latest"><b>Download for Mac</b></a> · <a href="#install">Install</a> · <a href="#prepare-a-native-stage-once">Prepare a stage</a> · <a href="CONTRIBUTIONS.md">Contribute</a> · <a href="CHANGELOG.md">What's new</a></p>
 
 Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silicon Mac. The native arm64 game process and Metal renderer run without Wine or Rosetta.
 
@@ -6,23 +8,33 @@ Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silic
 
 [Race measurements](docs/NATIVE-RACING.md) · [Architecture](docs/ARCHITECTURE.md) · [Experimental Direct branch](https://github.com/0xbiel/armGT/tree/armgt-direct)
 
-## Download
+## Install
 
-Get `armGT-<version>-macOS-arm64.zip` from [Releases](https://github.com/0xbiel/armGT/releases). It contains the launcher and both renderers with their libraries included, so you don't need Homebrew to play. Keep the unzipped folder together. macOS asks once before opening an app that isn't notarized: open **armGT.app**, then choose **Open Anyway** in **System Settings → Privacy & Security**. No game files, native stages, firmware, fonts, keys or package tools are included.
+1. On an Apple Silicon Mac running macOS 14 or later, download the **.dmg** from [the latest release](https://github.com/0xbiel/armGT/releases/latest). Quit the old launcher if you’re upgrading.
+2. Open the disk image, drag **armGT** to **Applications**, then eject the image. Both renderers live inside the app. No sibling folders are needed.
+3. Open **armGT** from Applications. The app is ad-hoc signed, not notarized. Verify the download against the release’s `SHA256SUMS.txt` before deciding whether to allow it in **System Settings → Privacy & Security**.
 
-## Already have the app?
+**Already on 0.3.4 or later?** With the game stopped, choose **armGT → Check for Updates…**. The launcher checks GitHub Releases and verifies the signed feed and update ZIP. This updates the app, not your game. Local builds without Sparkle omit this command.
 
-Unzip the launcher if necessary, open **armGT.app**, and choose **shadGT**. You need three things:
+## First launch
+
+Choose **shadGT** for gameplay. The download does not include game files, a native stage, firmware, fonts, keys or package tools.
 
 | Choose | What to select |
 | --- | --- |
 | Game folder | Your **extracted game**, the parent of `sce_sys/param.sfo`, with the rest of the game data. Not a ZIP or just the `elf` folder. To start from a `.pkg`, see [Install from your own package](#install-from-your-own-package). |
 | Native stage | A matching folder containing `armgt-game`, `image-*.bin` and `runtime/libarmgt_runtime.dylib`. [Make one below](#prepare-a-native-stage-once) if needed. |
-| shadGT renderer | `build/main/daemon/armGT Renderer.app` from this branch. This is separate from the launcher. |
+| shadGT renderer | Selected automatically in the release. For a source build, choose `build/main/daemon/armGT Renderer.app`. |
 
 In **Game files**, drop the extracted game folder or its `sce_sys/param.sfo` file to import it in place. The original files stay where they are. Switch renderers in **Overview** or **Graphics**.
 
 Use only trusted builds: the stage and renderer execute native code. Press **Play**. The app remembers your choices. Use **Stop** or close the game window to finish.
+
+### Updating an existing stage
+
+With armGT 0.3.4 or newer, keep **Game files → Update runtime on Play** on. When you install a newer launcher, press **Play** to apply its bundled runtime to a compatible stage. This is offline: it links only the new host code with your stage’s `runtime/obj/font_data.o`. It does not recompile the game or change saves, shaders, or image files. No compiler checkout is needed for updates.
+
+Updates need macOS 14.4+, Xcode command line tools, Homebrew FreeType, and a writable stage. If the stage is incompatible or linking fails, the launcher keeps the old runtime. Check the `[armGT runtime]` line in `session.log`. To roll back, turn off automatic updates, close the game, and restore `runtime/libarmgt_runtime.dylib.previous` as `runtime/libarmgt_runtime.dylib`.
 
 **Do I need a PS4 system folder?** No full firmware folder or separate PS4 fonts are required for this setup. The stage builder generates fallback font data locally. Optional fonts and system modules can be selected under **Game files → Optional files**. They are **not** the game’s own `sce_module/*.prx`, which you need when building a stage. armGT itself includes no package tool or keys.
 
@@ -38,7 +50,7 @@ Interrupted installs resume where they stopped. An update is extracted next to t
 
 ## Build the app and renderer
 
-Use a native Apple Silicon Terminal, Xcode, Homebrew, CMake 3.24+ and Python 3.10+. The launcher itself targets macOS 14+. The renderer also needs the Homebrew SPIRV-Tools libraries at run time.
+Use a native Apple Silicon Terminal, Xcode, Homebrew with FreeType (`brew install freetype`), CMake 3.24+ and Python 3.10+. The launcher itself targets macOS 14+. The renderer also needs the Homebrew SPIRV-Tools libraries at run time.
 
 **Before building the renderer**, you need a compatible shadGT source checkout with its submodules. The tested development revision is `f06e92de18c3409287349bba1175f428cb0ecf20`. It is not bundled here. The public `ryty-gpu` checkout tested with this guide lacks required renderer sources. If you don’t have a compatible checkout, use an existing trusted renderer with `--launcher-only`, or build [Direct](https://github.com/0xbiel/armGT/tree/armgt-direct) instead.
 

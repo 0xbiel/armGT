@@ -579,6 +579,7 @@ def race_profile_key(profile: str, game: Path, renderer: Path, width: int, heigh
 def main() -> int:
     parser = argparse.ArgumentParser(description="Launch a statically recompiled arm64 GT7 stage", allow_abbrev=False)
     parser.add_argument("--guest-cpu", choices=("native",), default="native")
+    parser.add_argument("--update-runtime", action="store_true", help="Apply the bundled runtime to a compatible stage before launch")
     parser.add_argument("--stage", type=Path, default=ARMGT_ROOT / "local/native-cpu-tools/aot-stage")
     parser.add_argument("--preflight", action="store_true",
                         help="Validate the staged executable and requested resource limits without starting GT7")
@@ -744,6 +745,9 @@ def main() -> int:
         stop_deadline = None
         try:
             check_native_limits(guard, args.min_free_space_mib)
+            if args.update_runtime:
+                from armgt_runtime_update import update_on_play
+                update_on_play(binary.parent)
             args.guest_data.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="armgt-native-") as work, ExitStack() as session:
                 env = {**os.environ, "TMPDIR": work, "ARMGT_APP0": str(app0.resolve()),

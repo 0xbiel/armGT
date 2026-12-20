@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 192" role="img" aria-label="armGT — Apple Silicon / Metal">
+  <defs>
+    <linearGradient id="ground"><stop stop-color="#1e1e1e"/><stop offset=".65" stop-color="#102447"/><stop offset="1" stop-color="#4c111f"/></linearGradient>
+    <linearGradient id="ink"><stop stop-color="#288aff"/><stop offset=".55" stop-color="#288aff"/><stop offset=".56" stop-color="#ff3549"/></linearGradient>
+    <path id="line" d="M390 220L715 24Q780 -16 830 45T940 62L1020 15"/>
+  </defs>
+  <rect width="960" height="192" rx="20" fill="url(#ground)"/>
+  <g fill="none" stroke="url(#ink)">
+    <use href="#line" stroke-width="6"/><use href="#line" y="12"/><use href="#line" y="24"/><use href="#line" y="36"/><use href="#line" y="48"/><use href="#line" y="60"/><use href="#line" y="72"/><use href="#line" y="84"/><use href="#line" y="96"/><use href="#line" y="108"/><use href="#line" y="120"/>
+  </g>
+  <path fill="#2784ff" d="M44 106l24-54h41l-24 54z"/><path fill="#ff3549" d="M94 106l24-54h24l-24 54z"/>
+  <text x="151" y="106" font-family="Arial,sans-serif" font-size="77" font-weight="bold" font-style="italic" fill="white">armGT</text>
+  <text x="46" y="148" font-family="monospace" font-size="15" letter-spacing="3" fill="#dce6fa">APPLE SILICON / METAL</text>
+</svg>
