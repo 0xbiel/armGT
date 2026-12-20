@@ -10,11 +10,11 @@ Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silic
 
 ## Screenshots
 
-**World Map** | **Suzuka · Final chicane**
+**World Map** | **Garage · Nissan GT-R ’17**
 :---: | :---:
-[![World Map with the garage, café and circuits](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/world-map.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/world-map.jpg) | [![Chasing the pack through the final chicane at Suzuka](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-chicane.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-chicane.jpg)
-**Suzuka · Final lap** | **Race rewards**
-[![Side by side on the main straight at Suzuka](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-final-lap.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-final-lap.jpg) | [![Driver and credit rewards after the race](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/rewards.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/rewards.jpg)
+[![World Map with the Café selected](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/world-map.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/world-map.jpg) | [![Brilliant White Pearl Nissan GT-R in the Garage](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/garage.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/garage.jpg)
+**GT Auto · Car Customization** | **Suzuka · Final lap**
+[![Nissan GT-R in GT Auto with Wheels selected](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/gt-auto.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/gt-auto.jpg) | [![Side by side on the main straight at Suzuka](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/suzuka-final-lap.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/891ee20d44163544958fb4acbf6609bb548060db/suzuka-final-lap.jpg)
 
 Select a screenshot to open it at 1920 × 1080. The Suzuka recording includes the Metal HUD on an M3 Pro.
 
