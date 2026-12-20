@@ -464,3 +464,8 @@ if(TARGET armgt_metal_backend)
         PASS_REGULAR_EXPRESSION "armGT main loop resumed and closed the window")
 
 endif()
+
+add_executable(test_native_sync test_native_sync.cpp "${PROJECT_SOURCE_DIR}/cpu-arm64/native_sync.cpp")
+target_include_directories(test_native_sync PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+add_test(NAME native_sync COMMAND test_native_sync)
+set_tests_properties(native_sync PROPERTIES TIMEOUT 10)

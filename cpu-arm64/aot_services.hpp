@@ -81,6 +81,7 @@ uint64_t active_tsc_frequency();
 uint64_t active_read_tsc();
 bool run_guest_callback(Address entry, uint64_t arg0 = 0);
 bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t& result);
+uint64_t current_guest_thread();
 uint64_t current_guest_pc();
 uint64_t current_guest_sp();
 // Ensures guest pages targeted by host kernel syscalls (read/pread/write/pwrite)

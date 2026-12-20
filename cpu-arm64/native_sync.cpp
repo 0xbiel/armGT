@@ -2,9 +2,13 @@
 #include <cerrno>
 #include <chrono>
 #include <limits>
+#ifdef ARMGT_TRACE_SYNC
+#include <cstdio>
+#include <pthread.h>
+#endif
 
 namespace armgt::aot {
-int NativeSync::call(SyncOp op, Handle* slot, Handle arg) {
+int NativeSync::call(SyncOp op, Handle* slot, Handle arg, Handle thread) {
     if (!slot) return EFAULT;
     std::unique_lock table(table_);
     if (op == SyncOp::MutexAttrInit || op == SyncOp::CondAttrInit) {
@@ -45,7 +49,7 @@ int NativeSync::call(SyncOp op, Handle* slot, Handle arg) {
         return 0;
     }
     bool cond = op == SyncOp::CondWait || op == SyncOp::CondBroadcast ||
-                op == SyncOp::CondSignal || op == SyncOp::CondDestroy;
+                op == SyncOp::CondSignal || op == SyncOp::CondSignalTo || op == SyncOp::CondDestroy;
     if (op == SyncOp::MutexDestroy || op == SyncOp::CondDestroy) {
         if (*slot <= (cond ? 0u : 1u)) return 0;
         if (cond) {
@@ -76,9 +80,20 @@ int NativeSync::call(SyncOp op, Handle* slot, Handle arg) {
         if (op != SyncOp::CondWait) {
             table.unlock();
             std::lock_guard guard(cv->gate);
-            if (op == SyncOp::CondSignal) cv->changed.notify_one();
-            else cv->changed.notify_all();
-            return 0;
+            const Handle target = op == SyncOp::CondSignalTo ? arg : 0;
+            for (auto* waiter : cv->queue) {
+                if (waiter->signaled || (target && waiter->thread != target)) continue;
+#ifdef ARMGT_TRACE_SYNC
+                if (target) {
+                    static const bool logged = [] { std::fprintf(stderr, "[armgt-sync] targeted wake active\n"); return true; }();
+                    (void)logged;
+                }
+#endif
+                waiter->signaled = true;
+                waiter->wake.notify_one();
+                if (op != SyncOp::CondBroadcast) return 0;
+            }
+            return target ? EPERM : 0;
         }
         slot = reinterpret_cast<Handle*>(arg);
         if (!slot) return EFAULT;
@@ -94,22 +109,7 @@ int NativeSync::call(SyncOp op, Handle* slot, Handle arg) {
     table.unlock();
     std::unique_lock lock(mutex->gate);
     auto self = std::this_thread::get_id();
-    if (cond) {
-        if (self != mutex->owner) return EPERM;
-        std::unique_lock wait(cv->gate);
-        auto depth = mutex->depth;
-        mutex->depth = 0;
-        mutex->owner = {};
-        mutex->available.notify_one();
-        lock.unlock();
-        cv->changed.wait(wait);
-        wait.unlock();
-        lock.lock();
-        mutex->available.wait(lock, [&] { return !mutex->depth; });
-        mutex->owner = self;
-        mutex->depth = depth;
-        return 0;
-    }
+    if (cond) return cv->wait(*mutex, lock, thread, nullptr);
     if (op == SyncOp::MutexUnlock) {
         if (self != mutex->owner) return EPERM;
         if (!--mutex->depth) {
@@ -131,7 +131,7 @@ int NativeSync::call(SyncOp op, Handle* slot, Handle arg) {
     return 0;
 }
 
-int NativeSync::cond_timedwait_us(Handle* cond_slot, Handle* mutex_slot, uint64_t rel_us) {
+int NativeSync::cond_timedwait_us(Handle* cond_slot, Handle* mutex_slot, uint64_t rel_us, Handle thread) {
     if (!cond_slot || !mutex_slot) return EFAULT;
     std::shared_ptr<Condition> cv;
     std::shared_ptr<Mutex> mutex;
@@ -150,24 +150,46 @@ int NativeSync::cond_timedwait_us(Handle* cond_slot, Handle* mutex_slot, uint64_
         mutex = mit->second;
     }
     std::unique_lock lock(mutex->gate);
-    auto self = std::this_thread::get_id();
-    if (self != mutex->owner) return EPERM;
-    std::unique_lock wait(cv->gate);
-    auto depth = mutex->depth;
-    mutex->depth = 0;
-    mutex->owner = {};
-    mutex->available.notify_one();
-    lock.unlock();
-    auto st = cv->changed.wait_for(wait, std::chrono::microseconds(rel_us));
-    wait.unlock();
-    lock.lock();
-    mutex->available.wait(lock, [&] { return !mutex->depth; });
-    mutex->owner = self;
-    mutex->depth = depth;
-    return (st == std::cv_status::timeout) ? ETIMEDOUT : 0;
+    return cv->wait(*mutex, lock, thread, &rel_us);
 }
 
-int NativeSync::cond_timedwait_abs(Handle* cond_slot, Handle* mutex_slot, int64_t tv_sec, int64_t tv_nsec) {
+// Register before releasing the guest mutex. A signal consumes exactly one
+// eligible waiter, even if it cannot reacquire the guest mutex immediately.
+int NativeSync::Condition::wait(Mutex& mutex, std::unique_lock<std::mutex>& lock,
+                                Handle thread, const uint64_t* timeout) {
+    const auto self = std::this_thread::get_id();
+    if (self != mutex.owner) return EPERM;
+    Waiter waiter(thread);
+    std::unique_lock guard(gate);
+    auto position = queue.insert(queue.end(), &waiter);
+    const auto depth = mutex.depth;
+    mutex.depth = 0;
+    mutex.owner = {};
+    mutex.available.notify_one();
+    lock.unlock();
+    const auto ready = [&] { return waiter.signaled; };
+    if (timeout) waiter.wake.wait_for(guard, std::chrono::microseconds(*timeout), ready);
+    else {
+#ifdef ARMGT_TRACE_SYNC
+        if (!waiter.wake.wait_for(guard, std::chrono::seconds(8), ready)) {
+            char name[64]{};
+            pthread_getname_np(pthread_self(), name, sizeof(name));
+            std::fprintf(stderr, "[armgt-sync] blocked 8s: %s thread=%p condition=%p waiters=%zu\n",
+                         name, reinterpret_cast<void*>(thread), static_cast<void*>(this), queue.size());
+        }
+#endif
+        waiter.wake.wait(guard, ready);
+    }
+    queue.erase(position);
+    guard.unlock();
+    lock.lock();
+    mutex.available.wait(lock, [&] { return !mutex.depth; });
+    mutex.owner = self;
+    mutex.depth = depth;
+    return waiter.signaled ? 0 : ETIMEDOUT;
+}
+
+int NativeSync::cond_timedwait_abs(Handle* cond_slot, Handle* mutex_slot, int64_t tv_sec, int64_t tv_nsec, Handle thread) {
     if (tv_nsec < 0 || tv_nsec >= 1000000000) return EINVAL;
     auto target = std::chrono::system_clock::time_point(
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
@@ -176,6 +198,6 @@ int NativeSync::cond_timedwait_abs(Handle* cond_slot, Handle* mutex_slot, int64_
     uint64_t rel_us = (target > now)
         ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(target - now).count())
         : 0;
-    return cond_timedwait_us(cond_slot, mutex_slot, rel_us);
+    return cond_timedwait_us(cond_slot, mutex_slot, rel_us, thread);
 }
 }

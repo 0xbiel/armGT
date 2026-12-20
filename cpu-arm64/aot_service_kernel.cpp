@@ -696,14 +696,14 @@ ARMGT_SERVICE(scePthreadRwlockattrGettype) {
 
 ARMGT_SERVICE(scePthreadCondSignalto) {
     auto* sync = armgt::aot::active_native_sync();
-    int err = sync ? sync->call(armgt::aot::SyncOp::CondBroadcast, call.pointer<uint64_t>(0), 0) : EINVAL;
+    int err = sync ? sync->call(armgt::aot::SyncOp::CondSignalTo, call.pointer<uint64_t>(0), call.arg(1)) : EINVAL;
     call.status(err ? kernel_error(err) : 0);
     return true;
 }
 
 ARMGT_SERVICE(pthread_cond_signalto_np) {
     auto* sync = armgt::aot::active_native_sync();
-    int err = sync ? sync->call(armgt::aot::SyncOp::CondBroadcast, call.pointer<uint64_t>(0), 0) : EINVAL;
+    int err = sync ? sync->call(armgt::aot::SyncOp::CondSignalTo, call.pointer<uint64_t>(0), call.arg(1)) : EINVAL;
     call.result(uint64_t(err));
     return true;
 }
@@ -711,7 +711,7 @@ ARMGT_SERVICE(pthread_cond_signalto_np) {
 ARMGT_SERVICE(scePthreadCondTimedwait) {
     auto* sync = armgt::aot::active_native_sync();
     int err = sync ? sync->cond_timedwait_us(call.pointer<uint64_t>(0), call.pointer<uint64_t>(1),
-                                             static_cast<uint32_t>(call.arg(2))) : EINVAL;
+                                             static_cast<uint32_t>(call.arg(2)), armgt::aot::current_guest_thread()) : EINVAL;
     call.status(err ? kernel_error(err) : 0);
     return true;
 }
@@ -721,7 +721,7 @@ ARMGT_SERVICE(pthread_cond_timedwait) {
     auto* ts = call.pointer<int64_t>(2);
     int err = (!sync || !ts) ? EINVAL
                              : sync->cond_timedwait_abs(call.pointer<uint64_t>(0), call.pointer<uint64_t>(1),
-                                                        ts[0], ts[1]);
+                                                        ts[0], ts[1], armgt::aot::current_guest_thread());
     call.result(uint64_t(err));
     return true;
 }

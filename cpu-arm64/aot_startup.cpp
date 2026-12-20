@@ -666,7 +666,7 @@ struct Runtime {
                 if (control_transferred) return true;
                 break;
             }
-            int err = sync.call(symbol.sync, out, r[SI]);
+            int err = sync.call(symbol.sync, out, r[SI], thread.handle());
             r[AX] = symbol.orbis ? status(err) : err;
             break;
         }
@@ -948,6 +948,10 @@ bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t ar
     if (ok) result = thread.cpu.gpr[AX];
     thread.cpu = saved;
     return ok;
+}
+
+uint64_t current_guest_thread() {
+    return t_current_thread ? t_current_thread->handle() : 0;
 }
 
 uint64_t current_guest_pc() {
