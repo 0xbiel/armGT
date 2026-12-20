@@ -61,7 +61,20 @@ struct SessionTests {
         let save = cache.root.appendingPathComponent("main/saves/save.bin")
         let linked = cache.directory.appendingPathComponent("armgt_spirv_msl_v1.bin")
         try fm.createSymbolicLink(at: linked, withDestinationURL: save)
+        var progress = ShaderProgress()
+        func event(_ count: Int) -> ShaderEvent {
+            ShaderEvent(state: "preparing", message: "Working", total: 100, ready: count, compiled: count,
+                        failed: 0, pipelines_total: 0, pipelines_ready: 0, pipelines_skipped: 0)
+        }
+        progress.update(event(10), now: 1)
+        progress.update(event(50), now: 5)
+        precondition(progress.fraction == 0.5 && progress.detail.contains("~5s"))
+        progress.update(ShaderEvent(state: "preparing", message: "Pipelines", total: 100, ready: 100,
+                                    compiled: 90, failed: 0, pipelines_total: 4, pipelines_ready: 2, pipelines_skipped: 1))
+        precondition(progress.fraction == 0.75 && !progress.detail.contains("left"))
+        precondition(progress.summary(status: 130, stopped: false).contains("cancelled"))
         let initial = try cache.measure()
+        precondition(initial.libraries == 1 && initial.blocks == 1)
         precondition(initial.files == stores.count && initial.bytes > 0)
         let locks = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/armGT")
         try fm.createDirectory(at: locks, withIntermediateDirectories: true)
@@ -238,6 +251,11 @@ struct SessionTests {
             precondition(config.environment["ARMGT_JIT_PYTHON"] == "/usr/bin/false")
             precondition(config.environment["ARMGT_METAL_COMPILE_THREADS"] == "6")
             precondition(config.environment["ARMGT_METAL_ASYNC_SHADER_THREADS"] == "6")
+            for flag in ["ARMGT_LEARN_PIPELINES", "ARMGT_LIVE_CATALOG_ARCHIVE", "ARMGT_RASTER_DEMAND_COMPILE",
+                         "ARMGT_ARCHIVE_BUDGETED", "ARMGT_ASYNC_VISIBLE_PRIORITY"] {
+                precondition(config.environment[flag] == (mode == .main ? "1" : nil))
+            }
+            precondition(config.environment["ARMGT_RASTER_SHORT_JOBS"] == (mode == .main ? "3" : nil))
             let other = session(mode, mode == .main ? .direct : .main)
             do { try other.checkRenderer(); fatalError("accepted wrong renderer") } catch is LaunchError {}
             if mode == .direct {

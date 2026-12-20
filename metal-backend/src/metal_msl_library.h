@@ -26,6 +26,7 @@ namespace armgt {
 void SetMetalError(std::string& error, std::string_view operation, NSError* metal_error);
 
 bool PatchMetalFragmentSubgroupBroadcastFirst(std::string& msl);
+void NormalizeMetalFragmentSource(std::string& msl);
 
 id<MTLFunction> CompileMetalFunction(id<MTLDevice> device, const MetalMslSource& program,
                                     const char* stage, std::string& error) API_AVAILABLE(macos(14.0));

@@ -229,7 +229,7 @@ std::optional<MetalColorSurface> ResolveMetalDrawColor(const MetalGraphicsState&
     if (!surface) return std::nullopt;
     for (std::size_t slot = 1; slot < kMetalColorTargetCount; ++slot) {
         const auto mask = 0xfu << (slot * 4);
-        if (state.shaders.color_base[slot] && (state.color_export & mask) && (state.color_target_mask & mask)) {
+        if (state.ColorTarget(slot).IsBound() && (state.color_export & mask) && (state.color_target_mask & mask)) {
             error = "Native raster requires one active color output";
             return std::nullopt;
         }

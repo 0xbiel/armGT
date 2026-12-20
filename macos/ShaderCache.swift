@@ -6,6 +6,8 @@ struct ShaderCache {
     struct Usage {
         var bytes: Int64 = 0
         var files = 0
+        var libraries = 0
+        var blocks = 0
         var formatted: String { bytes == 0 ? "0 bytes" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
     }
 
@@ -35,14 +37,22 @@ struct ShaderCache {
 
     func measure() throws -> Usage { try scan(remove: false) }
 
-    func clear() throws {
+    func lockSession() throws -> FileHandle {
         // Same lock as the Python launcher, including sessions started from Terminal.
         let locks = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/armGT")
         try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
         let fd = open(locks.appendingPathComponent("launch.lock").path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw LaunchError("Couldn’t open the session lock. Cache left unchanged.") }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw LaunchError("Close the running armGT session before clearing the cache.") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw LaunchError("Another session or shader preparation is running.")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    func clear() throws {
+        let lock = try lockSession()
+        defer { try? lock.close() }
         _ = try scan(remove: true)
     }
 
@@ -80,6 +90,8 @@ struct ShaderCache {
                 }
                 guard info.st_mode & S_IFMT == S_IFREG else { continue }
                 usage.files += 1
+                if folder == "armgt_metallib_31_safe_v1" { usage.libraries += 1 }
+                if folder == "armgt_pso_v1" { usage.blocks += 1 }
                 usage.bytes += info.st_blocks * 512
                 if remove { matches.append(name) }
             }
@@ -97,5 +109,60 @@ struct ShaderCache {
             }
         }
         return usage
+    }
+}
+
+struct ShaderEvent: Decodable {
+    let state, message: String
+    let total, ready, compiled, failed: Int
+    let pipelines_total, pipelines_ready, pipelines_skipped: Int
+}
+
+struct ShaderProgress {
+    private var event: ShaderEvent?
+    private var baseline: (time: TimeInterval, count: Int)?
+    private var estimate = ""
+    private var pipelines: Bool { (event?.pipelines_total ?? 0) > 0 }
+    private var count: Int {
+        guard let e = event else { return 0 }
+        return pipelines ? e.pipelines_ready + e.pipelines_skipped : e.ready + e.failed
+    }
+    private var total: Int { pipelines ? event?.pipelines_total ?? 0 : event?.total ?? 0 }
+    var title: String { pipelines ? "Preparing pipelines" : "Preparing Metal libraries" }
+    var message: String { event?.message ?? "Checking recorded shaders…" }
+    var fraction: Double? {
+        guard total > 0, event?.state != "scanning" else { return nil }
+        return min(1, max(0, Double(count) / Double(total)))
+    }
+    var detail: String { fraction == nil ? "" : "\(count.formatted()) / \(total.formatted())" + estimate }
+
+    mutating func update(_ next: ShaderEvent, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let wasPipelines = pipelines
+        event = next
+        // Validation of existing libraries is much faster than building new ones.
+        // Estimate from recent completed work, not the initial cache-hit burst.
+        if wasPipelines != pipelines || fraction == nil || count >= total || (!pipelines && next.compiled == 0) {
+            baseline = nil
+            estimate = ""
+            return
+        }
+        guard let base = baseline else { baseline = (now, count); return }
+        let elapsed = now - base.time
+        guard elapsed >= 2 else { return }
+        if count > base.count {
+            let seconds = min(86400, ceil(elapsed * Double(total - count) / Double(count - base.count)))
+            estimate = seconds < 60 ? "  ·  ~\(Int(seconds))s left" : "  ·  ~\(Int(ceil(seconds / 60))) min left"
+        } else { estimate = "" }
+        if elapsed >= 8 { baseline = (now, count) }
+    }
+
+    func summary(status: Int32, stopped: Bool) -> String {
+        if stopped || status == 130 { return "Preparation cancelled. Completed work is saved. Choose Prepare Now to resume." }
+        guard let e = event else { return "No progress received. Check that the selected shadGT renderer supports shader preparation." }
+        if status == 0 && e.state == "complete" {
+            return "Shaders ready: \(e.ready.formatted()) libraries (\(e.compiled.formatted()) new), \(e.pipelines_ready.formatted()) pipelines."
+        }
+        if ["limited", "error", "cancelled"].contains(e.state) { return e.message }
+        return "Shader preparation ended unexpectedly (\(status)). Completed work is saved."
     }
 }

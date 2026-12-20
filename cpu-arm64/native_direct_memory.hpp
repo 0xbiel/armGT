@@ -54,6 +54,8 @@ private:
         bool flexible = false;
         // A GPU-only guest mapping inside an immutable Mach guard has no CPU view.
         bool gpu_only_view = false;
+        // Physical ranges only. Splits inherit this conservative alias flag.
+        bool ever_mapped = false;
     };
     static constexpr int reservation = -1;
     int pool_failure(const char* operation, int error, Address start, Address end,

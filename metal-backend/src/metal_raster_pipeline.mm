@@ -614,17 +614,17 @@ std::optional<MetalRasterPipeline> MetalRasterPipeline::Create(
                          sample_count, cache, std::nullopt, race->CaptureDescriptors() ? &captured : nullptr);
         };
         std::optional<MetalRasterPipeline> result;
-        if (auto block = race->WorkerArchive(device, recipe, archives)) {
+        if (auto block = race->WorkerArchive(device, recipe)) {
             // Preserve normal MSL, reflection, resource checks and selector proofs.
             // Make retries a driver archive miss once without archive options.
             const auto loaded = CompileProfileNowNs();
-            MetalPipelineArchives local(block);
+            MetalPipelineArchives local(block, archives);
             result = build(&local);
             const bool retry = !result && local.Hits();
             if (retry) {
                 // Even a Metal hit is not a valid pipeline until reflection passes.
                 captured = nil;
-                result = build(archives);
+                result = build(nullptr);
             }
             if (TraceShaderWork()) {
                 static std::atomic_uint records{};

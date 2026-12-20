@@ -1231,7 +1231,13 @@ struct NativeRasterFrame {
                                                      t.stencil_slices.first != stencil_slice))) {
                 return 8;
             }
-            if (t.render_width != render_width || t.render_height != render_height) return 9;
+            // A smaller load-only render area fits the existing pass. EncodeDraws
+            // clips each draw to its own bounds; never grow a pass or defer a resolve.
+            if (t.render_width != render_width || t.render_height != render_height) {
+                if (samples != 1 || t.multisample_color || !t.render_width || !t.render_height ||
+                    t.render_width > pass_scissor.width || t.render_height > pass_scissor.height ||
+                    (depth && t.depth_load != MetalRasterLoad::Load)) return 9;
+            }
             if (t.ExtentTexture().sampleCount != sample_count) return 10;
             for (std::size_t i = 0; i < kMetalColorAttachments; ++i) {
                 const auto ca = t.ColorAttachmentView(i);
@@ -1246,6 +1252,8 @@ struct NativeRasterFrame {
                 if (cfmts[i] != color_formats[i]) return 12;
                 if (ca.texture && (ca.slices.count != layer_count || ca.slices.first != color_slices[i])) return 13;
                 if (ca.texture && ca.load == MetalRasterLoad::Clear) return 14;
+                if (ca.texture && ca.load != MetalRasterLoad::Load &&
+                    (t.render_width != render_width || t.render_height != render_height)) return 9;
             }
             return 0;
         }
@@ -2794,7 +2802,7 @@ std::optional<DrawColorSurfaces> ResolveRasterColorSurfaces(
     std::uint8_t active_mask = 0;
     for (std::size_t slot = 0; slot < kMetalColorTargetCount; ++slot) {
         const auto mask = 0xfu << (4 * slot);
-        if (!state.ColorTarget(slot).base || !(state.color_export & mask) || !(state.color_target_mask & mask) ||
+        if (!state.ColorTarget(slot).IsBound() || !(state.color_export & mask) || !(state.color_target_mask & mask) ||
             (fragment && !ColorPipelineState(state, *fragment, slot).write_mask)) {
             continue;
         }
@@ -6550,7 +6558,8 @@ struct DirectMetalBackend::Impl {
         // Feed the graphics queue sooner when it can overlap ACE work.
         // Only commit at existing pass boundaries. Explicit zero disables a limit.
         const bool overlap = ace_queue && config.async_compute_execution;
-        const auto s_passes_per_cb = passes.value_or(overlap ? 8 : 24);
+        // Group short post-processing passes; keep the draw cap for geometry-heavy scenes.
+        const auto s_passes_per_cb = passes.value_or(overlap ? 16 : 24);
         const auto s_draws_per_cb = draws.value_or(overlap ? 128 : 384);
         const bool hit_passes = include_pass_limit && s_passes_per_cb && frame->cb_render_passes >= s_passes_per_cb;
         const bool hit_draws = s_draws_per_cb && frame->draw_count >= s_draws_per_cb;
@@ -6719,6 +6728,27 @@ struct DirectMetalBackend::Impl {
                                      StageResourceTarget{nullptr, &resources, &pinned, previous}, bytes,
                                      layer_selections, vertex_ctx);
     }
+    void RejectAfterEncodeFailure() {
+        // Inline compute publishes GPU ownership at encode time. Dropping its
+        // command buffer with a later bad draw leaves the next frame with no
+        // producer and no readable guest copy. Submit the encoded prefix only;
+        // the failed frame must still be rejected at flip.
+        auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
+        if (frame && frame->inline_compute_dispatches && frame->commands_dirty &&
+            frame->current_producer && !frame->retired_raster_error && frame->commands &&
+            frame->commands.status == MTLCommandBufferStatusNotEnqueued) {
+            frame->EndActiveRenderPass();
+            if (EnsureComputeCommittedBeforeRaster()) {
+                const auto producer = TrackRaster(*frame);
+                [frame->commands commit];
+                PublishAttachmentWrites(*frame, producer);
+                cmdbufs_submitted.fetch_add(1, std::memory_order_relaxed);
+                // Keep UMA reads tracked until completion, not abandonment.
+                frame->commands = nil;
+            }
+        }
+        RejectRasterSubmission();
+    }
     void RejectRasterSubmission();
     [[nodiscard]] std::optional<int> ResolveVideoOutLabel(std::uint64_t address) const;
     [[nodiscard]] std::optional<bool> IsVideoOutLabelReady(std::uint64_t address) const;
@@ -6777,11 +6807,12 @@ struct DirectMetalBackend::Impl {
                                                     const std::shared_ptr<const MetalGuestShader>& shader,
                                                     bool* specialization_verified = nullptr,
                                                     const GuestComputePipeline* rejected = nullptr,
-                                                    GuestMemoryRange* compile_read_fault = nullptr);
+                                                    bool* retry_input = nullptr);
     bool ExecuteGuestCompute(const MetalGuestComputeDispatch& dispatch, const char* source_label,
                              AscComputeStaging* staging = nullptr, bool release_follows = false,
                              GuestMemoryRange* blocked_on_fence = nullptr,
-                             GuestMemoryRange* compile_read_fault = nullptr);
+                             bool* retry_input = nullptr,
+                             bool final_attempt = false);
     bool ExecuteComputeWorkgroups(const MetalGuestComputeDispatch& dispatch,
                                   const MetalGuestGraphicsProgram& shim,
                                   const std::shared_ptr<const MetalGuestShader>& shader,
@@ -11357,7 +11388,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                 if (((st.color_target_mask >> (s * 4)) & 0xfu) == 0 ||
                     ((st.color_export >> (s * 4)) & 0xfu) == 0) continue;
                 const auto& ct = st.ColorTarget(s);
-                if (ct.base && (ct.info & 0x3cu) != 0) {
+                if (ct.IsBound()) {
                     submission_init_colors.insert(std::uint64_t{ct.base} << 8);
                 }
             }
@@ -11523,7 +11554,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                         if (((st.color_target_mask >> (s * 4)) & 0xfu) == 0 ||
                             ((st.color_export >> (s * 4)) & 0xfu) == 0) continue;
                         const auto& ct = st.ColorTarget(s);
-                        if (ct.base && (ct.info & 0x3cu) != 0) pre_init_colors.insert(std::uint64_t{ct.base} << 8);
+                        if (ct.IsBound()) pre_init_colors.insert(std::uint64_t{ct.base} << 8);
                     }
                 }
                 if ((st.depth.z_info & 0x3u) != 0) {
@@ -14369,7 +14400,10 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             auto& pass = pending.active_pass;
             if (allow_worker && !pending.pass_probe) pass.worker = &raster_worker;
             else pass.FinishRaster();
-            if (!p.EncodeDraws(pass.encoder, *target, pass.pass_scissor, batch, last_error,
+            auto bounds = pass.pass_scissor;
+            if (target->render_width) bounds.width = std::min<NSUInteger>(bounds.width, target->render_width);
+            if (target->render_height) bounds.height = std::min<NSUInteger>(bounds.height, target->render_height);
+            if (!p.EncodeDraws(pass.encoder, *target, bounds, batch, last_error,
                                true, &pass.encoder_state, pass.worker)) {
                 pending.EndActiveRenderPass();
                 return false;
@@ -18874,7 +18908,7 @@ bool DirectMetalBackend::Impl::DrainGraphicsOps(QueueDeadline deadline) {
                 };
                 GuestMemoryRange blocked{};
                 if (!ExecuteGuestCompute(compute_dispatch, "GFX", nullptr, false, deadline ? &blocked : nullptr)) {
-                    RejectRasterSubmission();
+                    RejectAfterEncodeFailure();
                     if (HasEopGraphics()) FailEopSequence();
                     // The failed op is already consumed; later ops (fences, flips) still run.
                     return true;
@@ -19049,7 +19083,7 @@ bool DirectMetalBackend::Impl::DrainGraphicsOps(QueueDeadline deadline) {
                     use_compacted ? std::span<const MetalGuestDraw>{compacted}
                                   : draws.first(non_zero_count);
                 if (!std::holds_alternative<RejectedRasterFrame>(pending_raster) &&
-                    !EncodeGraphicsSubmission(to_encode)) RejectRasterSubmission();
+                    !EncodeGraphicsSubmission(to_encode)) RejectAfterEncodeFailure();
             }
             did_work |= consumed != 0;
             batch.first += consumed;
@@ -21328,7 +21362,7 @@ bool DirectMetalBackend::Impl::ApplyComputeFence(MetalComputeFence& fence, std::
 GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
     const MetalGuestComputeDispatch& dispatch, const MetalGuestGraphicsProgram& shim,
     const std::shared_ptr<const MetalGuestShader>& snapshot, bool* specialization_verified,
-    const GuestComputePipeline* rejected, GuestMemoryRange* compile_read_fault) {
+    const GuestComputePipeline* rejected, bool* retry_input) {
     if (specialization_verified) *specialization_verified = false;
     const auto& shader = *snapshot;
     const auto workgroup_ids = dispatch.KnownWorkgroupIds();
@@ -21391,7 +21425,7 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
         if (failed_read.size) {
             // The GCN compiler reports a generic read error. Keep any more
             // precise producer/readback failure from the Metal input reader.
-            if (compile_read_fault) *compile_read_fault = failed_read;
+            if (retry_input) *retry_input = true;
             const auto [address, size] = failed_read;
             std::fprintf(stderr, "[armgt-compute-input] addr=%#llx bytes=%llu mapped=%d gpu=%d detail=%s\n",
                          static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
@@ -27232,7 +27266,7 @@ bool DirectMetalBackend::Impl::ReadGuestGpuInput(std::uint64_t address, std::spa
 bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispatch& dispatch,
                                                    const char* source_label, AscComputeStaging* staging,
                                                    bool release_follows, GuestMemoryRange* blocked_on_fence,
-                                                   GuestMemoryRange* compile_read_fault) {
+                                                   bool* retry_input, bool final_attempt) {
     if (!memory_map) {
         last_error = "Guest compute dispatch has no guest memory map";
         return false;
@@ -27304,9 +27338,9 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
         // Only this first lookup is eligible for queue replay. A later
         // workgroup or a release might already have made observable writes.
         auto* pipeline = FindOrCompileGuestCompute(dispatch, shim, shader, &specialization_verified,
-                                                   nullptr, compile_read_fault);
+                                                   nullptr, retry_input);
         if (!pipeline) {
-            if (compile_read_fault && compile_read_fault->size) return false;
+            if (retry_input && *retry_input) return false;
             std::fprintf(stderr,
                          "[armgt-metal] %s compute compile failed (addr=%#llx hash=%#llx "
                          "wg=%ux%ux%u grid=%ux%ux%u rsrc1=%#x rsrc2=%#x): %s\n",
@@ -27334,11 +27368,21 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
         // afterwards, including when a nested dispatch used the same backend.
         PreparedGuestCompute plan{dispatch, dims, pipeline, std::move(compute_input_scratch), gpu_indirect};
         auto* inputs = &plan.inputs;
+        MetalComputeBufferCheck check{device.maxBufferLength, final_attempt};
         const auto prepare_inputs = [&](bool verified) {
+            check.invalid_size = 0;
+            check.descriptor_mismatch = false;
             return PrepareMetalShaderStageInputsInto(ShaderInputs(true), shim, pipeline->verified.stage, {},
-                                                      pipeline->bindings, *inputs, last_error, nullptr, verified);
+                                                      pipeline->bindings, *inputs, last_error, nullptr, verified,
+                                                      0, retry_input ? &check : nullptr);
         };
         bool prepared = prepare_inputs(specialization_verified);
+        if (!prepared && check.invalid_size && !final_attempt) {
+            // Yield instead of synchronously draining unrelated queues. No work
+            // from this dispatch has been encoded; the release stays behind it.
+            *retry_input = true;
+            return false;
+        }
         if (!prepared) {
             // A producer can publish a different descriptor between the specialization
             // lookup and the snapshot. No commands from this dispatch have been encoded.
@@ -27358,6 +27402,21 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
                 last_error.clear();
                 compute_inputs_recovered.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+        // The synchronous refresh can see the same stale table twice. Yield to
+        // the producer only before encoding, never after dispatch or release.
+        if (!prepared && check.descriptor_mismatch && !final_attempt) {
+            *retry_input = true;
+            return false;
+        }
+        if (check.invalid_size && !final_attempt) {
+            *retry_input = true;
+            return false;
+        }
+        if (prepared && check.invalid_size) {
+            std::fprintf(stderr, "[armgt-compute-input] guarded unmapped output shader=%#llx addr=%#llx size=%#llx\n",
+                         (unsigned long long)shader->hash, (unsigned long long)check.invalid_address,
+                         (unsigned long long)check.invalid_size);
         }
         // A nested dispatch may evict the shared walk before this plan finishes encoding.
         if (prepared && !inputs->flat_words_view.empty()) {
@@ -31868,19 +31927,20 @@ bool DirectMetalBackend::Impl::DrainComputeQueues(DirectMetalBackend& backend, Q
                     ++clean_read_gen;
                     ObserveComputeMemoryAcquire();
                 }
-                GuestMemoryRange fault{};
-                if (!ExecuteGuestCompute(op, source, &asc_compute_staging, release_follows, nullptr, &fault)) {
+                bool retry_input = false;
+                constexpr std::array retry_us{250, 1000, 4000, 16000};
+                if (!ExecuteGuestCompute(op, source, &asc_compute_staging, release_follows, nullptr, &retry_input,
+                                         queue.compile_read_retries >= retry_us.size())) {
                     // A mapping change can only finish once we yield to the
                     // ingress loop. Commit the prefix, leave this dispatch and
                     // its release in order, and let the other queues progress.
-                    constexpr std::array retry_us{250, 1000, 4000, 16000};
-                    if (fault.size && queue.compile_read_retries < retry_us.size()) {
+                    if (retry_input && queue.compile_read_retries < retry_us.size()) {
                         if (!flush_queue_compute()) return false;
                         queue.retry_compile_after = std::chrono::steady_clock::now() +
                             std::chrono::microseconds(retry_us[queue.compile_read_retries++]);
-                        std::fprintf(stderr, "[armgt-compute-input] queue=%u retry=%u shader=%#llx\n",
+                        std::fprintf(stderr, "[armgt-compute-input] queue=%u retry=%u shader=%#llx reason=%s\n",
                                      vqueue_id, queue.compile_read_retries,
-                                     static_cast<unsigned long long>(op.shader_address));
+                                     static_cast<unsigned long long>(op.shader_address), last_error.c_str());
                         last_error.clear();
                         return false;
                     }

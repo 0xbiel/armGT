@@ -685,6 +685,41 @@ bool PatchMetalFragmentSubgroupBroadcastFirst(std::string& msl) {
     return changed;
 }
 
+// SPIRV-Cross may infer uint from the guest resource even for a Dref-only
+// image. Metal has no depth2d_array<uint>. Never retype an integer fetch,
+// a mixed-use binding or a resource passed to an unknown helper.
+void NormalizeMetalFragmentSource(std::string& msl) {
+    PatchMetalFragmentSubgroupBroadcastFirst(msl);
+    constexpr std::string_view type = "texture2d_array<uint> ";
+    constexpr std::string_view cast = "spvDepthCast(";
+    constexpr std::string_view compare = ").sample_compare(";
+    if (msl.find(compare) == std::string::npos) return;
+    for (std::size_t pos = 0; (pos = msl.find(type, pos)) != std::string::npos;) {
+        const auto decl = pos;
+        pos += type.size();
+        if (msl.compare(pos, 6, "fs_img")) continue;
+        const auto end = msl.find_first_not_of("0123456789", pos + 6);
+        if (end == std::string::npos || end == pos + 6 ||
+            !std::string_view(msl).substr(end).starts_with(" [[texture(")) continue;
+        const auto name = msl.substr(pos, end - pos);
+        std::vector<std::size_t> uses;
+        bool safe = true;
+        for (auto at = msl.find(name); at != std::string::npos; at = msl.find(name, at + name.size())) {
+            if (at == pos) continue;
+            if (at < cast.size() || msl.compare(at - cast.size(), cast.size(), cast) ||
+                msl.compare(at + name.size(), compare.size(), compare)) {
+                safe = false;
+                break;
+            }
+            uses.push_back(at);
+        }
+        if (!safe || uses.empty() || uses.front() < pos) continue;
+        for (auto it = uses.rbegin(); it != uses.rend(); ++it)
+            msl.replace(*it - cast.size(), cast.size() + name.size() + 1, name);
+        msl.replace(decl, type.size(), "depth2d_array<float> ");
+    }
+}
+
 std::optional<MetalMslSource> MetalSpirvCompiler::Compile() const {
     const char* source = nullptr;
     if (!Check(spvc_compiler_install_compiler_options(compiler_, options_), "install MSL options") ||
@@ -698,7 +733,7 @@ std::optional<MetalMslSource> MetalSpirvCompiler::Compile() const {
     }
     std::string msl{source};
     if (model_ == SpvExecutionModelFragment) {
-        PatchMetalFragmentSubgroupBroadcastFirst(msl);
+        NormalizeMetalFragmentSource(msl);
     }
     return MetalMslSource{std::move(msl), name};
 }

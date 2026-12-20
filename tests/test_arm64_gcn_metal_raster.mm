@@ -1088,7 +1088,7 @@ void CheckRasterPassSubmission(bool async_compute) {
     DirectMetalBackend backend;
     ARMGT_CHECK(backend.Initialize(config, &memory));
 
-    // The ninth pass changes the first target's red channel. Only the second
+    // The seventeenth pass changes the first target's red channel. Only the second
     // target still contains the original color from before the submission.
     constexpr std::array targets{kScanoutAddress, kScanoutAddress + 0x1000};
     const auto cb = std::ranges::find(programs.dcb, std::uint32_t(kScanoutAddress >> 8));
@@ -1096,13 +1096,13 @@ void CheckRasterPassSubmission(bool async_compute) {
     ARMGT_CHECK(cb != programs.dcb.end() && ps != programs.dcb.end());
     const auto before = backend.GetTelemetry().command_buffers_submitted;
     const bool defaults = !std::getenv("ARMGT_METAL_PASSES_PER_CB") && !std::getenv("ARMGT_METAL_DRAWS_PER_CB");
-    for (unsigned pass = 0; pass < 9; ++pass) {
+    for (unsigned pass = 0; pass < 17; ++pass) {
         *cb = std::uint32_t(targets[pass % 2] >> 8);
-        if (pass == 8) *ps = std::uint32_t(kAlternateFragmentAddress >> 8);
+        if (pass == 16) *ps = std::uint32_t(kAlternateFragmentAddress >> 8);
         backend.SubmitGfx(programs.dcb.data(), programs.dcb.size(), nullptr, 0);
         if (defaults) {
             const auto submitted = backend.GetTelemetry().command_buffers_submitted - before;
-            ARMGT_CHECK(submitted == (async_compute && pass == 8 ? 1u : 0u));
+            ARMGT_CHECK(submitted == (async_compute && pass == 16 ? 1u : 0u));
         }
     }
     constexpr auto dst = kGuestBase + 0x3000;
@@ -1736,6 +1736,13 @@ void CheckMrtScanout() {
     present(1, {191, 0, 0, 255});
     const auto masks = std::ranges::find(programs.dcb, 0xc0026900u);
     ARMGT_CHECK(masks != programs.dcb.end() && masks[1] == 0x08eu);
+    // Disable CB3 by format alone. The export, mask and previous base stay
+    // live, but CB0 must still reach scanout. Then re-enable the same slot.
+    const auto cb3 = std::ranges::find(programs.dcb, 0x345u);
+    ARMGT_CHECK(cb3 != programs.dcb.end() && cb3[5] == 0x828u);
+    cb3[5] = 0;
+    present(0, {64, 0, 191, 255});
+    cb3[5] = 0x828u;
     masks[2] = 0x1000u;
     present(1, {191, 0, 0, 255});
     ARMGT_CHECK(backend.GetTelemetry().graphics_submissions_rejected == 0);
@@ -1811,8 +1818,13 @@ void CheckOutOfOrderQueueWait(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     auto first = [queue commandBuffer];
     auto second = [queue commandBuffer];
     armgt::MetalQueueWait wait;
-    wait.Encode(first, event, 1, [] {});
-    wait.Encode(second, event, 1, [] {});
+    unsigned breaks = 0;
+    const auto end_pass = [&] { ++breaks; };
+    wait.Encode(first, event, 1, end_pass);
+    wait.Encode(second, event, 1, end_pass);
+    wait.Encode(first, event, 1, end_pass);
+    wait.Encode(second, event, 1, end_pass);
+    ARMGT_CHECK(breaks == 2);
     auto copy = [second blitCommandEncoder];
     [copy copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:4];
     [copy endEncoding];
@@ -2072,7 +2084,7 @@ void CheckRasterSamplesComputeMips() {
     backend.MapComputeQueue(0, 0, kGuestBase + 0x800, kGuestBase + 0x700, 128);
     constexpr auto fp32 = (4u << 20) | (7u << 26);
     constexpr auto thin = (9u << 28) | (13u << 20) | 0xfacu;
-    const auto write_tile = [&](std::uint64_t address, unsigned extent, float value) {
+    const auto write_tile = [&](std::uint64_t address, unsigned extent, float value, bool gfx = false) {
         // Each single-mip T# points directly at its own padded 256-byte tile.
         const std::array dispatch{
             0xc0027602u, 0x20cu, std::uint32_t(writer >> 8), std::uint32_t(writer >> 40),
@@ -2082,12 +2094,13 @@ void CheckRasterSamplesComputeMips() {
             extent / 2, std::bit_cast<std::uint32_t>(value),
             0xc0031502u, 1u, 1u, 1u, 1u,
         };
-        backend.SubmitAsc(1, dispatch.data(), dispatch.size());
+        if (gfx) backend.SubmitGfx(dispatch.data(), dispatch.size(), nullptr, 0);
+        else backend.SubmitAsc(1, dispatch.data(), dispatch.size());
     };
     write_tile(image, 8, 0.25f);
     write_tile(image + 256, 4, 0.75f);
     ARMGT_CHECK(memory.IsRangeFullyGpuWritten(image, 512));
-    const auto sample_level = [&](unsigned level, unsigned last_level, std::uint8_t red) {
+    const auto sample_level = [&](unsigned level, unsigned last_level, std::uint8_t red, bool present = true) {
         auto draw = programs.dcb;
         const std::array bindings{
             0xc0017600u, 0x0bu, 16u << 1, 0xc0016900u, 0x202u, 0x00cc0010u,
@@ -2098,6 +2111,7 @@ void CheckRasterSamplesComputeMips() {
         };
         draw.insert(draw.end() - 5, bindings.begin(), bindings.end());
         backend.SubmitGfx(draw.data(), draw.size(), nullptr, 0);
+        if (!present) return;
         ARMGT_CHECK(backend.VideoOutSubmitFlip(handle, 0, level, false));
         CheckCapturedPixels(backend, {red, 0, 0, 255});
     };
@@ -2151,6 +2165,20 @@ void CheckRasterSamplesComputeMips() {
     }
     ARMGT_CHECK(memory.IsRangeFullyGpuWritten(faces + 5 * 256, 256));
     ARMGT_CHECK(memory.IsRangeFullyGpuWritten(faces + 11 * 256, 256));
+
+    // A later bad target must drop the flip, not the earlier inline image store.
+    sample_level(0, 1, 64, false);
+    const auto prior = backend.GetTelemetry().compute_dispatches_encoded;
+    write_tile(image + 256, 4, 0.5f, true);
+    ARMGT_CHECK(backend.GetTelemetry().compute_dispatches_encoded == prior);
+    auto bad = programs.dcb;
+    const auto cb = std::ranges::find(bad, 0x318u);
+    ARMGT_CHECK(cb != bad.end());
+    cb[5] = 0x7cu; // Unsupported, nonzero color format.
+    backend.SubmitGfx(bad.data(), bad.size(), nullptr, 0);
+    ARMGT_CHECK(backend.GetTelemetry().graphics_submissions_rejected == 1);
+    ARMGT_CHECK(!backend.VideoOutSubmitFlip(handle, 0, 0, false));
+    sample_level(1, 1, 128);
 }
 
 void CheckCpuVisibleColorFence() {
@@ -5907,7 +5935,7 @@ void CheckInteriorAceRelease(bool block_first_irq) {
     ARMGT_CHECK(interrupts == 2 && vblank_attempts >= 2 && close(fd) == 0);
 }
 
-enum class ComputeSpecialization { Current, StaleOnce, AlwaysStale, AwaitInput, MissingInput, CompileError };
+enum class ComputeSpecialization { Current, StaleOnce, StaleUntilYield, AlwaysStale, AwaitInput, MissingInput, CompileError };
 
 void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization::Current) {
     using namespace armgt;
@@ -5961,7 +5989,8 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
                                               std::string& err, const MetalShaderInputReader& reader) {
             // Return a real specialization for an earlier descriptor. It must
             // never run with the current descriptor or publish an extra release.
-            if (++lookups == 1 || mode == ComputeSpecialization::AlwaysStale) {
+            if (++lookups == 1 || mode == ComputeSpecialization::AlwaysStale ||
+                (mode == ComputeSpecialization::StaleUntilYield && lookups == 2)) {
                 dispatch.user_data[1] |= 4u << 16;
                 dispatch.user_data[2] = 1u;
             }
@@ -6013,10 +6042,19 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         }
         ARMGT_CHECK(lookups >= 2 && interrupts > 0);
     }
+    if (mode == ComputeSpecialization::StaleUntilYield || mode == ComputeSpecialization::AlwaysStale) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!lookups && std::chrono::steady_clock::now() < limit) backend.PollCompletions();
+        ARMGT_CHECK(lookups == 2 && !interrupts && !read(fence) && !read(value));
+        ARMGT_CHECK(!backend.GetTelemetry().ace_queues_failed);
+        while (!interrupts && !backend.GetTelemetry().ace_queues_failed && std::chrono::steady_clock::now() < limit) {
+            backend.PollCompletions();
+            std::this_thread::yield();
+        }
+    }
     if (mode == ComputeSpecialization::AlwaysStale) {
-        backend.PollCompletions();
         const auto stats = backend.GetTelemetry();
-        ARMGT_CHECK(lookups == 2 && !interrupts && read(fence) == 0 && read(value) == 0);
+        ARMGT_CHECK(lookups == 10 && !interrupts && read(fence) == 0 && read(value) == 0);
         ARMGT_CHECK(stats.ace_queues_failed == 1 && stats.compute_inputs_recovered == 0);
         ARMGT_CHECK(stats.compute_dispatches_encoded == 0);
         return;
@@ -6032,7 +6070,7 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
     ARMGT_CHECK(interrupts == 2 && read(fence) == 2 && read(value) == 1);
     ARMGT_CHECK(backend.GetTelemetry().ace_queues_failed == 0);
     ARMGT_CHECK(backend.GetTelemetry().compute_inputs_recovered ==
-                (mode == ComputeSpecialization::StaleOnce || late_input ? 1u : 0u));
+                (mode == ComputeSpecialization::StaleOnce || mode == ComputeSpecialization::StaleUntilYield || late_input ? 1u : 0u));
     ARMGT_CHECK(backend.GetTelemetry().compute_dispatches_encoded == 1);
 }
 
@@ -8516,6 +8554,7 @@ int main(int argc, char** argv) {
         CheckGraphicsFenceDuringAceRelease(true, true);
         CheckNullComputeOutputs();
         CheckNullComputeOutputs(ComputeSpecialization::StaleOnce);
+        CheckNullComputeOutputs(ComputeSpecialization::StaleUntilYield);
         CheckNullComputeOutputs(ComputeSpecialization::AlwaysStale);
         CheckNullComputeOutputs(ComputeSpecialization::AwaitInput);
         CheckNullComputeOutputs(ComputeSpecialization::MissingInput);

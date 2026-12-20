@@ -78,8 +78,7 @@ public:
                                                MTLPixelFormat depth, MTLPrimitiveTopologyClass topology,
                                                bool stencil, NSUInteger samples);
     // Optional, exact-match disk lookup for asynchronous jobs only.
-    id<MTLBinaryArchive> WorkerArchive(id<MTLDevice> device, const MetalRaceRecipe& recipe,
-                                       const MetalPipelineArchives* archives);
+    id<MTLBinaryArchive> WorkerArchive(id<MTLDevice> device, const MetalRaceRecipe& recipe);
     // Worker scheduling hint only. Never grants an archive or pipeline.
     const metal::ArchiveShapes* ArchiveHints() const noexcept;
     bool CatalogCandidate(std::size_t canonical, const MetalVerifiedRasterPrograms& verified,

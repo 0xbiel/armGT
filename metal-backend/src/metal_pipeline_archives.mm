@@ -299,17 +299,23 @@ auto MetalPipelineArchives::Make(Descriptor* descriptor, MTLPipelineOption optio
                      static_cast<unsigned long long>(CompileProfileNowNs() - prof.t0), unsigned(hit), unsigned(built));
     };
     NSArray<id<MTLBinaryArchive>>* snapshot = nil;
+    // Search the exact recipe and the normal archives in one Metal request.
+    // A miss still belongs to the session writer, not this short-lived view.
+    auto& owner = session_ ? *session_ : *this;
     bool has_dir = false;
     {
-        std::shared_lock lock(mutex_);
-        has_dir = !directory_.empty();
-        if (sources_.count) snapshot = [sources_ copy];
+        std::shared_lock lock(owner.mutex_);
+        has_dir = !owner.directory_.empty();
+        if (session_ && sources_.count) {
+            snapshot = owner.sources_.count ? [sources_ arrayByAddingObjectsFromArray:owner.sources_] : [sources_ copy];
+        } else if (owner.sources_.count) snapshot = [owner.sources_ copy];
     }
     if (snapshot.count) {
         descriptor.binaryArchives = snapshot;
         if (auto hit = create(options | MTLPipelineOptionFailOnBinaryArchiveMiss)) {
             descriptor.binaryArchives = nil;
             hits_.fetch_add(1, std::memory_order_relaxed);
+            if (session_) session_->hits_.fetch_add(1, std::memory_order_relaxed);
             report(true, true);
             return hit;
         }
@@ -318,10 +324,11 @@ auto MetalPipelineArchives::Make(Descriptor* descriptor, MTLPipelineOption optio
     auto result = create(options);
     report(false, result != nil);
     if (snapshot.count || (result && has_dir)) misses_.fetch_add(1, std::memory_order_relaxed);
+    if (session_) session_->misses_.fetch_add(1, std::memory_order_relaxed);
     if (!result || !has_dir) return result;
     Descriptor* copy = [descriptor copy];
     copy.binaryArchives = nil;
-    EnqueueWrite(copy);
+    owner.EnqueueWrite(copy);
     return result;
 }
 

@@ -643,7 +643,7 @@ public:
         }
         const std::uint32_t stage_kind = key.kind_extra >> 24;
         if (stage_kind == kStageKindFragment || stage_kind == kStageKindTessFragment) {
-            PatchMetalFragmentSubgroupBroadcastFirst(val.stage.shader.source);
+            NormalizeMetalFragmentSource(val.stage.shader.source);
         }
         val.stage.uses_buffer_sizes = (h.flags & 1u) != 0;
         val.fragment_dual_source = (h.flags & 2u) != 0;

@@ -144,12 +144,11 @@ int DirectMemory::pool_failure(const char* operation, int error, Address start, 
         const char* v = std::getenv("ARMGT_DMEM_STATS");
         return v && v[0] == '1' && !v[1];
     }();
-    if (!trace) return error;
     static std::atomic_uint64_t failures[5]{};
     const unsigned slot = error == EFAULT ? (operation[0] == 'a' ? 0 : 1) :
                           error == EAGAIN ? 2 : error == ENOMEM ? 3 : 4;
     const auto count = failures[slot].fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count > 4 && !std::has_single_bit(count)) return error;
+    if ((!trace && count < 256) || (count > 4 && !std::has_single_bit(count))) return error;
     end = std::min(end, size_);
     alignment = alignment ? alignment : page;
     Address available = 0, largest = 0, cursor = start;
@@ -366,6 +365,10 @@ int DirectMemory::map_locked(Address* out, Address length, unsigned prot, unsign
             return ENOMEM;
         }
     }
+    // A single map may span several adjacent physical allocations.
+    auto phys = std::ranges::upper_bound(physical_, offset, {}, &Range::end);
+    for (; phys != physical_.end() && phys->start < offset + length; ++phys)
+        phys->ever_mapped = true;
     replace_mapping({addr, addr+length, offset, static_cast<int>(prot), false, gpu_only_view});
     *out = addr;
     if (!local_output && on_map_ && !path_.empty()) on_map_(addr, length, offset, prot, path_);
@@ -511,6 +514,14 @@ int DirectMemory::release(Address offset, Address length, bool checked) {
     }
     if (checked && !covers(physical_,offset,offset+length))
         return pool_failure("release", ENOENT, 0, size_, length, page);
+    // Failed allocation probes release backing that never acquired a view.
+    // Only skip alias processing if every intersecting allocation proves it.
+    auto phys = std::ranges::upper_bound(physical_, offset, {}, &Range::end);
+    while (phys != physical_.end() && phys->start < offset + length && !phys->ever_mapped) ++phys;
+    if (phys == physical_.end() || phys->start >= offset + length) {
+        carve(physical_, offset, offset + length);
+        return 0;
+    }
     // Aliases can occur anywhere in virtual address order. Resume at the
     // gap after each edit because splitting a range can relocate the vector.
     auto it = virtual_.begin();

@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -254,8 +256,7 @@ struct Runtime {
         std::array<Address, 128> offsets;
         const int limit = std::min(count - done, static_cast<int>(offsets.size()));
         auto* first = entries + done;
-        if (limit < 2 || !armgt::aot::accessible(first, limit * sizeof(BatchEntry),
-                                                 VM_PROT_READ | VM_PROT_WRITE)) return false;
+        if (limit < 2 || !armgt::aot::accessible(first, limit * sizeof(BatchEntry), VM_PROT_READ)) return false;
         const auto table = reinterpret_cast<Address>(entries);
         const auto table_bytes = count * sizeof(BatchEntry);
         if (table > UINT64_MAX - table_bytes) return false;
@@ -291,11 +292,10 @@ struct Runtime {
                 // Register one physical span when all entries describe the same map.
                 Address length = e.length;
                 int next = done + 1;
-                if (!(e.protection & 4) && !(length % memory.page) &&
-                    armgt::aot::accessible(&e.start, sizeof(e.start), VM_PROT_WRITE)) {
+                if (!(e.protection & 4) && !(length % memory.page)) {
                     for (; next < static_cast<int>(state.gpr[SI]); ++next) {
                         auto* candidate = entries + next;
-                        if (!armgt::aot::accessible(candidate, sizeof(*candidate), VM_PROT_READ | VM_PROT_WRITE) ||
+                        if (!armgt::aot::accessible(candidate, sizeof(*candidate), VM_PROT_READ) ||
                             candidate->operation != 0 || candidate->protection != e.protection ||
                             !candidate->length || candidate->length % memory.page ||
                             length > UINT64_MAX - e.start || candidate->start != e.start + length ||
@@ -322,7 +322,9 @@ struct Runtime {
                     --done;
                     continue;
                 }
-                err = memory.map(&e.start, e.length, e.protection, 0x10, e.offset, 0);
+                // Fixed addresses are input only; the batch table may be watched or read-only.
+                Address fixed = e.start;
+                err = memory.map(&fixed, e.length, e.protection, 0x10, e.offset, 0);
             }
             else if (e.operation == 1) {
                 Address length = e.length;
@@ -347,7 +349,10 @@ struct Runtime {
                 err = memory.unmap(e.start, e.length);
             }
             else if (e.operation == 2 || e.operation == 4) err = memory.protect(e.start, e.length, e.protection);
-            else if (e.operation == 3) err = memory.map_flexible(&e.start, e.length, e.protection, 0x10);
+            else if (e.operation == 3) {
+                Address fixed = e.start;
+                err = memory.map_flexible(&fixed, e.length, e.protection, 0x10);
+            }
             else {
                 std::fprintf(stderr, "Unsupported batch operation %d at entry %d\n", e.operation, done);
                 return false;
@@ -516,6 +521,13 @@ struct Runtime {
             int err = 0;
             if (!batch_map(state, err)) return false;
             r[AX] = status(err);
+            if (err && !trace_dmem) {
+                static std::atomic_uint64_t failures{};
+                const auto n = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (std::has_single_bit(n))
+                    std::fprintf(stderr, "[armgt-dmem] op=batch errno=%d n=%llu entries=%d\n",
+                                 err, static_cast<unsigned long long>(n), static_cast<int>(r[SI]));
+            }
             if (trace_dmem && err) {
                 std::fprintf(stderr, "[dmem] BatchMap FAILED err=%d -> %#llx\n",
                              err, static_cast<unsigned long long>(r[AX]));
@@ -917,6 +929,11 @@ uint64_t active_read_tsc() {
 }
 
 bool run_guest_callback(Address entry, uint64_t arg0) {
+    uint64_t ignored;
+    return run_guest_callback(entry, arg0, 0, 0, ignored);
+}
+
+bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t& result) {
     if (!g_active_runtime || !t_current_thread || !entry) return false;
     AotThread& thread = *t_current_thread;
     const ThreadState saved = thread.cpu;
@@ -925,7 +942,10 @@ bool run_guest_callback(Address entry, uint64_t arg0) {
     thread.cpu.pc = entry;
     thread.cpu.gpr[SP] = cb_sp;
     thread.cpu.gpr[DI] = arg0;
+    thread.cpu.gpr[SI] = arg1;
+    thread.cpu.gpr[DX] = arg2;
     const bool ok = g_active_runtime->run(thread);
+    if (ok) result = thread.cpu.gpr[AX];
     thread.cpu = saved;
     return ok;
 }

@@ -18,6 +18,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var task: Process?
     @Published var notice: String?
     @Published var stopping = false
+    @Published var preparation: ShaderProgress?
+
+    func prepare(_ config: Session) {
+        guard task == nil, config.renderer == .main else { return }
+        do {
+            try config.checkRenderer()
+            let cache = ShaderCache(root: config.data.deletingLastPathComponent())
+            guard Session.folder(cache.directory.path) else { throw LaunchError("Play with shadGT first to record shaders.") }
+            let lock = try cache.lockSession()
+            let proc = Process(), pipe = Pipe()
+            proc.executableURL = URL(fileURLWithPath: config.daemonBinary)
+            proc.arguments = ["--prepare-shaders", "--user-dir", cache.directory.path]
+            proc.currentDirectoryURL = config.data
+            let tmp = config.data.appendingPathComponent("tmp")
+            try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            proc.environment = config.environment
+            proc.qualityOfService = .utility
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            task = proc
+            preparation = ShaderProgress()
+            notice = nil
+            Task { @MainActor in
+                do {
+                    for try await line in pipe.fileHandleForReading.bytes.lines {
+                        if let event = try? JSONDecoder().decode(ShaderEvent.self, from: Data(line.utf8)) {
+                            self.preparation?.update(event)
+                        }
+                    }
+                } catch { if proc.isRunning { proc.terminate() } }
+                await Task.detached { proc.waitUntilExit() }.value
+                try? lock.close()
+                self.notice = self.preparation?.summary(status: proc.terminationStatus, stopped: self.stopping)
+                self.preparation = nil
+                self.task = nil
+                self.stopping = false
+                if self.quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+        } catch { notice = error.localizedDescription }
+    }
     /// A running package installation. Cancelling it stops the package tool; it resumes next time.
     var installing: Task<Void, Never>?
     private var quitting = false
@@ -32,10 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func stop() {
         guard let task, task.isRunning, !stopping else { return }
         stopping = true
-        // Interrupt only the supervising launcher, which owns both child processes.
+        // Both the launcher and shader preparer reap their own children on SIGINT.
         kill(task.processIdentifier, SIGINT)
     }
-    func play(_ config: Session) {
+    func play(_ config: Session, autoPrepare: Bool) {
         guard task == nil else { return }
         do {
             if let error = config.inputError { throw LaunchError(error) }
@@ -66,8 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                     if self.stopping || status == 0 { self.notice = "Session closed." }
                     else if status == 75 { self.notice = "Game files became unavailable. Reconnect your drive and check session.log." }
                     else { self.notice = "Session ended (\(status)). Check session.log and renderer.log in the data folder." }
+                    let finished = self.stopping || status == 0
                     self.stopping = false
                     if self.quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+                    else if finished && autoPrepare && config.renderer == .main { self.prepare(config) }
                 }
             }
             try proc.run()
@@ -88,6 +132,8 @@ struct Launcher: View {
     @AppStorage("modules") var modules = ""
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
+    @AppStorage("autoPrepareShaders") var autoPrepare = true
+    @State private var confirmPreparation = false
     @AppStorage("workers") var workers = 6
     @AppStorage("resolution") var resolution = OutputResolution.hd1080
     @AppStorage("upscaler") var upscaler = Upscaler.off
@@ -151,6 +197,7 @@ struct Launcher: View {
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
     var busy: Bool { app.task != nil || clearing || job != nil }
     var status: String {
+        if app.preparation != nil { return app.stopping ? "Cancelling…" : "Preparing shaders…" }
         if app.task != nil { return app.stopping ? "Stopping…" : "Session active" }
         if clearing { return "Clearing shader cache…" }
         if let job { return job.phase }
@@ -165,7 +212,7 @@ struct Launcher: View {
             trustedPaths = selection
             Session.clearQuarantine(config.daemon)
         }
-        app.play(config)
+        app.play(config, autoPrepare: autoPrepare)
     }
     func select(_ label: String, _ path: Binding<String>, file: Bool = false, importGame: Bool = false) {
         let panel = NSOpenPanel()
@@ -321,6 +368,18 @@ struct Launcher: View {
                 Divider().opacity(0.55)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 17) {
+                        if let progress = app.preparation {
+                            VStack(alignment: .leading, spacing: 9) {
+                                HStack {
+                                    Label(progress.title, systemImage: "cpu").font(.headline)
+                                    Spacer()
+                                    Text(progress.detail).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                                if let fraction = progress.fraction { ProgressView(value: fraction) }
+                                else { ProgressView().controlSize(.small) }
+                                Text(progress.message).font(.callout).foregroundStyle(.secondary)
+                            }.panel()
+                        }
                         if let notice = app.notice {
                             HStack { Text(notice).font(.callout); Spacer(); Button { app.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Dismiss") }.panel()
                         }
@@ -361,6 +420,10 @@ struct Launcher: View {
             Button("Cancel", role: .cancel) {}
             Button("Trust and Play") { play(confirmed: true) }
         } message: { Text("Only continue if you trust these locations. They can contain native code.\n\n" + launchPaths.joined(separator: "\n\n")) }
+        .alert("Run the shadGT renderer?", isPresented: $confirmPreparation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Prepare Shaders") { if !busy && renderer == .main { app.prepare(config) } }
+        } message: { Text("Only run a renderer you trust. No game will start.\n\n" + mainPath) }
         .alert("Clear the shadGT shader cache?", isPresented: $showClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear Cache", role: .destructive) { clearCache() }
@@ -433,9 +496,9 @@ struct Launcher: View {
             if app.task == nil {
                 Button("Play", systemImage: "play.fill") { play() }
                     .buttonStyle(.borderedProminent).tint(Color(red: 0.02, green: 0.52, blue: 0.47))
-                    .keyboardShortcut(.defaultAction).disabled(validation != nil || clearing)
+                    .keyboardShortcut(.defaultAction).disabled(validation != nil || busy)
             } else {
-                Button("Stop", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
+                Button(app.preparation == nil ? "Stop" : "Cancel", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
             }
         }.padding(.horizontal, 20).frame(height: 52)
     }
@@ -596,6 +659,23 @@ struct Launcher: View {
     }
     @ViewBuilder var storage: some View {
         heading("Storage", "Saves and logs are separate for each renderer.")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Prepare shadGT shaders").font(.headline)
+                Spacer()
+                Button("Prepare Now") {
+                    if trustedPaths == selection { app.prepare(config) } else { confirmPreparation = true }
+                }.disabled(busy || renderer != .main || mainPath.isEmpty || (usage?.files ?? 0) == 0)
+            }
+            if let usage {
+                Text("\(usage.libraries.formatted()) Metal libraries  ·  \(usage.blocks.formatted()) pipeline blocks")
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            Toggle("Prepare automatically after playing with shadGT", isOn: $autoPrepare)
+                .toggleStyle(.switch).controlSize(.small).disabled(busy)
+            Text(renderer == .main ? "Builds missing shaders and pipelines locally with Xcode’s Metal tools. Cancel anytime to play; completed work is kept. New scenes can still compile during play." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.panel()
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("shadGT shader cache", systemImage: "square.stack.3d.up").font(.headline)

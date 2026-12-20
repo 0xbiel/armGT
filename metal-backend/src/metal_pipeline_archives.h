@@ -18,7 +18,9 @@ public:
     MetalPipelineArchives() = default;
     // A race worker can consult one immutable archive without opening the
     // general archive directory, starting a writer, or retaining live misses.
-    explicit MetalPipelineArchives(id<MTLBinaryArchive> source) {
+    // A scoped catalog view borrows the session cache only during Build().
+    explicit MetalPipelineArchives(id<MTLBinaryArchive> source, MetalPipelineArchives* session = nullptr)
+        : session_(session) {
         if (source) sources_ = [NSMutableArray arrayWithObject:source];
     }
     ~MetalPipelineArchives();
@@ -28,8 +30,6 @@ public:
     void Open(id<MTLDevice> device, const std::filesystem::path& directory,
               std::atomic_uint* yield_when_active = nullptr);
     void Flush();
-    // A one-block catalog view may stand in for the disabled general
-    // cache. Never bypass an existing reader or its background writer.
     bool Inactive() const {
         std::shared_lock lock(mutex_);
         return directory_.empty() && !sources_.count;
@@ -54,6 +54,7 @@ private:
     void StopWriter();
     void FlushWriterLocked();
 
+    MetalPipelineArchives* const session_ = nullptr;
     mutable std::shared_mutex mutex_;
     id<MTLDevice> device_ = nil;
     NSMutableArray<id<MTLBinaryArchive>>* sources_ = nil;

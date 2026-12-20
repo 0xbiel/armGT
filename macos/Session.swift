@@ -187,6 +187,17 @@ struct Session {
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)
         env["ARMGT_METAL_ASYNC_SHADER_THREADS"] = String(workers)
         env["ARMGT_ASYNC_COMPILE_QOS"] = "utility"
+        if renderer == .main {
+            // Record only pipelines actually drawn. Reuse prepared blocks on workers;
+            // keep normal driver archives for compute, tessellation and new recipes.
+            env["ARMGT_LEARN_PIPELINES"] = "1"
+            env["ARMGT_LIVE_CATALOG_ARCHIVE"] = "1"
+            env["ARMGT_ARCHIVE_BUDGETED"] = "1"
+            env["ARMGT_RASTER_DEMAND_COMPILE"] = "1"
+            env["ARMGT_RASTER_SHORT_JOBS"] = "3"
+            env["ARMGT_ASYNC_VISIBLE_PRIORITY"] = "1"
+            env["ARMGT_ASYNC_READER_QOS"] = "default"
+        }
         env["TMPDIR"] = data.appendingPathComponent("tmp").path
         // Keep newly compiled code out of the original stage. Separate builds by file identity.
         var info = stat()

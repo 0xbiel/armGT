@@ -814,7 +814,7 @@ bool PrepareMetalShaderStageInputsInto(
     const MetalVerifiedShaderStage& verified, const MetalGuestViewport& viewport,
     std::span<const MetalTessellationBinding> bindings, MetalShaderStageInputs& inputs,
     std::string& error, const MetalStageFastResolver* fast_resolver,
-    bool specialization_verified, std::uint32_t pixel_samplers) {
+    bool specialization_verified, std::uint32_t pixel_samplers, MetalComputeBufferCheck* compute_check) {
     inputs.bindings.clear();
     inputs.pending_bindings.clear();
     inputs.textures.clear();
@@ -1184,12 +1184,35 @@ bool PrepareMetalShaderStageInputsInto(
             const auto descriptor = ResolveMetalGuestShaderBuffer(*source, program, words, &memory.map,
                                                                   skip_buf_map_check);
             if (!descriptor) {
-                error = !source->resolve && !HasBufferDescriptorWords(words, source->descriptor_dword)
-                    ? "Guest buffer descriptor exceeds its shader resource table"
-                    : "Guest buffer descriptor does not match its specialization";
+                if (!source->resolve && !HasBufferDescriptorWords(words, source->descriptor_dword)) {
+                    error = "Guest buffer descriptor exceeds its shader resource table";
+                } else {
+                    error = "Guest buffer descriptor does not match its specialization";
+                    if (compute_check) {
+                        compute_check->descriptor_mismatch = true;
+                        error += " (binding=" + std::to_string(source->descriptor_binding) +
+                                 " stride=" + std::to_string(source->stride) +
+                                 " writable=" + std::to_string(source->writable || binding.writable) + ")";
+                    }
+                }
                 return false;
             }
-            if (source->null_descriptor) {
+            // An overwritten descriptor can look like a strided UAV spanning most of
+            // guest VA. Never scan that range for producers. Normal sparse buffers,
+            // mapped bases and open-ended descriptors keep their existing semantics.
+            const bool invalid_output = compute_check && (source->writable || binding.writable) &&
+                descriptor->stride && !descriptor->open_ended && descriptor->byte_size > UINT32_MAX &&
+                descriptor->byte_size > compute_check->max_length &&
+                !memory.map.IsValidMapping(descriptor->address, 1);
+            if (invalid_output) {
+                compute_check->invalid_address = descriptor->address;
+                compute_check->invalid_size = descriptor->byte_size;
+                if (!compute_check->final_attempt) {
+                    error = "Unpublished oversized compute output descriptor";
+                    return false;
+                }
+            }
+            if (source->null_descriptor || invalid_output) {
                 if (!verified.bind_shadgt_aux_data || source->shader_buffer_index.value_or(64) >= 64) {
                     error = "Null buffer requires a shadGT buffer validity index";
                     return false;

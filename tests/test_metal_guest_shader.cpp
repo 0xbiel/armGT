@@ -2626,6 +2626,16 @@ void TestHdrAttachmentAlias() {
     const auto surface = ResolveMetalDrawColor(draw, error);
     ARMGT_CHECK(surface && surface->encoding == MetalColorEncoding::Rg11b10Float);
     draw.color_export |= 4u << 4;
+    auto& secondary = draw.ColorTarget(1);
+    secondary = color;
+    secondary.base = draw.shaders.color_base[1];
+    secondary.info = 0;
+    ARMGT_CHECK(ResolveMetalDrawColor(draw, error) == surface);
+    secondary.info = 0x700; // number type alone does not enable an attachment
+    ARMGT_CHECK(ResolveMetalDrawColor(draw, error) == surface);
+    secondary.info = 16u << 2; // unsupported nonzero formats must not silently disappear
+    ARMGT_CHECK(!ResolveMetalDrawColor(draw, error));
+    secondary.info = color.info;
     ARMGT_CHECK(!ResolveMetalDrawColor(draw, error));
     draw.color_export = 4;
     draw.shaders.color_control = 0x660010;
@@ -2876,6 +2886,41 @@ void TestFloatDepthImage() {
                 AliasesMetalColorBacking(*surface, *backing));
     draw.shaders.color_shader_mask = 2;
     ARMGT_CHECK(!ResolveMetalDrawColor(draw, error));
+}
+
+void TestAscOversizedOutput() {
+    using namespace armgt;
+    using Kind = MetalTessellationResourceKind;
+    ShaderMemory fixture;
+    MetalGuestGraphicsProgram program{};
+    constexpr std::uint64_t size = 0xb02a1479a8ull;
+    program.words[4] = 0x42480000;
+    program.words[5] = 712u << 16;
+    program.words[6] = size / 712;
+    MetalVerifiedShaderStage stage{};
+    stage.bind_shadgt_aux_data = true;
+    stage.buffers.push_back({0, 5, 0, 712, 0, 5, {}, true, true});
+    stage.buffers.back().fast_single_load_offset = 0;
+    const std::array bindings{
+        MetalTessellationBinding{Kind::PushConstants, 0, 0, 0, {}, 1, true},
+        MetalTessellationBinding{Kind::StorageBuffer, 0, 5, 1, {}, 1, false, true},
+    };
+    MetalShaderStageInputs inputs;
+    MetalComputeBufferCheck check{8ull << 30, false};
+    std::string error;
+    const auto prepare = [&] {
+        return PrepareMetalShaderStageInputsInto(fixture.memory, program, stage, {}, bindings,
+                                                 inputs, error, nullptr, true, 0, &check);
+    };
+    ARMGT_CHECK(!prepare() && check.invalid_address == 0x42480000 && check.invalid_size == size);
+    program.words[6] = 3;
+    ARMGT_CHECK(prepare() && inputs.guest_buffers.size() == 1 && inputs.aux.valid_buffers[0] == 32);
+    check.final_attempt = true;
+    program.words[6] = size / 712;
+    ARMGT_CHECK(prepare() && inputs.guest_buffers.empty() && inputs.aux.valid_buffers[0] == 0 &&
+                std::holds_alternative<MetalShaderStageInputs::NullBuffer>(inputs.bindings[1]));
+    fixture.Map(1, program.words[4], kPage);
+    ARMGT_CHECK(prepare() && inputs.guest_buffers.size() == 1 && inputs.guest_buffers[0].byte_size == size);
 }
 
 void TestPixelSamplers() {
@@ -4089,6 +4134,7 @@ void TestSharedCompiledWords() {
 } // namespace
 
 int main() {
+    TestAscOversizedOutput();
     TestCompactCompiledWords();
     TestSharedCompiledWords();
     TestRasterBindingReuse();
