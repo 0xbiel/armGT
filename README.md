@@ -1,12 +1,22 @@
 ![armGT — Apple Silicon / Metal](docs/armgt-banner.svg)
 
-<p align="center"><a href="https://github.com/0xbiel/armGT/releases/latest"><b>Download for Mac</b></a> · <a href="#install">Install</a> · <a href="#prepare-a-native-stage-once">Prepare a stage</a> · <a href="CONTRIBUTIONS.md">Contribute</a> · <a href="CHANGELOG.md">What's new</a></p>
+<p align="center"><a href="https://github.com/0xbiel/armGT/releases/latest"><b>Download for Mac</b></a> · <a href="#screenshots">Screenshots</a> · <a href="#install">Install</a> · <a href="#prepare-a-native-stage-once">Prepare a stage</a> · <a href="CONTRIBUTIONS.md">Contribute</a> · <a href="CHANGELOG.md">What's new</a></p>
 
 Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silicon Mac. The native arm64 game process and Metal renderer run without Wine or Rosetta.
 
 **Start here for gameplay.** This branch uses shadGT and SPIRV-Cross to translate shaders for Metal. Development builds completed four laps at Blue Moon Bay and two wet laps at Spa. Objects may appear late or dark during shader compilation. A steady 60 FPS is not guaranteed.
 
 [Race measurements](docs/NATIVE-RACING.md) · [Architecture](docs/ARCHITECTURE.md) · [Experimental Direct branch](https://github.com/0xbiel/armGT/tree/armgt-direct)
+
+## Screenshots
+
+**World Map** | **Suzuka · Final chicane**
+:---: | :---:
+[![World Map with the garage, café and circuits](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/world-map.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/world-map.jpg) | [![Chasing the pack through the final chicane at Suzuka](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-chicane.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-chicane.jpg)
+**Suzuka · Final lap** | **Race rewards**
+[![Side by side on the main straight at Suzuka](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-final-lap.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/suzuka-final-lap.jpg) | [![Driver and credit rewards after the race](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/rewards.jpg)](https://raw.githubusercontent.com/0xbiel/armGT/62448d5980cb20241516a0c3913f457f82a02924/rewards.jpg)
+
+Select a screenshot to open it at 1920 × 1080. The Suzuka recording includes the Metal HUD on an M3 Pro.
 
 ## Install
 
