@@ -479,6 +479,30 @@ void DirectMemory::set_observers(MapObserver on_map, UnmapObserver on_unmap, Pag
     }
 }
 
+// A prior physical release can leave holes in a streamed page batch.
+// Skip free guest pages, never passing a hole (possibly reused by the host)
+// to munmap or to the renderer. Standalone unmap remains strict.
+int DirectMemory::unmap_batch(Address start, Address length) {
+    if (!start || !span_ok(start, length) || start + length > (1ull << 40)) return EINVAL;
+    std::lock_guard lock(mutex_);
+    const Address end = start + length;
+    auto it = std::ranges::upper_bound(virtual_, start, {}, &Range::end);
+    while (it != virtual_.end() && it->start < end) {
+        const Address first = std::max(start, it->start);
+        const bool gpu_only = it->gpu_only_view;
+        Address last;
+        do {
+            last = std::min(end, it->end);
+            ++it;
+        } while (last < end && it != virtual_.end() && it->start == last &&
+                 it->gpu_only_view == gpu_only);
+        if (!gpu_only && munmap(ptr(first), last - first)) return EINVAL;
+        it = carve(virtual_, first, last);
+        if (on_unmap_) on_unmap_(first, last - first);
+    }
+    return 0;
+}
+
 int DirectMemory::unmap(Address start, Address length) {
     if (!span_ok(start,length)) return EINVAL;
     std::lock_guard lock(mutex_);

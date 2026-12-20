@@ -31,6 +31,7 @@ public:
     int map_flexible(Address* inout, Address length, unsigned protection, unsigned flags);
     int protect(Address start, Address length, unsigned protection);
     int unmap(Address start, Address length);
+    int unmap_batch(Address start, Address length);
     int release(Address offset, Address length, bool checked);
     struct VirtualQueryInfo {
         Address start = 0;

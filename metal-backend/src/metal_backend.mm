@@ -4207,6 +4207,8 @@ struct DirectMetalBackend::Impl {
     };
     std::unordered_map<RasterKey, CachedRasterPipeline, RasterKeyHash> raster_pipelines;
     std::vector<std::uint8_t> raster_shader_has_pipeline;
+    // Only immutable shader translation failures, never resource or encoding errors.
+    std::unordered_set<std::size_t> unsupported_raster_writes, unsupported_geometry_writes;
     struct {
         std::uint64_t frame = 0;
         std::size_t next = 0;
@@ -6807,7 +6809,7 @@ struct DirectMetalBackend::Impl {
                                                     const std::shared_ptr<const MetalGuestShader>& shader,
                                                     bool* specialization_verified = nullptr,
                                                     const GuestComputePipeline* rejected = nullptr,
-                                                    bool* retry_input = nullptr);
+                                                    bool* retry_input = nullptr, bool fresh = false);
     bool ExecuteGuestCompute(const MetalGuestComputeDispatch& dispatch, const char* source_label,
                              AscComputeStaging* staging = nullptr, bool release_follows = false,
                              GuestMemoryRange* blocked_on_fence = nullptr,
@@ -7562,6 +7564,8 @@ void DirectMetalBackend::Shutdown() {
         impl_->raster_worker.Shutdown();
         impl_->raster_pipelines.clear();
         impl_->raster_shader_has_pipeline.clear();
+        impl_->unsupported_raster_writes.clear();
+        impl_->unsupported_geometry_writes.clear();
         impl_->raster_compaction = {};
         impl_->seen_raster_pass_sigs.clear();
         impl_->selector_proofs.fragment.Clear();
@@ -11570,7 +11574,8 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                 }
             };
             if ((batch.kind != Kind::Raster && batch.kind != Kind::DepthOnly) ||
-                batch.shader_set >= config.verified_raster_programs.size()) {
+                batch.shader_set >= config.verified_raster_programs.size() ||
+                unsupported_raster_writes.contains(batch.shader_set)) {
                 mark_pre_targets();
                 continue;
             }
@@ -11711,10 +11716,11 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
     for (std::size_t bi = 0; bi < batches->size(); ++bi) {
         const auto& batch = (*batches)[bi];
         const auto range = draws.subspan(batch.first_draw, batch.draw_count);
-        if (batch.kind == Kind::InitializeTargets) {
+        const auto initialize_targets = [&]() -> bool {
             const auto& state = range.front().state;
             auto& pending = BeginRasterFrame();
-            const auto colors = ResolveRasterColorSurfaces(state, last_error);
+            const auto colors = batch.kind == Kind::DepthOnly ? std::optional{DrawColorSurfaces{}} :
+                ResolveRasterColorSurfaces(state, last_error);
             if (!colors) { record_encode(); return false; }
             auto target = PrepareRasterTarget(pending, *colors, state);
             if (!target) { record_encode(); return false; }
@@ -11749,6 +11755,16 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             }
             ++pending.feedback.group;
             pending.sealed_upload_slabs = pending.upload_slabs.size();
+            return true;
+        };
+        const auto unsupported_write = [&] {
+            if (batch.kind == Kind::Geometry) return unsupported_geometry_writes.contains(batch.shader_set);
+            return (batch.kind == Kind::Raster || batch.kind == Kind::DepthOnly) &&
+                   unsupported_raster_writes.contains(batch.shader_set);
+        };
+        if (batch.kind == Kind::InitializeTargets || unsupported_write()) {
+            if (batch.kind != Kind::InitializeTargets) perf.skipped_raster_draws += range.size();
+            if (!initialize_targets()) return false;
             continue;
         }
         if (batch.kind == Kind::EliminateFastClear) {
@@ -11910,7 +11926,15 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                 EncodeGeometrySubmission(group, batch.shader_set) : batch.kind == Kind::Tessellation ?
                 EncodeTessellationSubmission(group, batch.shader_set) :
                 EncodeRasterSubmission(group, batch.shader_set, batch.kind == Kind::DepthOnly);
-            if (!encoded) { record_encode(); return false; }
+            if (!encoded) {
+                // No pipeline was created, so no unsupported shader ran. Preserve
+                // attachment clears and continue with the other draws and fences.
+                if (!unsupported_write()) { record_encode(); return false; }
+                last_error.clear();
+                perf.skipped_raster_draws += pending.size();
+                if (!initialize_targets()) return false;
+                break;
+            }
             if (auto* encoded_frame = std::get_if<NativeRasterFrame>(&pending_raster)) {
                 ++encoded_frame->feedback.group;
                 encoded_frame->sealed_upload_slabs = encoded_frame->upload_slabs.size();
@@ -12506,6 +12530,11 @@ bool DirectMetalBackend::Impl::PrecomputeGeometryPass(
                                                               viewport->flip_vertex_y, shader_functions,
                                                               pipeline_archives, last_error, target->stencil != nil);
                 if (!compiled) {
+                    if (last_error == kUnsupportedGraphicsWrite) {
+                        last_error.clear();
+                        batch_ok = false;
+                        break;
+                    }
                     if (ci == 0) return false;
                     batch_ok = false;
                     break;
@@ -12887,7 +12916,11 @@ bool DirectMetalBackend::Impl::EncodeGeometrySubmission(
             const auto flip_y = std::get<5>(*key);
             auto compiled = MetalGeometryPipeline::Create(device, verified, color, depth, blend,
                                                           flip_y, shader_functions, pipeline_archives, last_error, target->stencil != nil);
-            if (!compiled) return false;
+            if (!compiled) {
+                if (last_error == kUnsupportedGraphicsWrite && unsupported_geometry_writes.insert(shader_set).second)
+                    std::fprintf(stderr, "[armgt-metal] Skipping unsupported geometry storage write (set=%zu)\n", shader_set);
+                return false;
+            }
             pipeline = geometry_pipelines.emplace(*key, std::move(compiled)).first;
             spirv_compiles.fetch_add(4, std::memory_order_relaxed);
         }
@@ -13985,7 +14018,11 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             auto compiled = MetalRasterPipeline::Create(device, programs,
                 color_layout, last_error, depth_format, topology_class, target->stencil != nil, &shader_functions,
                 sample_count, &pipeline_archives, race_warmup.get());
-            if (!compiled) return false;
+            if (!compiled) {
+                if (last_error == kUnsupportedGraphicsWrite && unsupported_raster_writes.insert(shader_set).second)
+                    std::fprintf(stderr, "[armgt-metal] Skipping unsupported raster storage write (set=%zu)\n", shader_set);
+                return false;
+            }
             auto selectors = ProveRasterCubeSelectors(verified, *compiled, selector_proofs);
             pipeline = raster_pipelines.emplace(key, CachedRasterPipeline{std::move(*compiled), std::move(selectors)}).first;
             if (async_pso_compiler && programs.guest_bindings) {
@@ -21369,12 +21406,12 @@ bool DirectMetalBackend::Impl::ApplyComputeFence(MetalComputeFence& fence, std::
 GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
     const MetalGuestComputeDispatch& dispatch, const MetalGuestGraphicsProgram& shim,
     const std::shared_ptr<const MetalGuestShader>& snapshot, bool* specialization_verified,
-    const GuestComputePipeline* rejected, bool* retry_input) {
+    const GuestComputePipeline* rejected, bool* retry_input, bool fresh) {
     if (specialization_verified) *specialization_verified = false;
     const auto& shader = *snapshot;
     const auto workgroup_ids = dispatch.KnownWorkgroupIds();
     if (const auto bucket = compute_pipeline_index.find(shader.hash);
-        bucket != compute_pipeline_index.end()) {
+        !fresh && bucket != compute_pipeline_index.end()) {
         for (auto* entry : bucket->second) {
             if (entry == rejected) continue;
             const auto& v = entry->verified;
@@ -21518,7 +21555,9 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - compile_t0).count());
     auto* raw = pipeline.get();
-    compute_pipeline_index[shader.hash].push_back(raw);
+    auto& variants = compute_pipeline_index[shader.hash];
+    if (fresh) variants.insert(variants.begin(), raw);
+    else variants.push_back(raw);
     guest_compute_pipelines.push_back(std::move(pipeline));
     return raw;
 }
@@ -27344,8 +27383,11 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
         bool specialization_verified = false;
         // Only this first lookup is eligible for queue replay. A later
         // workgroup or a release might already have made observable writes.
+        // Two cached variants can both pass the quick match but fail actual
+        // buffer validation. On the last pre-encode retry rebuild the binding
+        // plan from live descriptors instead of alternating between them.
         auto* pipeline = FindOrCompileGuestCompute(dispatch, shim, shader, &specialization_verified,
-                                                   nullptr, retry_input);
+                                                   nullptr, retry_input, final_attempt);
         if (!pipeline) {
             if (retry_input && *retry_input) return false;
             std::fprintf(stderr,

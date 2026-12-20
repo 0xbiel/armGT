@@ -278,15 +278,15 @@ struct Runtime {
         return true;
     }
 
-    bool batch_map(const ThreadState& state, int& err) {
+    bool batch_map(const ThreadState& state, int& err, int& done, int& operation) {
         auto entries = reinterpret_cast<BatchEntry*>(state.gpr[DI]);
         auto out = reinterpret_cast<int*>(state.gpr[DX]);
         if (out && !armgt::aot::accessible(out, sizeof(*out), VM_PROT_WRITE)) { err = EFAULT; return true; }
-        int done = 0;
         for (; done < static_cast<int>(state.gpr[SI]); ++done) {
             if (entries && !armgt::aot::accessible(entries + done, sizeof(BatchEntry), VM_PROT_READ)) { err = EFAULT; break; }
             if (!entries || !entries[done].length) { err = EINVAL; break; }
             auto& e = entries[done];
+            operation = e.operation;
             if (e.operation == 0) {
                 // GT7 submits contiguous GPU pages as individual 64 KiB entries.
                 // Register one physical span when all entries describe the same map.
@@ -340,13 +340,13 @@ struct Runtime {
                     }
                 }
                 if (next > done + 1) {
-                    err = memory.unmap(e.start, length);
+                    err = memory.unmap_batch(e.start, length);
                     if (!err) {
                         done = next - 1;
                         continue;
                     }
                 }
-                err = memory.unmap(e.start, e.length);
+                err = memory.unmap_batch(e.start, e.length);
             }
             else if (e.operation == 2 || e.operation == 4) err = memory.protect(e.start, e.length, e.protection);
             else if (e.operation == 3) {
@@ -519,14 +519,15 @@ struct Runtime {
         }
         case KernelFunction::BatchMap: {
             int err = 0;
-            if (!batch_map(state, err)) return false;
+            int done = 0, operation = -1;
+            if (!batch_map(state, err, done, operation)) return false;
             r[AX] = status(err);
             if (err && !trace_dmem) {
                 static std::atomic_uint64_t failures{};
                 const auto n = failures.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (std::has_single_bit(n))
-                    std::fprintf(stderr, "[armgt-dmem] op=batch errno=%d n=%llu entries=%d\n",
-                                 err, static_cast<unsigned long long>(n), static_cast<int>(r[SI]));
+                    std::fprintf(stderr, "[armgt-dmem] op=batch errno=%d n=%llu entries=%d done=%d operation=%d\n",
+                                 err, static_cast<unsigned long long>(n), static_cast<int>(r[SI]), done, operation);
             }
             if (trace_dmem && err) {
                 std::fprintf(stderr, "[dmem] BatchMap FAILED err=%d -> %#llx\n",

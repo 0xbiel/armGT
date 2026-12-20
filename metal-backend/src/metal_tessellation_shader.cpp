@@ -275,7 +275,7 @@ std::optional<MetalTessellationMslStage> CompileStage(const MetalSpirvCompiler& 
                 const auto flags = std::span{decorations, decoration_count};
                 writable = std::ranges::find(flags, SpvDecorationNonWritable) == flags.end();
                 if (guest_readonly && writable && !(set == 0 && generated_output == binding)) {
-                    error = "Guest graphics shader requires a writable storage buffer";
+                    error = kUnsupportedGraphicsWrite;
                     return std::nullopt;
                 }
             }

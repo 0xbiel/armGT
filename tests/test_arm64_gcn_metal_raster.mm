@@ -5935,7 +5935,7 @@ void CheckInteriorAceRelease(bool block_first_irq) {
     ARMGT_CHECK(interrupts == 2 && vblank_attempts >= 2 && close(fd) == 0);
 }
 
-enum class ComputeSpecialization { Current, StaleOnce, StaleUntilYield, AlwaysStale, AwaitInput, MissingInput, CompileError };
+enum class ComputeSpecialization { Current, StaleOnce, StaleUntilYield, StaleCachePair, AlwaysStale, AwaitInput, MissingInput, CompileError };
 
 void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization::Current) {
     using namespace armgt;
@@ -5990,11 +5990,18 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
             // Return a real specialization for an earlier descriptor. It must
             // never run with the current descriptor or publish an extra release.
             if (++lookups == 1 || mode == ComputeSpecialization::AlwaysStale ||
-                (mode == ComputeSpecialization::StaleUntilYield && lookups == 2)) {
+                ((mode == ComputeSpecialization::StaleUntilYield || mode == ComputeSpecialization::StaleCachePair) && lookups == 2)) {
                 dispatch.user_data[1] |= 4u << 16;
                 dispatch.user_data[2] = 1u;
             }
-            return CompileMetalComputeProgram(map, dispatch, err, reader);
+            auto result = CompileMetalComputeProgram(map, dispatch, err, reader);
+            if (mode == ComputeSpecialization::StaleCachePair && lookups <= 2 && result) {
+                // Both quick matches accept, but actual writable descriptor validation fails.
+                auto& program = result->stage.program;
+                program.user_registers.clear();
+                program.matches_specialization = [](const auto&, const auto&) { return true; };
+            }
+            return result;
         };
     }
     config.defer_private_ace_releases = true;
@@ -6042,7 +6049,7 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         }
         ARMGT_CHECK(lookups >= 2 && interrupts > 0);
     }
-    if (mode == ComputeSpecialization::StaleUntilYield || mode == ComputeSpecialization::AlwaysStale) {
+    if (mode == ComputeSpecialization::StaleCachePair || mode == ComputeSpecialization::StaleUntilYield || mode == ComputeSpecialization::AlwaysStale) {
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!lookups && std::chrono::steady_clock::now() < limit) backend.PollCompletions();
         ARMGT_CHECK(lookups == 2 && !interrupts && !read(fence) && !read(value));
@@ -6069,8 +6076,10 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
     }
     ARMGT_CHECK(interrupts == 2 && read(fence) == 2 && read(value) == 1);
     ARMGT_CHECK(backend.GetTelemetry().ace_queues_failed == 0);
-    ARMGT_CHECK(backend.GetTelemetry().compute_inputs_recovered ==
-                (mode == ComputeSpecialization::StaleOnce || mode == ComputeSpecialization::StaleUntilYield || late_input ? 1u : 0u));
+    // The pair falsely matches both the live output and the subsequent null output.
+    const unsigned recoveries = mode == ComputeSpecialization::StaleCachePair ? 2u :
+        (mode == ComputeSpecialization::StaleOnce || mode == ComputeSpecialization::StaleUntilYield || late_input ? 1u : 0u);
+    ARMGT_CHECK(backend.GetTelemetry().compute_inputs_recovered == recoveries);
     ARMGT_CHECK(backend.GetTelemetry().compute_dispatches_encoded == 1);
 }
 
@@ -8555,6 +8564,7 @@ int main(int argc, char** argv) {
         CheckNullComputeOutputs();
         CheckNullComputeOutputs(ComputeSpecialization::StaleOnce);
         CheckNullComputeOutputs(ComputeSpecialization::StaleUntilYield);
+        CheckNullComputeOutputs(ComputeSpecialization::StaleCachePair);
         CheckNullComputeOutputs(ComputeSpecialization::AlwaysStale);
         CheckNullComputeOutputs(ComputeSpecialization::AwaitInput);
         CheckNullComputeOutputs(ComputeSpecialization::MissingInput);

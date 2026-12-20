@@ -1,5 +1,11 @@
 # armGT releases
 
+## 0.3.6 · December 20, 2026
+
+- Garage: skip draws that require unsupported graphics storage writes instead of discarding the whole frame. The affected effect may still be missing.
+- shadGT: rebuild compute bindings from current descriptors on the last retry so two stale cached variants cannot keep alternating.
+- Native runtime: continue batch cleanup across already released pages without unmapping unrelated host memory.
+
 ## 0.3.5 · December 20, 2026
 
 - shadGT now draws to the common area of differently sized color targets instead of rejecting the whole frame. Larger targets retain pixels outside that area.

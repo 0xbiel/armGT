@@ -421,7 +421,7 @@ if(TARGET armgt_metal_backend)
     target_link_libraries(test_arm64_metal_raster_pipeline PRIVATE armgt_metal_backend)
 
     set(raster_fixture_directory "${CMAKE_CURRENT_BINARY_DIR}/metal-raster-fixtures")
-    set(raster_fixture_names triangle.vert triangle.frag bound.frag attribute.vert mrt.frag depth_read.frag masked_color.frag depth_compare.frag)
+    set(raster_fixture_names triangle.vert triangle.frag bound.frag attribute.vert mrt.frag depth_read.frag masked_color.frag depth_compare.frag garage_write.frag)
     set(raster_fixture_binaries)
     set(raster_fixture_commands)
     foreach(fixture IN LISTS raster_fixture_names)

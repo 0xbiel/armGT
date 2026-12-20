@@ -4,6 +4,8 @@
 #include "native_direct_memory.hpp"
 #include "test_check.hpp"
 #include <sys/mman.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 namespace {
 using armgt::aot::DirectMemory;
@@ -51,6 +53,32 @@ void Finish(ThreadState* cpu) {
     ARMGT_CHECK(!memory.release(2 * page, page, true));
     ARMGT_CHECK(!memory.query_virtual(base + page, false, info));
     ARMGT_CHECK(memory.query_virtual(base + 2 * page, false, info) && info.protection == 1);
+    // The host can reuse the released page before the guest unmaps it.
+    mach_vm_address_t hole = base + page;
+    ARMGT_CHECK(mach_vm_allocate(mach_task_self(), &hole, page, VM_FLAGS_FIXED) == KERN_SUCCESS);
+    *reinterpret_cast<unsigned*>(hole) = 123;
+    // Physical release already removed the middle page. A duplicate unmap
+    // must not abort the batch before the still-live last page is retired.
+    ARMGT_CHECK(!mprotect(table, page, PROT_READ | PROT_WRITE));
+    table[0] = {base, 0, page, 0, 0, 0, 1};
+    table[1] = {base + page, 0, page, 0, 0, 0, 1};
+    table[2] = {base + 2 * page, 0, page, 0, 0, 0, 1};
+    done = -1;
+    cpu->gpr[DI] = reinterpret_cast<Address>(table);
+    cpu->gpr[SI] = 3;
+    cpu->gpr[DX] = reinterpret_cast<Address>(&done);
+    cpu->gpr[SP] -= sizeof(Address);
+    *reinterpret_cast<Address*>(cpu->gpr[SP]) = resume + 1;
+    cpu->pc = batch;
+}
+void AfterUnmap(ThreadState* cpu) {
+    ARMGT_CHECK(!cpu->gpr[AX] && done == 3);
+    auto& memory = *armgt::aot::active_direct_memory();
+    DirectMemory::VirtualQueryInfo info{};
+    ARMGT_CHECK(!memory.query_virtual(base, false, info));
+    ARMGT_CHECK(!memory.query_virtual(base + 2 * page, false, info));
+    ARMGT_CHECK(*reinterpret_cast<unsigned*>(base + page) == 123);
+    ARMGT_CHECK(mach_vm_deallocate(mach_task_self(), base + page, page) == KERN_SUCCESS);
     ARMGT_CHECK(!memory.release(0, 4 * page, false));
     ARMGT_CHECK(!memory.query_virtual(base, false, info));
     ARMGT_CHECK(!memory.query_virtual(base + 2 * page, false, info));
@@ -61,10 +89,10 @@ void Finish(ThreadState* cpu) {
 }
 int main(int argc, char** argv) {
     const TlsTemplate tls{0, 0, 16, 16};
-    const Target targets[]{{entry, Begin}, {resume, Finish}};
+    const Target targets[]{{entry, Begin}, {resume, Finish}, {resume + 1, AfterUnmap}};
     const Import imp{batch, "batch-test", KernelFunction::BatchMap};
     const Module module{"batch-test", entry, batch + 16, entry, 0};
-    const AotImageDesc desc{.targets = targets, .target_count = 2, .direct_memory_size = 1 << 24,
+    const AotImageDesc desc{.targets = targets, .target_count = 3, .direct_memory_size = 1 << 24,
         .guard_address = 0x10100000000, .tls_templates = &tls, .tls_template_count = 1,
         .images = &module, .image_count = 1, .startup = &module, .startup_count = 1,
         .imports = &imp, .import_count = 1};
