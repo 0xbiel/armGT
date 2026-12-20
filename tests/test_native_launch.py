@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -97,7 +98,7 @@ class NativeLaunchTests(unittest.TestCase):
                      "--app0", str(self.game), "--guest-data", str(self.root / "save"),
                      "--user-dir", str(self.root / "cache")]
 
-    def run_launcher(self, at_start, *extra, guest_running=False):
+    def run_launcher(self, at_start, *extra, guest_running=False, at_guest=None):
         self.daemon = Mock()
         self.daemon.pid = 12300
         self.daemon.poll.return_value = None
@@ -112,6 +113,8 @@ class NativeLaunchTests(unittest.TestCase):
                 at_start()
                 Path(command[command.index("--shm") + 1]).write_bytes(b"ready")
                 return self.daemon
+            if at_guest:
+                at_guest(kwargs["env"])
             self.guest = Mock(pid=12301, returncode=None if guest_running else 0)
             self.guest.poll.side_effect = [None, 0] if guest_running else [0]
             return self.guest
@@ -127,6 +130,39 @@ class NativeLaunchTests(unittest.TestCase):
             stack.enter_context(patch.object(launcher.time, "sleep"))
             stack.enter_context(contextlib.redirect_stderr(self.errors))
             return launcher.main()
+
+    def test_local_shop_is_ephemeral_and_can_be_disabled(self):
+        def inspect(env):
+            path = Path(env["ARMGT_LOCAL_SHOP_FILE"])
+            self.assertEqual(path.parent, Path(env["TMPDIR"]))
+            summary = json.loads(path.read_text())
+            self.assertEqual(summary["used_car_dealer"]["online_car_shop"]["cars"], [])
+            self.assertRegex(summary["brand_central_dealer"]["date"], r"^[0-9]{8}$")
+        with patch.dict(os.environ, ARMGT_LOCAL_SHOP="1", ARMGT_LOCAL_SHOP_FILE="/stale"):
+            self.assertEqual(self.run_launcher(lambda: None, at_guest=inspect), 0)
+            self.assertNotIn("ARMGT_LOCAL_SHOP_FILE", self.environments[0])
+            self.assertFalse(Path(self.environments[1]["ARMGT_LOCAL_SHOP_FILE"]).exists())
+        with patch.dict(os.environ, ARMGT_LOCAL_SHOP="0", ARMGT_LOCAL_SHOP_FILE="/stale"):
+            self.assertEqual(self.run_launcher(lambda: None), 0)
+            self.assertNotIn("ARMGT_LOCAL_SHOP_FILE", self.environments[1])
+
+    def test_keyboard_and_invite_are_session_private(self):
+        invite = "127.0.0.1:7891:" + "ab"*16
+        def inspect(env):
+            renderer = self.environments[0]
+            self.assertNotIn("ARMGT_LAN", renderer)
+            self.assertNotIn("ARMGT_LAN", env)
+            self.assertEqual(renderer["ARMGT_TEXT_INPUT"], env["ARMGT_TEXT_INPUT"])
+            for key in ("ARMGT_TEXT_INPUT", "ARMGT_LAN_FILE"):
+                path = Path(env[key])
+                self.assertEqual(path.parent, Path(env["TMPDIR"]))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(env["ARMGT_TEXT_INPUT"]).read_bytes(), bytes(4096))
+            self.assertEqual(Path(env["ARMGT_LAN_FILE"]).read_text(), invite)
+        with patch.dict(os.environ, ARMGT_LAN=invite, ARMGT_LAN_SLOT="1"):
+            self.assertEqual(self.run_launcher(lambda: None, at_guest=inspect), 0)
+            for key in ("ARMGT_TEXT_INPUT", "ARMGT_LAN_FILE"):
+                self.assertFalse(Path(self.environments[1][key]).exists())
 
     def test_controller_isolation_is_opt_in(self):
         self.assertEqual(self.run_launcher(lambda: None), 0)

@@ -46,6 +46,16 @@ inline void InsertDeferredTargetLoads(std::vector<MetalGraphicsBatch>& batches,
     batches.swap(result);
 }
 
+// A fullscreen quad may build an HDR mip only once. Skipping it
+// leaves later reads sampling the old allocation, even after compilation.
+inline bool NeedsHdrProducer(const MetalGuestDraw& draw) {
+    if (draw.count != 6 || !(draw.state.color_target_mask & draw.state.color_export & 0xfu)) return false;
+    constexpr unsigned format16x4 = 12, number_float = 7;
+    const auto& target = draw.state.ColorTarget(0);
+    return target.IsBound() && ((target.info >> 2) & 31u) == format16x4 &&
+           ((target.info >> 8) & 7u) == number_float;
+}
+
 // A program miss occurs before raster preparation can encode a load or clear.
 // Only skip geometry if all its destinations already have usable contents.
 template <typename ColorReady, typename DepthReady>
@@ -53,7 +63,7 @@ bool CanDeferGraphicsProgram(const MetalGuestDraw& draw, const ColorReady& color
                              const DepthReady& depth_ready) {
     const auto& state = draw.state;
     const auto color_mode = (state.shaders.color_control >> 4) & 7u;
-    if (state.primitive == 17u || (draw.count < 6u && draw.count != 3u) ||
+    if (NeedsHdrProducer(draw) || state.primitive == 17u || (draw.count < 6u && draw.count != 3u) ||
         color_mode == 2u || color_mode == 3u)
         return false;
 

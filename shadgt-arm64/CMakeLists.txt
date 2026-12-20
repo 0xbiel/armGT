@@ -93,7 +93,7 @@ set(ARMGT_SHADGT_RECOMPILER_SOURCES
     "${SHADGT}/src/shader_recompiler/ir/type.cpp"
     "${SHADGT}/src/shader_recompiler/ir/value.cpp"
     "${SHADGT}/src/video_core/amdgpu/pixel_format.cpp"
-    "${SHADGT}/src/video_core/renderer_vulkan/geometry_vertex_pull.cpp"
+    "${ARMGT_PATCHED_SHADER}/video_core/renderer_vulkan/geometry_vertex_pull.cpp"
     src/shadgt_recompiler_bridge.cpp
     src/shadgt_graphics_bridge.cpp
 )

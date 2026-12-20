@@ -12,6 +12,16 @@ struct MetalGraphicsState;
 
 inline constexpr std::uint32_t kMetalColorFastClear = 1u << 13;
 
+// Single-layer HDR panoramas can exceed 4096 squared. Bound their complete
+// padded allocation and retain the normal limit for other attachments.
+inline bool RasterExtentAllowed(const MetalColorSurface& target) {
+    if (std::uint64_t{target.width} * target.height <= (1u << 24)) return true;
+    if (target.encoding != MetalColorEncoding::Rgba16Float || target.IsMultisampled() ||
+        target.slices.End() != 1 || target.width > 8192 || target.height > 8192) return false;
+    const auto bytes = target.GuestBackingBytes();
+    return bytes && *bytes <= (256ull << 20);
+}
+
 struct MetalColorFastClear {
     MetalColorSurface surface;
     std::uint64_t cmask_address;

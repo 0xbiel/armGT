@@ -1120,6 +1120,31 @@ void CheckRasterPassSubmission(bool async_compute) {
     ARMGT_CHECK(pixels[0] == 0xffff00bfu && pixels[1] == 0xff4000bfu);
 }
 
+void CheckPanoramaLimits() {
+    using namespace armgt;
+    MetalColorSurface target{};
+    target.address = 0x10000;
+    target.width = 6024;
+    target.height = 4016;
+    target.pitch = 6048;
+    target.guest_storage_pixels = target.pitch * target.height;
+    target.encoding = MetalColorEncoding::Rgba16Float;
+    ARMGT_CHECK(RasterExtentAllowed(target));
+    target.sample_count = 2;
+    ARMGT_CHECK(!RasterExtentAllowed(target));
+    target.sample_count = 1;
+    target.slices.count = 2;
+    ARMGT_CHECK(!RasterExtentAllowed(target));
+    target.slices.count = 1;
+    target.guest_storage_pixels = (1u << 25) + 64;
+    ARMGT_CHECK(!RasterExtentAllowed(target));
+    target.guest_storage_pixels = target.pitch * target.height;
+    target.encoding = MetalColorEncoding::Unorm;
+    ARMGT_CHECK(!RasterExtentAllowed(target));
+    target.width = target.height = 4096;
+    ARMGT_CHECK(RasterExtentAllowed(target));
+}
+
 void CheckAsyncGeometryTargets() {
     using namespace armgt;
     MetalGuestDraw draw{};
@@ -1141,6 +1166,13 @@ void CheckAsyncGeometryTargets() {
     ARMGT_CHECK(!can_defer());
     second_ready = true;
     ARMGT_CHECK(can_defer());
+    st.ColorTarget(0).info = (12u << 2) | (7u << 8);
+    ARMGT_CHECK(NeedsHdrProducer(draw) && !can_defer());
+    draw.count = 12;
+    ARMGT_CHECK(!NeedsHdrProducer(draw) && can_defer());
+    draw.count = 6;
+    st.ColorTarget(0).info = 4;
+    ARMGT_CHECK(!NeedsHdrProducer(draw) && can_defer());
     st.ColorTarget(1).base = 1;
     ARMGT_CHECK(!can_defer());
     st.ColorTarget(1).base = 2;
@@ -8588,6 +8620,7 @@ int main(int argc, char** argv) {
         CheckFragmentQuadCoverage(true);
         CheckRasterPassSubmission(false);
         CheckRasterPassSubmission(true);
+        CheckPanoramaLimits();
         CheckAsyncGeometryTargets();
         CheckDeferredMeshTarget();
         CheckAsyncRasterRecovery();

@@ -106,6 +106,8 @@
 #include <utility>
 #include <vector>
 
+#include "metal_keyboard.h"
+
 @interface ArmGtMetalView : NSView
 @property(nonatomic, strong) CAMetalLayer* metalLayer;
 @property(nonatomic, assign) std::array<bool, 256>* heldKeys;
@@ -2830,7 +2832,7 @@ std::optional<DrawColorSurfaces> ResolveRasterColorSurfaces(
         m &= static_cast<std::uint8_t>(m - 1u);
         colors[slot] = ResolveMetalDrawColor(state, slot, error);
         if (!colors[slot]) return std::nullopt;
-        if (std::uint64_t{colors[slot]->width} * colors[slot]->height > (1u << 24)) {
+        if (!RasterExtentAllowed(*colors[slot])) {
             error = "Native raster color attachment exceeds the frame dimensions limit";
             return std::nullopt;
         }
@@ -3228,6 +3230,7 @@ struct DirectMetalBackend::Impl {
 
     NSWindow* window = nil;
     ArmGtMetalView* view = nil;
+    ArmGTKeyboard* text_entry = nil;
     ArmGtWindowDelegate* delegate = nil;
     std::array<bool, 256> held_keys{};
     NSEventModifierFlags modifier_flags = 0;
@@ -7356,11 +7359,25 @@ void DirectMetalBackend::PumpEventsOnce() {
             impl_->window.title = [NSString stringWithUTF8String:title.c_str()];
             impl_->show_shader_compilation = compiling;
         }
+        if (auto* channel = armgt::text_input()) {
+            channel->available = 1;
+            if (channel->request || impl_->text_entry.superview) {
+                if (!impl_->text_entry) impl_->text_entry = [[ArmGTKeyboard alloc] init];
+                impl_->held_keys.fill(false);
+                impl_->modifier_flags = 0;
+                [impl_->text_entry pollIn:impl_->view channel:channel];
+            }
+        }
         NSEvent* event = nil;
         while ((event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                            untilDate:[NSDate distantPast]
                                               inMode:NSDefaultRunLoopMode
                                              dequeue:YES]) != nil) {
+            if (impl_->text_entry.superview) {
+                [NSApp sendEvent:event];
+                if (!impl_->window_open) return;
+                continue;
+            }
             if (event.type == NSEventTypeKeyDown && !(event.modifierFlags & NSEventModifierFlagCommand)) {
                 if (event.keyCode < impl_->held_keys.size()) impl_->held_keys[event.keyCode] = true;
                 continue;
@@ -7379,7 +7396,7 @@ void DirectMetalBackend::PumpEventsOnce() {
     }
 }
 
-PadInput DirectMetalBackend::ReadHostPadInput() const {
+PadInput DirectMetalBackend::ReadHostPadInput(unsigned slot, bool keyboard) const {
     PadInput pad{0, {128, 128, 128, 128}, 0, 0, {}};
     if (!impl_ || !impl_->initialized || !impl_->config.create_window) {
         return pad;
@@ -7405,7 +7422,7 @@ PadInput DirectMetalBackend::ReadHostPadInput() const {
 
     // 1. Keyboard (macOS hardware virtual keyCodes — layout-independent).
     const auto key = [&](std::uint16_t code) -> bool {
-        return code < impl_->held_keys.size() && impl_->held_keys[code];
+        return keyboard && code < impl_->held_keys.size() && impl_->held_keys[code];
     };
     if (key(0x7E)) pad.buttons |= kUp;       // Up Arrow
     if (key(0x7D)) pad.buttons |= kDown;     // Down Arrow
@@ -7423,11 +7440,11 @@ PadInput DirectMetalBackend::ReadHostPadInput() const {
     if (key(0x03))                                                     pad.buttons |= kL3;       // F
     if (key(0x05))                                                     pad.buttons |= kR3;       // G
 
-    if (key(0x12) || (impl_->modifier_flags & NSEventModifierFlagOption)) { // 1 or Option -> L2 (brake)
+    if (key(0x12) || (keyboard && (impl_->modifier_flags & NSEventModifierFlagOption))) { // 1 or Option -> L2 (brake)
         pad.l2 = 255;
         pad.buttons |= kL2;
     }
-    if (key(0x14) || key(0x0F) || (impl_->modifier_flags & NSEventModifierFlagShift)) { // 3/R/Shift -> R2 (throttle)
+    if (key(0x14) || key(0x0F) || (keyboard && (impl_->modifier_flags & NSEventModifierFlagShift))) { // 3/R/Shift -> R2 (throttle)
         pad.r2 = 255;
         pad.buttons |= kR2;
     }
@@ -7454,6 +7471,7 @@ PadInput DirectMetalBackend::ReadHostPadInput() const {
         for (GCController* controller in [GCController controllers]) {
             GCExtendedGamepad* gp = controller.extendedGamepad;
             if (!gp) continue;
+            if (slot) { --slot; continue; }
             if (gp.buttonA.pressed) pad.buttons |= kCross;
             if (gp.buttonB.pressed) pad.buttons |= kCircle;
             if (gp.buttonX.pressed) pad.buttons |= kSquare;
@@ -8026,12 +8044,11 @@ bool DirectMetalBackend::BenchmarkEmptyCommitUs(std::uint32_t iterations,
 
 std::optional<MetalColorSurface> DirectMetalBackend::Impl::ValidateRasterSubmission(
     std::span<const MetalGuestDraw> draws) {
-    constexpr std::uint64_t max_frame_pixels = 1u << 24;
     const auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
     const auto surface = ResolveMetalDrawColor(draws.front().state, last_error);
     if (!surface) return std::nullopt;
     if (!memory_map ||
-        std::uint64_t{surface->width} * surface->height > max_frame_pixels ||
+        !RasterExtentAllowed(*surface) ||
         draws.size() > kMaxRasterDraws - (frame ? frame->draw_count : 0)) {
         last_error = "Native raster has invalid color attachment or frame dimensions";
         return std::nullopt;
@@ -11656,7 +11673,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             }
             // Check whether this batch is safely deferrable to async_pso_compiler.
             const bool can_async_pso = config.async_shader_compilation && async_pso_compiler &&
-                                       first_draw.state.primitive != 17u;
+                                       first_draw.state.primitive != 17u && !NeedsHdrProducer(first_draw);
             if (can_async_pso) {
                 const auto programs = RasterPrograms(verified, flip_y);
                 if (programs.guest_bindings &&
@@ -13961,6 +13978,7 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             const auto programs = RasterPrograms(verified, viewport->flip_vertex_y);
             bool can_defer_pso = config.async_shader_compilation && async_pso_compiler &&
                                  programs.guest_bindings && draws.front().state.primitive != 17u &&
+                                 !NeedsHdrProducer(draws.front()) &&
                                  (!target->depth || target->depth_load != MetalRasterLoad::DontCare);
             std::size_t sync_reason = 6u;
             if (!config.async_shader_compilation || !async_pso_compiler || !programs.guest_bindings) {

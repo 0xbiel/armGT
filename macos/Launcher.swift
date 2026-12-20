@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import GameController
+import ImageIO
 import UniformTypeIdentifiers
 #if ARMGT_UPDATES
 import Sparkle
@@ -54,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             proc.currentDirectoryURL = config.data
             let tmp = config.data.appendingPathComponent("tmp")
             try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-            proc.environment = config.environment
+            proc.environment = config.environment.filter { !$0.key.hasPrefix("ARMGT_LAN") }
             proc.qualityOfService = .utility
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = pipe
@@ -102,6 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         guard task == nil else { return }
         do {
             if let error = config.inputError { throw LaunchError(error) }
+            guard try LocalPlayers.read(from: config.data) == config.players else {
+                throw LaunchError("Local account selection changed. Reopen the launcher.")
+            }
+            _ = try config.players.profiles(in: config.data)
             try config.checkRenderer()
             let fm = FileManager.default
             guard let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: Session.executable),
@@ -151,6 +157,15 @@ struct Launcher: View {
     @AppStorage("directPath") var directPath = ""
     @AppStorage("fonts") var fonts = ""
     @AppStorage("modules") var modules = ""
+    @State private var players = LocalPlayers()
+    @State private var lan = PrivateLAN()
+    @State private var profiles: [UUID?: DriverProfile] = [:]
+    @State private var switching = false
+    @State private var labels: [UUID?: String] = [:]
+    @State private var driver = DriverProfile()
+    @State private var lastSave: Date?
+    @State private var driverFolder: URL?
+    @State private var savedDriver = DriverProfile()
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
     @AppStorage("autoRuntimeUpdates") var autoRuntimeUpdates = true
@@ -214,7 +229,8 @@ struct Launcher: View {
     var config: Session {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
-                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates)
+                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, players: players,
+                lan: renderer == .main && players.mode == .solo ? lan : PrivateLAN())
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -230,12 +246,17 @@ struct Launcher: View {
     func play(confirmed: Bool = false) {
         guard !busy, validation == nil else { return }
         guard dataRoot.isEmpty || Session.folder(dataRoot) else { app.notice = "Reconnect your data drive first."; return }
+        guard driverFolder == config.data, driver == savedDriver else {
+            app.notice = "Load or save your local account before playing."
+            return
+        }
         guard confirmed || trustedPaths == selection else { showTrust = true; return }
         if confirmed {
             trustedPaths = selection
             Session.clearQuarantine(config.daemon)
         }
         app.play(config, autoPrepare: autoPrepare)
+        if app.task != nil { lan = PrivateLAN() }
     }
     func select(_ label: String, _ path: Binding<String>, file: Bool = false, importGame: Bool = false) {
         let panel = NSOpenPanel()
@@ -383,7 +404,7 @@ struct Launcher: View {
             refreshID += 1
         }
     }
-    var body: some View {
+    private var dashboard: some View {
         HStack(spacing: 0) {
             sidebar.frame(width: 202)
             VStack(spacing: 0) {
@@ -426,6 +447,9 @@ struct Launcher: View {
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.separator.opacity(0.28)))
             .padding(9)
         }
+    }
+    var body: some View {
+        dashboard
         .frame(minWidth: 850, minHeight: 580)
         .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea(.container, edges: .top)
         .onAppear {
@@ -468,6 +492,18 @@ struct Launcher: View {
         .alert("Game not imported", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(importError ?? "") }
+        .task(id: [config.playerData.path, String(app.task != nil)]) {
+            let save = config.playerData.appendingPathComponent("saves/download0/gt7save.bin")
+            lastSave = try? save.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        .task(id: config.data) {
+            let folder = config.data
+            driverFolder = nil
+            driver = DriverProfile()
+            do {
+                try loadPlayers(LocalPlayers.read(from: folder))
+            } catch { app.notice = "Could not load accounts: " + error.localizedDescription }
+        }
         .task(id: [game, stage, config.daemon, renderer.rawValue, dataRoot, fonts, modules, checkout, String(validationID)]) {
             validation = "Checking your folders…"
             let current = config, volume = dataRoot
@@ -502,6 +538,27 @@ struct Launcher: View {
             .frame(width: 89, height: 46)
             .accessibilityLabel("armGT")
             .padding(.top, 40).padding(.bottom, 10).padding(.leading, 11)
+            Button { showUsers() } label: {
+                HStack(spacing: 9) {
+                    portrait
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(labels[players.primary] ?? "armGT").fontWeight(.medium).lineLimit(1)
+                        Text("Switch User").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+                }.padding(7).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+            }.buttonStyle(.plain).disabled(busy || driverFolder != config.data)
+                .popover(isPresented: $switching, arrowEdge: .trailing) {
+                    SwitchUser(players: players, profiles: profiles, cancel: { switching = false }) { id, profile in
+                        switching = false
+                        guard !busy else { return }
+                        changePlayers { next in
+                            if let profile { try next.add(in: config.data, profile: profile) }
+                            else { next.select(id) }
+                        }
+                    }
+                }
             ForEach(Page.allCases, id: \.self) { item in
                 if item == .overview || item == .graphics {
                     Text(item == .overview ? "WORKSPACE" : "SETTINGS").tracking(1).font(.system(size: 10, weight: .medium))
@@ -565,6 +622,7 @@ struct Launcher: View {
         }.foregroundStyle(.white).padding(24).frame(maxWidth: .infinity, alignment: .leading)
             .background { CircuitArt() }.clipShape(RoundedRectangle(cornerRadius: 14))
         rendererPicker.disabled(busy)
+        driverPanel
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack { Text("Graphics").font(.headline); Spacer(); Button("Edit") { page = .graphics }.buttonStyle(.borderless) }
@@ -579,6 +637,157 @@ struct Launcher: View {
                 Button("Manage storage", systemImage: "arrow.up.right") { page = .storage }.buttonStyle(.borderless)
             }.panel()
         }.fixedSize(horizontal: false, vertical: true)
+    }
+    private func loadPlayers(_ next: LocalPlayers) throws {
+        let profiles = try next.profiles(in: config.data)
+        players = next
+        self.profiles = profiles
+        labels = profiles.mapValues { ($0.flag.isEmpty ? "" : $0.flag + " ") + ($0.name.isEmpty ? "armGT" : $0.name) }
+        driver = profiles[next.primary]!
+        savedDriver = driver
+        driverFolder = config.data
+    }
+
+    @discardableResult private func changePlayers(_ edit: (inout LocalPlayers) throws -> Void) -> Bool {
+        do {
+            guard driverFolder == config.data, dataRoot.isEmpty || Session.folder(dataRoot),
+                  try LocalPlayers.read(from: config.data) == players else {
+                throw LaunchError("Account data changed or disconnected. Reopen the launcher.")
+            }
+            var next = players
+            try edit(&next)
+            try next.save(to: config.data)
+            try loadPlayers(next)
+            return true
+        } catch { app.notice = error.localizedDescription; return false }
+    }
+
+    private func showUsers() {
+        guard driver == savedDriver else { app.notice = "Save or undo your profile edits first."; return }
+        guard !busy, driverFolder == config.data else { return }
+        switching = true
+    }
+
+    private func choosePhoto() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                       kCGImageSourceCreateThumbnailWithTransform: true,
+                                       kCGImageSourceThumbnailMaxPixelSize: 384]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85]),
+              data.count <= 256 * 1024 else { app.notice = "Choose a different profile image."; return }
+        driver.photo = data
+    }
+
+    private var portrait: some View {
+            DriverPortrait(profile: driver, index: players.primary.flatMap { players.accounts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+                .scaleEffect(0.27).frame(width: 35, height: 35).clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var accountPicker: some View {
+        HStack {
+            portrait
+            Text(labels[players.primary] ?? "armGT").font(.headline)
+            Spacer()
+            Button("Choose photo…") { choosePhoto() }
+            if driver.photo != nil { Button("Remove") { driver.photo = nil } }
+        }
+    }
+
+    private var localControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Controls", selection: Binding(get: { players.mode }, set: { mode in
+                changePlayers { $0.mode = mode }
+            })) {
+                ForEach(LocalPlayers.Mode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
+            }.pickerStyle(.segmented)
+            if players.mode != .solo {
+                Picker("Player 2", selection: Binding(get: { players.secondary }, set: { id in
+                    changePlayers { $0.secondary = id }
+                })) {
+                    Text("Guest").tag(LocalPlayers.Partner.guest)
+                    if players.primary != nil {
+                        Text((labels[nil] ?? "armGT") + " · Original").tag(LocalPlayers.Partner.original)
+                    }
+                    ForEach(players.accounts.filter { $0 != players.primary }, id: \.self) { id in
+                        Text(labels[id] ?? "Player").tag(LocalPlayers.Partner.account(id))
+                    }
+                }
+                Text(players.mode == .mirror ? "One controller or keyboard drives both players together." :
+                     "P1 uses the first controller. P2 uses a second controller or the keyboard.")
+                Text("Only P1’s save is loaded. Select split screen in the game.")
+            }
+        }.font(.callout).disabled(driver != savedDriver)
+    }
+
+    private var driverPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Local accounts").font(.headline)
+                Spacer()
+                if let lastSave {
+                    Text("Last save: " + lastSave.formatted(date: .abbreviated, time: .shortened))
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("No local GT7 save found").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            accountPicker
+            HStack {
+                TextField("armGT", text: $driver.name).textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Local username")
+                Picker("Flag", selection: $driver.country) {
+                    Text("No flag").tag("")
+                    ForEach(DriverProfile.regions, id: \.self) { code in
+                        Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
+                    }
+                }.frame(maxWidth: 240)
+                Button("Save") {
+                    do {
+                        guard dataRoot.isEmpty || Session.folder(dataRoot) else {
+                            throw LaunchError("Reconnect your data drive first.")
+                        }
+                        try LocalPlayers.checkPath(players.primary, in: config.data)
+                        try driver.save(to: config.playerData)
+                        try loadPlayers(players)
+                        app.notice = "Driver saved. The local username applies on next Play."
+                    } catch { app.notice = error.localizedDescription }
+                }.disabled(!driver.valid || driver == savedDriver)
+                if driver != savedDriver { Button("Undo") { driver = savedDriver } }
+            }
+            Text(driver.valid ? "Each account has separate saves. Names and World Circuits flags apply on Play." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
+                .font(.callout).foregroundStyle(driver.valid ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            if renderer == .main {
+                localControls
+                if players.mode == .solo {
+                    DisclosureGroup("Private LAN Battle · Experimental") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Use a trusted LAN or private VPN. Two games joined a room on one Mac. Racing across Macs is unverified.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Toggle("Enable for this session", isOn: $lan.enabled)
+                            if lan.enabled {
+                                HStack {
+                                    SecureField("Private relay invite", text: $lan.invite)
+                                    Stepper("Player \(lan.slot)", value: $lan.slot, in: 1...16)
+                                }
+                                Toggle("I’ll create the room", isOn: $lan.host)
+                                Text(lan.endpoint == nil ? "Paste the ARMGT_LAN line from your relay." :
+                                     "Use a different player number on each Mac. Open Multiplayer → LAN Battle.")
+                                Text(lan.host
+                                     ? "Choose Create Room and use a name like armGT1. At Preparing Room, open the crown menu and choose Allow Track Entry."
+                                     : "Choose Search Session to find your friend’s room.")
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }.font(.callout).padding(.top, 6)
+                    }
+                }
+            }
+        }.panel().disabled(busy || driverFolder != config.data)
     }
     var rendererPicker: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -810,5 +1019,171 @@ private struct CircuitArt: View {
             context.fill(Path(ellipseIn: CGRect(x: 76, y: -60, width: 8, height: 8)), with: .color(.red))
         }.background(LinearGradient(colors: [Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.30, green: 0.065, blue: 0.12)], startPoint: .leading, endPoint: .trailing))
         .accessibilityHidden(true)
+    }
+}
+
+
+private struct DriverPortrait: View {
+    let profile: DriverProfile
+    let index: Int
+    var body: some View {
+        ZStack {
+            if let data = profile.photo, let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                let colors: [Color] = [.blue, .red, .green, .pink]
+                let tint = colors[index % colors.count]
+                Circle().fill(tint.opacity(0.13))
+                Image(systemName: index == 0 ? "face.smiling" : "person.fill")
+                    .resizable().scaledToFit().padding(28).foregroundStyle(tint)
+            }
+        }.frame(width: 128, height: 128).clipShape(Circle())
+    }
+}
+
+private struct SwitchUser: View {
+    let players: LocalPlayers
+    let profiles: [UUID?: DriverProfile]
+    let cancel: () -> Void
+    let select: (UUID?, DriverProfile?) -> Void
+    @State private var cursor = 0
+    @State private var creating = false
+    @State private var draft = DriverProfile()
+    @State private var previous: Int?
+    @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
+
+    private var ids: [UUID?] { [nil] + players.accounts.map(Optional.some) }
+    private func move(_ step: Int) { cursor = min(ids.count, max(0, cursor + step)) }
+    private func choose() {
+        if cursor == 0 {
+            draft = DriverProfile(name: "Player \(players.accounts.count + 2)")
+            creating = true
+        } else {
+            select(ids[cursor - 1], nil)
+        }
+    }
+
+    private func poll() {
+        guard NSApp.isActive, NSApp.keyWindow != nil else { light([]); previous = nil; return }
+        let pads = GCController.controllers().filter { $0.extendedGamepad != nil }
+        light(pads)
+        guard !creating else { previous = nil; return }
+        var buttons = 0
+        for pad in pads.compactMap(\.extendedGamepad) {
+            if pad.dpad.left.isPressed || pad.leftThumbstick.xAxis.value < -0.65 { buttons |= 1 }
+            if pad.dpad.right.isPressed || pad.leftThumbstick.xAxis.value > 0.65 { buttons |= 2 }
+            if pad.buttonA.isPressed { buttons |= 4 }
+            if pad.buttonB.isPressed { buttons |= 8 }
+        }
+        defer { previous = buttons }
+        guard let previous else { return }
+        let pressed = buttons & ~previous
+        if pressed & 8 != 0 { cancel() }
+        else if pressed & 4 != 0 { choose() }
+        else if pressed & 1 != 0 { move(-1) }
+        else if pressed & 2 != 0 { move(1) }
+    }
+
+    @State private var lit: [GCController] = []
+    @State private var originals: [GCColor?] = []
+
+    private func light(_ controllers: [GCController]) {
+        let next = controllers.count < 2 ? [] : Array(controllers.prefix(4))
+        guard !next.elementsEqual(lit, by: { $0 === $1 }) else { return }
+        for (pad, old) in zip(lit, originals) {
+            if let old { pad.light?.color = old }
+        }
+        lit = next
+        originals = next.map { $0.light?.color }
+        let colors: [(Float, Float, Float)] = [(0, 0.28, 1), (1, 0.05, 0.08), (0, 1, 0.27), (1, 0.13, 0.66)]
+        for (pad, color) in zip(next, colors) {
+            pad.light?.color = GCColor(red: color.0, green: color.1, blue: color.2)
+        }
+    }
+
+    private func tile(_ i: Int) -> some View {
+        let id = i == 0 ? nil : ids[i - 1]
+        let user = profiles[id] ?? DriverProfile()
+        let title = i == 0 ? "New User" : (user.name.isEmpty ? "armGT" : user.name)
+        let primary = i > 0 && id == players.primary
+        let partner = i > 0 && players.mode != .solo && players.secondary == .init(id)
+        return Button {
+            cursor = i
+            choose()
+        } label: {
+            VStack(spacing: 5) {
+                if i == 0 {
+                    Image(systemName: "plus").font(.system(size: 19, weight: .medium))
+                        .frame(width: 44, height: 44).foregroundStyle(.secondary)
+                        .background(.primary.opacity(0.06), in: Circle())
+                } else {
+                    DriverPortrait(profile: user, index: i - 1).scaleEffect(44.0 / 128).frame(width: 44, height: 44)
+                        .overlay(alignment: .bottomTrailing) { Text(user.flag).font(.system(size: 14)).offset(x: 4, y: 1) }
+                }
+                Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
+                if primary || partner {
+                    Label(primary ? "Player 1" : "Player 2", systemImage: "gamecontroller.fill")
+                        .foregroundStyle(primary ? Color.blue : Color.red).font(.caption)
+                } else {
+                    Text(i == 0 ? "Create" : "Local user").foregroundStyle(.secondary).font(.caption)
+                }
+            }.padding(.horizontal, 4).frame(width: 94, height: 106)
+                .background(.primary.opacity(cursor == i ? 0.075 : 0.035), in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(cursor == i ? Color.blue : Color.primary.opacity(0.06), lineWidth: cursor == i ? 1.5 : 1) }
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).focusable(false)
+            .accessibilityLabel(title).accessibilityAddTraits(cursor == i ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Switch User").font(.headline)
+                Spacer()
+                Button(action: cancel) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("Close")
+            }.padding(.horizontal, 15).frame(height: 39)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(0...ids.count, id: \.self) { i in tile(i).id(i) }
+                    }.padding(.horizontal, 12).padding(.bottom, 12)
+                }.onChange(of: cursor, initial: true) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { reader.scrollTo(cursor, anchor: .center) }
+                }
+            }.frame(height: 118)
+        }.frame(width: CGFloat(min(4, ids.count + 1)) * 102 + 16)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onDisappear { light([]) }
+        .focusable().focusEffectDisabled().focused($focused)
+        .onAppear { cursor = (ids.firstIndex(of: players.primary) ?? 0) + 1; focused = true }
+        .onKeyPress(.leftArrow) { move(-1); return .handled }
+        .onKeyPress(.rightArrow) { move(1); return .handled }
+        .onKeyPress(.return) { choose(); return .handled }
+        .onKeyPress(.escape) { cancel(); return .handled }
+        .onReceive(Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()) { _ in poll() }
+        .sheet(isPresented: $creating, onDismiss: { focused = true }) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("New User").font(.title2)
+                TextField("Username", text: $draft.name).textFieldStyle(.roundedBorder)
+                Picker("Flag", selection: $draft.country) {
+                    Text("No flag").tag("")
+                    ForEach(DriverProfile.regions, id: \.self) { code in
+                        Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
+                    }
+                }
+                Text(draft.valid && !draft.name.isEmpty ? "This user starts with a new save." : "Enter 1–16 printable ASCII characters without outer spaces.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { creating = false }.keyboardShortcut(.cancelAction)
+                    Button("Create") {
+                        creating = false
+                        select(nil, draft)
+                    }.keyboardShortcut(.defaultAction).disabled(!draft.valid || draft.name.isEmpty)
+                }
+            }.padding(24).frame(width: 380)
+        }
     }
 }

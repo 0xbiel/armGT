@@ -76,6 +76,7 @@ enum class ReverseOpcode : std::uint32_t {
     VideoOutFlipCompleted = 7,
     VideoOutFlipRejected = 8,
     GuestPadMotion = 9,
+    GuestPadInput2 = 10,
 };
 
 enum class GraphicsInterrupt : std::uint64_t {

@@ -6,6 +6,7 @@
 // under ARMGT_GUEST_DATA. Guest file descriptors are host descriptors.
 
 #include "aot_services.hpp"
+#include "aot_local_shop.hpp"
 #include "aot_threads.hpp"
 #include "native_sync.hpp"
 
@@ -90,6 +91,12 @@ std::optional<std::string> host_path(const char* guest, bool write) {
     }
     std::filesystem::path normal = std::filesystem::path(path).lexically_normal();
     std::string text = normal.generic_string();
+    if (text == armgt::aot::local_shop::mount_path) {
+        if (const char* summary = std::getenv("ARMGT_LOCAL_SHOP_FILE")) {
+            if (write) { errno = EROFS; return std::nullopt; }
+            return summary;
+        }
+    }
     for (const Mount& mount : mounts()) {
         if (text == mount.guest || text.starts_with(mount.guest + "/")) {
             if (write && !mount.writable) {

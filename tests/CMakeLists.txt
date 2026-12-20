@@ -1,7 +1,16 @@
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    add_executable(test_aot_ime test_aot_ime.cpp)
+    target_include_directories(test_aot_ime PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    target_link_libraries(test_aot_ime PRIVATE armgt_protocol)
+    add_test(NAME aot_ime COMMAND test_aot_ime)
+
     add_executable(test_aot_livery test_aot_livery.cpp)
     target_include_directories(test_aot_livery PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_livery COMMAND test_aot_livery)
+
+    add_executable(test_aot_local_shop test_aot_local_shop.cpp)
+    target_include_directories(test_aot_local_shop PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    add_test(NAME aot_local_shop COMMAND test_aot_local_shop)
 
     add_executable(test_aot_direct_output test_aot_direct_output.cpp
         "${PROJECT_SOURCE_DIR}/cpu-arm64/native_direct_memory.cpp")
@@ -67,6 +76,13 @@ if(ARMGT_HAVE_SHADGT_ARM64)
     target_compile_definitions(test_arm64_srt_walker PRIVATE ${shadgt_definitions})
     target_link_libraries(test_arm64_srt_walker PRIVATE armgt_shadgt_recompiler armgt_recompiler_standalone_stubs)
     add_test(NAME arm64_srt_walker COMMAND test_arm64_srt_walker)
+
+    add_executable(test_arm64_geometry_pull test_arm64_geometry_pull.cpp)
+    set_property(TARGET test_arm64_geometry_pull PROPERTY CXX_STANDARD 23)
+    target_include_directories(test_arm64_geometry_pull PRIVATE ${shadgt_includes})
+    target_compile_definitions(test_arm64_geometry_pull PRIVATE ${shadgt_definitions})
+    target_link_libraries(test_arm64_geometry_pull PRIVATE armgt_shadgt_recompiler armgt_recompiler_standalone_stubs)
+    add_test(NAME arm64_geometry_pull COMMAND test_arm64_geometry_pull)
 
     add_executable(test_arm64_recoverable_assert test_arm64_recoverable_assert.cpp)
     set_property(TARGET test_arm64_recoverable_assert PROPERTY CXX_STANDARD 23)
@@ -457,6 +473,13 @@ if(TARGET armgt-recompile)
 endif()
 
 if(TARGET armgt_metal_backend)
+    add_executable(test_armgt_keyboard test_armgt_keyboard.mm)
+    target_compile_options(test_armgt_keyboard PRIVATE -fobjc-arc)
+    set_target_properties(test_armgt_keyboard PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    target_include_directories(test_armgt_keyboard PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
+    target_link_libraries(test_armgt_keyboard PRIVATE armgt_protocol "-framework AppKit" "-framework QuartzCore")
+    add_test(NAME armgt_keyboard COMMAND test_armgt_keyboard)
+
     add_executable(test_metal_window_close test_metal_window_close.mm)
     target_compile_options(test_metal_window_close PRIVATE -fobjc-arc)
     set_target_properties(test_metal_window_close PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)

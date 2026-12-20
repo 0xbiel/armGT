@@ -3,6 +3,10 @@
 #include "aot_direct_output.hpp"
 #include "aot_target_index.hpp"
 #include "aot_livery.hpp"
+#include "aot_local_shop.hpp"
+#include "aot_race_options.hpp"
+#include "aot_room_name.hpp"
+#include "aot_lan.hpp"
 #include "native_direct_memory.hpp"
 #include "aot_memory_access.hpp"
 #include <mach/mach_time.h>
@@ -1108,6 +1112,51 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                     else fitOriginal(s);
                 });
             }
+        }
+    }
+    if (std::getenv("ARMGT_LOCAL_SHOP_FILE")) {
+        namespace shop = armgt::aot::local_shop;
+        static Runtime::TargetFn original;
+        static const Address base = desc->executable_base;
+        if (runtime.lookup_fast_target(base + shop::entry) && shop::compatible(base)) {
+            original = runtime.override_fast_target(base + shop::entry, [](ThreadState* s) {
+                if (armgt::aot::local_shop::supply(*s, base)) {
+                    static std::atomic_flag logged;
+                    if (!logged.test_and_set()) std::fprintf(stderr, "[armgt-shop] Loading local dealership stock\n");
+                }
+                original(s);
+            });
+        }
+    }
+    {
+        namespace race = armgt::aot::race_options;
+        static const Address base = desc->executable_base;
+        static Runtime::TargetFn regions, option;
+        if ((race::country(false) || race::country(true)) && race::regionsCompatible(base) &&
+            runtime.lookup_fast_target(base + race::localRegions)) {
+            regions = runtime.override_fast_target(base + race::localRegions, [](ThreadState* s) {
+                race::setLocalRegions(*s);
+                regions(s);
+            });
+        }
+        if (armgt::aot::lan::network().enabled && race::lanCompatible(base) &&
+            runtime.lookup_fast_target(base + race::lanOption)) {
+            namespace names = armgt::aot::room_name;
+            static Runtime::TargetFn filter;
+            // Only the designated host needs the offline room-name dictionary.
+            const auto* experimentalHost = std::getenv("ARMGT_LAN_HOST");
+            if (experimentalHost && !std::strcmp(experimentalHost,"1") &&
+                runtime.lookup_fast_target(base + names::complete) && names::compatible(base) &&
+                runtime.lookup_fast_target(base + names::filter)) {
+                filter = runtime.override_fast_target(base + names::filter, [](ThreadState* s) {
+                    // The generated completion block uses its PC for relative loads.
+                    if (names::local(*s)) s->pc = base + names::complete;
+                    else filter(s);
+                });
+            }
+            option = runtime.override_fast_target(base + race::lanOption, [](ThreadState* s) {
+                if (!race::readLan(*s, base)) option(s);
+            });
         }
     }
     armgt::aot::notify_runtime_ready();

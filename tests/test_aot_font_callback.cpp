@@ -35,6 +35,39 @@ void Parse(ThreadState* cpu) {
     cpu->gpr[SP] += 8;
 }
 
+void TestWritingLine(ThreadState* cpu, OrbisFontMem& memory) {
+    auto invoke = [&](const char* name, Address a, Address b=0, Address c=0, Address d=0, Address e=0) {
+        armgt::aot::ServiceCall call{*cpu,name};
+        const auto fn = armgt::aot::find_service(name);
+        cpu->gpr[DI]=a; cpu->gpr[SI]=b; cpu->gpr[DX]=c; cpu->gpr[CX]=d; cpu->gpr[R8]=e;
+        assert(fn && fn(call));
+        return cpu->gpr[AX];
+    };
+    void* line=nullptr;
+    assert(invoke("'7rogx92EEyc'", Address(&memory),0x10,0,Address(&line))==0 && line);
+    OrbisFontWritingMetrics first{12,0,{-8,2,1,11}}, second{10,0,{-6,3,0,9}}, metrics{};
+    assert(!invoke("'wyKFUOWdu3Q'", Address(line),0xfa,Address(&first),Address(&first)));
+    assert(!invoke("'wyKFUOWdu3Q'", Address(line),0xfa,Address(&second),Address(&second)));
+    float x=-1,y=-1,a=-1,b=-1;
+    assert(!invoke("'JQKWIsS9joE'", Address(line),Address(&x),Address(&y),Address(&a),Address(&b)));
+    assert(x==22 && y==0 && !a && !b);
+    // GT7 reads the borrowed order at offset 24 and writes a float at 32.
+    auto next = [&] { return invoke("'+FYcYefsVX0'",Address(line)); };
+    Address step=next();
+    assert(step && *reinterpret_cast<float*>(step)==0 && *reinterpret_cast<void**>(step+24)==&first);
+    *reinterpret_cast<float*>(step+32)=3;
+    step=next();
+    assert(step && *reinterpret_cast<float*>(step)==12 && *reinterpret_cast<void**>(step+24)==&second);
+    assert(!next() && !next());
+    assert(!invoke("'nlU2VnfpqTM'", Address(line),Address(&metrics)));
+    assert(metrics.advanceX==22 && metrics.Extent.left==1 && metrics.Extent.right==21);
+    assert(metrics.Extent.top==-8 && metrics.Extent.bottom==3);
+    assert(!invoke("'1+DgKL0haWQ'", Address(line)) && !next());
+    assert(!invoke("'JQKWIsS9joE'", Address(line),Address(&x)) && x==0);
+    assert(!invoke("'PEjv7CVDRYs'", Address(&line)) && !line);
+    assert(invoke("'PEjv7CVDRYs'", Address(&line))!=0);
+}
+
 void Entry(ThreadState* cpu) {
     OrbisFontMemInterface iface{};
     iface.alloc = [](void*, u32 bytes) { return std::malloc(bytes); };
@@ -42,6 +75,7 @@ void Entry(ThreadState* cpu) {
     OrbisFontMem memory{};
     memory.mem_kind = 0x0f00;
     memory.iface = &iface;
+    TestWritingLine(cpu, memory);
     source.systemUse0 = 0x0f04;
     source.textParser = reinterpret_cast<OrbisFontTextParser>(parser);
     OrbisFontString output = nullptr;
@@ -56,6 +90,20 @@ void Entry(ThreadState* cpu) {
     assert(cpu->gpr[AX] == 0 && output && calls == 2);
     assert(cpu->pc == entry && cpu->gpr[SP] == sp);
     assert(reinterpret_cast<Address>(source.textParser) == parser);
+    // The guest allocates one pointer, with its live writing object next to it.
+    // Even an empty step must not clear the following 56 bytes.
+    struct Slot { const OrbisFontWritingLetterStep* step; uint64_t guard[7]; };
+    Slot slot{};
+    for (auto& word : slot.guard) word = 0x12345678;
+    OrbisFontWriting writing{};
+    armgt::aot::ServiceCall step{*cpu, "('f4Onl7efPEY', ('libSceFont', 1), 'libSceFont')"};
+    const auto refers = armgt::aot::find_service(step.name);
+    cpu->gpr[DI] = reinterpret_cast<Address>(&writing);
+    cpu->gpr[SI] = reinterpret_cast<Address>(&slot.step);
+    assert(refers && refers(step) && !slot.step);
+    for (auto word : slot.guard) assert(word == 0x12345678);
+    cpu->gpr[DI] = reinterpret_cast<Address>(&memory);
+    cpu->gpr[SI] = reinterpret_cast<Address>(&source);
     assert(sceFontDestroyString(&output) == 0);
     assert(create(call));
     assert(static_cast<s32>(cpu->gpr[AX]) == -42 && !output && calls == 3);

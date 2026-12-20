@@ -252,9 +252,9 @@ bool RendererBridge::ComputeDoorbellPending() const noexcept {
            rpc.request_seq >= next.seq;
 }
 
-bool RendererBridge::EmitGuestPadInput(const PadInput& input) {
+bool RendererBridge::EmitGuestPadInput(const PadInput& input, bool second) {
     ReversePacket pkt{};
-    pkt.opcode = ReverseOpcode::GuestPadInput;
+    pkt.opcode = second ? ReverseOpcode::GuestPadInput2 : ReverseOpcode::GuestPadInput;
     pkt.payload.pad = input;
     return PushReversePacket(pkt);
 }

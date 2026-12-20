@@ -97,7 +97,7 @@ public:
     std::uint64_t TryEmitGuestProtectSeq(std::uint64_t guest_vaddr, std::uint64_t size_bytes,
                                          std::uint32_t perms);
     std::uint64_t ProtectAckSeq() const noexcept;
-    bool EmitGuestPadInput(const PadInput& input);
+    bool EmitGuestPadInput(const PadInput& input, bool second = false);
     // Never waits: motion is resent with the next sample.
     bool TryEmitGuestPadMotion(const PadMotion& motion);
     // Latest controller output requested by the guest (zero before it connects).

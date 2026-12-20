@@ -2,6 +2,8 @@
 // libSceNpTrophy, libSceNetCtl/Net/Ssl (offline), and posix_select.
 
 #include "aot_services.hpp"
+#include "aot_lan.hpp"
+#include "aot_local_players.hpp"
 
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -247,9 +249,87 @@ ARMGT_SERVICE(sceNpHasSignedUp) {
     return true;
 }
 
-ARMGT_SERVICE(sceNpCheckCallback) { call.result(0); return true; }
+// A private LAN seat has a local display name and a numeric identifier.
+// Neither lookup signs the guest into PSN or changes its save user.
+template<bool numeric> bool lanIdentity(ServiceCall& call) {
+    auto& net = lan::network();
+    std::lock_guard lock(net.mutex);
+    auto* out = call.pointer<char>(1);
+    constexpr size_t size = numeric ? sizeof(uint64_t) : 20; // OrbisNpOnlineId
+    if (call.i32(0) != 1 || !net.pump()) {
+        call.status(ORBIS_NP_ERROR_SIGNED_OUT);
+    } else if (!accessible(out, size, VM_PROT_WRITE)) {
+        call.status(int32_t(0x80550003u));
+    } else {
+        if constexpr (numeric) {
+            const uint64_t id = 0x41524d4754000000ULL | net.hello.source;
+            std::memcpy(out, &id, sizeof(id));
+        } else {
+            const char* name = local_user_name(false);
+            std::memset(out, 0, size);
+            std::memcpy(out, name, std::strlen(name));
+        }
+        call.result(0);
+    }
+    return true;
+}
+
+// LAN Battle subscribes to network reachability separately from sign-in.
+// Deliver changes on the guest polling thread, never from a socket worker.
+struct Reachability {
+    std::mutex mutex;
+    Address handler{}, context{};
+    int delivered = -1;
+} reachability;
+
+ARMGT_SERVICE(sceNpCheckCallback) {
+    auto& net = lan::network();
+    if (net.enabled) {
+        Address handler = 0, context = 0;
+        int state = 0;
+        {
+            std::scoped_lock lock(net.mutex, reachability.mutex);
+            if (reachability.handler) {
+                state = net.pump() ? 2 : 0;
+                if (state != reachability.delivered) {
+                    handler = reachability.handler;
+                    context = reachability.context;
+                    reachability.delivered = state;
+                }
+            }
+        }
+        if (handler) {
+            uint64_t ignored{};
+            if (std::getenv("ARMGT_TRACE_LAN")) std::fprintf(stderr, "[armgt-lan] reachability=%d\n", state);
+            if (!run_guest_callback(handler, 1, state, context, ignored)) return false;
+        }
+    }
+    call.result(0);
+    return true;
+}
 ARMGT_SERVICE(sceNpRegisterStateCallbackA) { call.result(1); return true; }
-ARMGT_SERVICE(sceNpRegisterNpReachabilityStateCallback) { call.result(1); return true; }
+ARMGT_SERVICE(sceNpRegisterNpReachabilityStateCallback) {
+    if (!lan::network().enabled) { call.result(1); return true; }
+    std::lock_guard lock(reachability.mutex);
+    if (!call.arg(0)) call.status(int32_t(0x80550003u));
+    else if (reachability.handler) call.status(int32_t(0x80550008u));
+    else {
+        reachability.handler = call.arg(0);
+        reachability.context = call.arg(1);
+        reachability.delivered = -1;
+        call.result(0);
+    }
+    return true;
+}
+ARMGT_SERVICE(sceNpUnregisterNpReachabilityStateCallback) {
+    std::lock_guard lock(reachability.mutex);
+    if (!reachability.handler) call.status(int32_t(0x80550009u));
+    else {
+        reachability.handler = reachability.context = 0;
+        call.result(0);
+    }
+    return true;
+}
 
 ARMGT_SERVICE(sceNpTrophyCreateContext) {
     if (auto* ctx = call.pointer<int32_t>(0)) *ctx = 1;
@@ -314,6 +394,7 @@ ARMGT_SERVICE(posix_pthread_setschedparam) { call.result(0); return true; }
 // posix_select (T8fER+tIGgk)
 // ============================================================================
 ARMGT_SERVICE(posix_select) {
+    if (lan::network().enabled && lan::selectVirtual(call)) return true;
     int nfds = call.i32(0);
     auto* rfds = call.pointer<fd_set>(1);
     auto* wfds = call.pointer<fd_set>(2);
@@ -382,6 +463,12 @@ const bool registered = [] {
     register_nid_service("Xs9hdiD7sAA", posix_pthread_setschedparam);
     // POSIX select
     register_nid_service("T8fER+tIGgk", posix_select);
+    lan::install();
+    if (lan::network().enabled) {
+        register_nid_service("cRILAEvn+9M", sceNpUnregisterNpReachabilityStateCallback);
+        register_nid_service("rbknaUjpqWo", lanIdentity<true>);
+        register_nid_service("XDncXQIJUSk", lanIdentity<false>);
+    }
     return true;
 }();
 

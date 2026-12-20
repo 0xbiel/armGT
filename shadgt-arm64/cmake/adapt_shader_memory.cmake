@@ -18,7 +18,10 @@ set(_resource_header "shader_recompiler/resource.h")
 set(_resource_patching "shader_recompiler/ir/passes/resource_patching_pass.cpp")
 set(_shader_info_collection "shader_recompiler/ir/passes/shader_info_collection_pass.cpp")
 set(_spirv_emit "shader_recompiler/backend/spirv/emit_spirv.cpp")
+set(_pull_header "video_core/renderer_vulkan/geometry_vertex_pull.h")
+set(_pull_source "video_core/renderer_vulkan/geometry_vertex_pull.cpp")
 set(_shader_memory_sources
+    "${_pull_header}" "${_pull_source}"
     "${_recompiler}" "${_read_capture}" "${_shader_info}" "${_shader_decode}" "${_copy_shader}"
     "${_fetch_shader}" "${_shader_translate}" "${_ring_access}" "${_resource_header}" "${_resource_patching}"
     "${_shader_info_collection}" "${_spirv_emit}")
@@ -26,6 +29,17 @@ foreach(_source IN LISTS _shader_memory_sources)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHADGT}/src/${_source}")
     file(READ "${SHADGT}/src/${_source}" "_adapt_${_source}")
 endforeach()
+
+# Dealership geometry exports position, five complete vec4 parameters and
+# the array layer. Keep the existing per-component and layer validation.
+armgt_shader_memory_replace("_adapt_${_pull_header}" "std::array<std::array<u32, 4>, 4> params"
+    "std::array<std::array<u32, 4>, 5> params" "${_pull_header}")
+armgt_shader_memory_replace("_adapt_${_pull_source}" "config.outputs.size() != 21)"
+    "config.outputs.size() != 21 && config.outputs.size() != 25)" "${_pull_source}")
+armgt_shader_memory_replace("_adapt_${_pull_source}" "config.outputs.size() == 17 ? 3 : 4"
+    "(u32(config.outputs.size()) - 5) / 4" "${_pull_source}")
+armgt_shader_memory_replace("_adapt_${_pull_source}" "std::array<Id, 4> params"
+    "std::array<Id, 5> params" "${_pull_source}")
 
 # Make existing builds pick up the adjacent adapted header as well.
 armgt_shader_memory_replace("_adapt_${_shader_info}" [=[

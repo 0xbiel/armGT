@@ -557,7 +557,7 @@ public:
 
     bool Initialize(const MetalBackendConfig& config, GuestMemoryMap* memory_map);
     void PumpEventsOnce();
-    PadInput ReadHostPadInput() const;
+    PadInput ReadHostPadInput(unsigned slot = 0, bool keyboard = true) const;
     // Controller motion and touchpad in the PS4 frame (none without a window).
     std::optional<PadMotion> ReadHostPadMotion(std::uint32_t orientation_resets);
     // Rumble and light bar requested by the game.

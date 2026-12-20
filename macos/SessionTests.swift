@@ -26,6 +26,99 @@ struct SessionTests {
                     fonts: optional, modules: optional, checkout: tools, renderer: mode, hud: mode == .main,
                     workers: 6, data: tmp.appendingPathComponent(mode.folder))
         }
+        let driverSession = session(.main, .main)
+        let profile = DriverProfile(name: "Driver 7", country: "ES")
+        precondition(profile.flag == "🇪🇸")
+        precondition(!DriverProfile(name: " Driver").valid && !DriverProfile(name: "🚘").valid)
+        precondition(!DriverProfile(name: String(repeating: "a", count: 17)).valid)
+        try profile.save(to: driverSession.data)
+        let loaded = try DriverProfile.read(from: driverSession.data)
+        precondition(loaded == profile && driverSession.environment["ARMGT_USER_NAME"] == profile.name)
+        precondition(session(.direct, .direct).environment["ARMGT_USER_NAME"] == nil)
+        precondition(!fm.fileExists(atPath: driverSession.data.appendingPathComponent("saves").path))
+        var network = driverSession
+        let invite = "10.1.2.3:7891:" + String(repeating: "a7", count: 16)
+        network.lan = PrivateLAN(enabled: true, invite: "ARMGT_LAN=" + invite, slot: 2)
+        precondition(network.environment["ARMGT_LAN"] == invite)
+        precondition(network.environment["ARMGT_LAN_SLOT"] == "2")
+        precondition(network.environment["ARMGT_LAN_HOST"] == nil)
+        network.lan.host = true
+        precondition(network.environment["ARMGT_LAN_HOST"] == "1")
+        network.lan.enabled = false
+        precondition(network.environment["ARMGT_LAN_HOST"] == nil)
+        precondition(network.environment["ARMGT_LAN"] == nil)
+        network.lan.enabled = true
+        network.lan.slot = 17
+        precondition(network.environment["ARMGT_LAN"] == nil)
+        network.lan.slot = 1
+        for bad in ["8.8.8.8", "192.168", "10..1.2.3", "172.32.0.1", "100.128.0.1"] {
+            network.lan.invite = invite.replacingOccurrences(of: "10.1.2.3", with: bad)
+            precondition(network.environment["ARMGT_LAN"] == nil)
+        }
+        var local = driverSession
+        let original = local.data.appendingPathComponent("saves")
+        let marker = original.appendingPathComponent("test-save")
+        try fm.createDirectory(at: original, withIntermediateDirectories: true)
+        try Data([7]).write(to: marker)
+        try local.players.add(in: local.data)
+        let newRoot = local.playerData
+        let second = local.players.primary!
+        precondition(newRoot != local.data && !fm.fileExists(atPath: newRoot.appendingPathComponent("saves").path))
+        try DriverProfile(name: "New", country: "JP").save(to: newRoot)
+        local.players.mode = .independent
+        local.players.secondary = .original
+        try local.players.save(to: local.data)
+        let restored = try LocalPlayers.read(from: local.data)
+        precondition(restored == local.players)
+        var switched = restored
+        switched.select(nil)
+        precondition(switched.primary == nil && switched.secondary == .account(second))
+        switched.select(second)
+        precondition(switched == restored)
+        let legacy = try JSONDecoder().decode(DriverProfile.self, from: Data(#"{"name":"Driver 7","country":"ES"}"#.utf8))
+        precondition(legacy == profile)
+        let portrait = DriverProfile(name: "Alex", country: "GB", photo: Data([1, 2, 3]))
+        try switched.add(in: tmp.appendingPathComponent("portrait"), profile: portrait)
+        let saved = try DriverProfile.read(from: LocalPlayers.folder(switched.primary, in: tmp.appendingPathComponent("portrait")))
+        precondition(saved == portrait)
+        precondition(!DriverProfile(photo: Data(count: 262145)).valid)
+        precondition(local.arguments.contains(newRoot.appendingPathComponent("saves").path))
+        precondition(local.arguments.contains(local.data.appendingPathComponent("shaders").path))
+        precondition(local.environment["ARMGT_USER_COUNTRY"] == "JP")
+        precondition(local.environment["ARMGT_USER_COUNTRY_2"] == "ES")
+        precondition(local.environment["ARMGT_USER_NAME"] == "New")
+        precondition(local.environment["ARMGT_USER_NAME_2"] == profile.name)
+        precondition(local.environment["ARMGT_LOCAL_PADS"] == "independent")
+        local.players.primary = nil
+        local.players.secondary = .account(second)
+        local.players.mode = .mirror
+        precondition(local.arguments.contains(original.path))
+        precondition(local.environment["ARMGT_USER_NAME_2"] == "New")
+        precondition(local.environment["ARMGT_LOCAL_PADS"] == "mirror")
+        var direct = session(.direct, .direct)
+        direct.players = local.players
+        precondition(direct.environment["ARMGT_LOCAL_PADS"] == nil)
+        local.players.mode = .solo
+        precondition(local.environment["ARMGT_USER_NAME_2"] == nil && local.environment["ARMGT_LOCAL_PADS"] == nil)
+        local.players.primary = second
+        do { try local.players.save(to: local.data); fatalError("duplicate account") } catch {}
+        local.players.secondary = .guest
+        let link = newRoot.appendingPathComponent("saves")
+        try fm.createSymbolicLink(at: link, withDestinationURL: original)
+        do { try local.players.save(to: local.data); fatalError("aliased saves") } catch {}
+        try fm.removeItem(at: link)
+        try fm.removeItem(at: newRoot.appendingPathComponent("driver.json"))
+        do { try local.players.save(to: local.data); fatalError("missing driver") } catch {}
+        let contents = try Data(contentsOf: marker)
+        precondition(contents == Data([7]))
+        try fm.removeItem(at: local.data.appendingPathComponent("players.json"))
+        try fm.removeItem(at: marker)
+        try DriverProfile(country: "ES").save(to: driverSession.data)
+        precondition(driverSession.environment["ARMGT_USER_COUNTRY"] == "ES")
+        precondition(driverSession.environment["ARMGT_USER_NAME"] == nil)
+        try DriverProfile().save(to: driverSession.data)
+        precondition(driverSession.environment["ARMGT_USER_COUNTRY"] == nil)
+        precondition(driverSession.environment["ARMGT_USER_NAME"] == nil)
         if !integration {
             precondition(session(.main, .main).inputError != nil)
             try file("game/sce_sys/param.sfo")

@@ -97,6 +97,46 @@ bash macos/prepare-stage.sh "/path/to/Game/elf"
 
 The helper downloads pinned CPU dependencies, builds the compiler and stages the game under `local/native-cpu-tools/aot-stage`. This is a long build. Use LLVM 22 or 23, allow space for temporary objects, and keep the checkout and stage private. Pass a **new absolute directory** as the second argument to stage elsewhere. Existing stages are never overwritten. For on-demand compilation select this repository’s root under **Compiler checkout** in the app. [CPU details and manual setup](cpu-arm64/README.md).
 
+## Local accounts and split screen
+
+Click the current user in the sidebar to **Switch User**. Choose a profile or **New User**. Use the arrow keys or a controller’s D-pad to move, Return or Cross to select, and Escape or Circle to cancel. **Play** starts the selected user directly.
+
+Edit the username, photo and flag under **Overview → Local accounts**, then choose **Save**. Names can use up to 16 printable ASCII characters. GT7 1.71 uses your flag for your driver in local World Circuits races. The country next to a circuit identifies the track. The runtime also supplies your local username when the game requests it. These are offline profiles.
+
+**Original** keeps the existing `saves/` folder. New accounts start with empty saves under `players/<UUID>/saves/` in the selected renderer’s data folder. Renaming a player keeps their save. Back up the entire renderer data folder to keep all profiles, including `players.json` and `driver.json`.
+
+For experimental local multiplayer, choose shadGT and enable **Update runtime on Play** with a compatible build. Pick a second account or Guest and choose a control mode before starting the game.
+
+- **Separate controls** assigns the first controller to P1. P2 uses a second controller or the keyboard. Motion and feedback are available on P1 only.
+- **Mirror P1** sends the same input to both players. Both cars steer together.
+
+With multiple compatible controllers, the switcher and shadGT renderer assign light bars in input order (blue, red, green, pink). Only two players can supply game input. A single controller keeps the game’s lighting.
+
+Choose split screen in the game if available. Only P1’s save is mounted. Switch the primary account before launch to play another career.
+
+## Used Cars
+
+In the development build, **World Map → Used Cars** uses the stock included in GT7 1.71 when the sales summary is missing. Purchases use the active profile’s credits and save. This does not fetch a rotating online lineup. Set `ARMGT_LOCAL_SHOP=0` for the command-line launcher to disable the local fallback.
+
+## Typing in the game
+
+The development build opens a keyboard over supported single-line text fields. Type on the Mac and use **Return** to finish or **Esc** to cancel. You can switch between the Mac and a controller while editing.
+
+| DualShock 4 | Action |
+| --- | --- |
+| D-pad and ✕ | Move and select a key |
+| L1 | Switch case |
+| □ or △ | Delete or insert a space |
+| Options or ○ | Finish or cancel |
+
+The keyboard needs the updated launcher, shadGT renderer and runtime. It skips password fields. Entering a name does not enable online services.
+
+## LAN Battle · Experimental
+
+In the development build, select **shadGT** and one local player. Open **Overview → Local accounts → Private LAN Battle** to enable it for one session. Follow the [relay setup guide](server/LAN.md) on a trusted LAN or private VPN, then open **Multiplayer → LAN Battle** in GT7.
+
+If the host sees **Preparing Room**, open the crown menu and choose **Allow Track Entry**. Two games on one Mac reached the same room and the guest saw **Entry accepted**. The host roster can still show blank names and 0/16. Host driving and racing together on separate Macs remain unverified.
+
 ## Play and troubleshoot
 
 - The app starts fullscreen at **1920 × 1080** with the Metal HUD. In **Graphics**, choose the output resolution (up to 4K, or match your display), MetalFX upscaling (Spatial or Temporal) and experimental frame generation (macOS 26 or later). GT7 renders at 1920 × 1080, so larger outputs are filled in by the upscaler. Lower **Shader workers** if other apps slow down. The two numbers control separate worker pools.

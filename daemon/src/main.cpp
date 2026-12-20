@@ -605,6 +605,9 @@ int main(int argc, char** argv) {
         auto last_capture = std::chrono::steady_clock::now();
 #ifdef ARMGT_HAS_METAL_BACKEND
         std::string pending_metal_capture;
+        const char* pads = std::getenv("ARMGT_LOCAL_PADS");
+        const bool independent = pads && std::strcmp(pads, "independent") == 0;
+        armgt::PadInput sent_second{0, {128, 128, 128, 128}, 0, 0, {}};
 #endif
         while (!g_stop.load(std::memory_order_relaxed) &&
                !worker_done.load(std::memory_order_acquire)) {
@@ -666,10 +669,10 @@ int main(int argc, char** argv) {
                 }
                 constexpr armgt::PadInput neutral{0, {128, 128, 128, 128}, 0, 0, {}};
 #ifdef ARMGT_HAS_SHADGT_RECOMPILER
-                metal_pad.Poll(live_input_path, live_input_only ? neutral : metal_backend->ReadHostPadInput(),
+                metal_pad.Poll(live_input_path, live_input_only ? neutral : metal_backend->ReadHostPadInput(0, !independent),
                                publish_pad);
 #else
-                const auto host_pad = metal_backend->ReadHostPadInput();
+                const auto host_pad = metal_backend->ReadHostPadInput(0, !independent);
                 static auto last_metal_pad = neutral;
                 if (last_metal_pad != host_pad && bridge.EmitGuestPadInput(host_pad)) {
                     last_metal_pad = host_pad;
@@ -680,6 +683,10 @@ int main(int argc, char** argv) {
 #else
                 const bool host_controller = true;
 #endif
+                if (host_controller && independent) {
+                    const auto second = metal_backend->ReadHostPadInput(1, true);
+                    if (second != sent_second && bridge.EmitGuestPadInput(second, true)) sent_second = second;
+                }
                 if (host_controller) {
                     const auto feedback = bridge.ReadPadFeedback();
                     static std::optional<armgt::PadMotion> sent_motion;

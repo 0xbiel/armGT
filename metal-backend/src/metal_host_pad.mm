@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -36,12 +37,37 @@ bool PadTrace() {
     return on;
 }
 
-GCController* ActiveController() {
-    for (GCController* c in [GCController controllers]) {
-        if (c.extendedGamepad) return c;
+// Use the same extended-gamepad order as ReadHostPad. Keep the game in
+// control of the light in solo play and restore every light on detach.
+struct PlayerLights {
+    GCController* pads[4]{};
+    GCColor* original[4]{};
+    unsigned count = 0;
+
+    void Restore() {
+        for (unsigned i = 0; i < count; ++i) {
+            if (original[i]) pads[i].light.color = original[i];
+            original[i] = nil;
+            pads[i] = nil;
+        }
+        count = 0;
     }
-    return nil;
-}
+
+    bool Update(GCController* const (&next)[4], unsigned size) {
+        if (size < 2) size = 0;
+        if (size == count && std::equal(next, next + size, pads)) return false;
+        Restore();
+        constexpr float colors[][3] = {{0, .28f, 1}, {1, .05f, .08f}, {0, 1, .27f}, {1, .13f, .66f}};
+        count = size;
+        for (unsigned i = 0; i < count; ++i) {
+            pads[i] = next[i];
+            if (!pads[i].light) continue;
+            original[i] = pads[i].light.color;
+            pads[i].light.color = [[GCColor alloc] initWithRed:colors[i][0] green:colors[i][1] blue:colors[i][2]];
+        }
+        return true;
+    }
+};
 
 constexpr double kEventSeconds = 30.0; // CoreHaptics' longest continuous event
 constexpr double kReplaceAfter = 25.0;
@@ -127,6 +153,7 @@ void SetMotor(ArmGtPadMotor* m, GCController* controller, GCHapticsLocality loca
 struct HostPad::State {
     GCController* controller = nil;
     GCColor* original_light = nil;
+    PlayerLights lights;
     dispatch_queue_t rumble_queue = dispatch_queue_create("org.armgt.rumble", DISPATCH_QUEUE_SERIAL);
     ArmGtPadMotor* large = [ArmGtPadMotor new];
     ArmGtPadMotor* small = [ArmGtPadMotor new];
@@ -197,6 +224,7 @@ HostPad::HostPad() : state_(std::make_unique<State>()) {
 
 HostPad::~HostPad() {
     @autoreleasepool {
+        state_->lights.Restore();
         state_->ReleaseController();
     }
 }
@@ -204,8 +232,18 @@ HostPad::~HostPad() {
 PadMotion HostPad::Poll(std::uint32_t orientation_resets) {
     @autoreleasepool {
         auto& s = *state_;
-        GCController* c = ActiveController();
-        if (c != s.controller) s.Attach(c);
+        GCController* pads[4]{};
+        unsigned count = 0;
+        for (GCController* pad in [GCController controllers]) {
+            if (pad.extendedGamepad) pads[count++] = pad;
+            if (count == 4) break;
+        }
+        GCController* c = pads[0];
+        if (c != s.controller) {
+            s.lights.Restore();
+            s.Attach(c);
+        }
+        if (s.lights.Update(pads, count)) s.applied.reset();
         const auto now = std::chrono::steady_clock::now();
         const float dt = s.last_poll == decltype(now){}
                              ? 0.0f
@@ -293,7 +331,7 @@ void HostPad::Apply(const PadFeedback& feedback) {
                          feedback.small_motor);
         }
 
-        if (light_changed && c.light) {
+        if (light_changed && !s.lights.count && c.light) {
             if (feedback.light_bar_set) {
                 c.light.color = [[GCColor alloc] initWithRed:feedback.light_bar[0] / 255.0f
                                                        green:feedback.light_bar[1] / 255.0f

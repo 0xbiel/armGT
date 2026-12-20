@@ -74,6 +74,148 @@ struct GraphicsOptions: Equatable {
     }
 }
 
+struct DriverProfile: Codable, Equatable {
+    var name = ""
+    var country = ""
+    var photo: Data?
+
+    static let regions = Locale.Region.isoRegions.map(\.identifier).filter {
+        $0.utf8.count == 2 && $0.utf8.allSatisfy { (65...90).contains($0) }
+    }.sorted { title($0).localizedStandardCompare(title($1)) == .orderedAscending }
+
+    static func title(_ code: String) -> String {
+        Locale.current.localizedString(forRegionCode: code) ?? code
+    }
+
+    var flag: String {
+        guard Self.regions.contains(country) else { return "" }
+        return country.unicodeScalars.map { String(UnicodeScalar(127397 + $0.value)!) }.joined()
+    }
+
+    var valid: Bool {
+        (photo?.count ?? 0) <= 256 * 1024 && name.utf8.count <= 16 && !name.hasPrefix(" ") && !name.hasSuffix(" ") &&
+        name.utf8.allSatisfy { (32...126).contains($0) } &&
+        (country.isEmpty || Self.regions.contains(country))
+    }
+
+    // One sidecar beside this renderer's saves, never inside a game mount.
+    static func read(from data: URL) throws -> Self {
+        let file = data.appendingPathComponent("driver.json")
+        guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
+        let profile = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        guard profile.valid else { throw LaunchError("Invalid local driver profile.") }
+        return profile
+    }
+
+    func save(to data: URL) throws {
+        guard valid else { throw LaunchError("Invalid local driver profile.") }
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        try JSONEncoder().encode(self).write(to: data.appendingPathComponent("driver.json"), options: .atomic)
+    }
+}
+
+struct LocalPlayers: Codable, Equatable {
+    enum Mode: String, Codable, CaseIterable {
+        case solo, independent, mirror
+        var label: String {
+            switch self {
+            case .solo: "Solo"
+            case .independent: "Separate controls"
+            case .mirror: "Mirror P1"
+            }
+        }
+    }
+
+    enum Partner: Codable, Hashable {
+        case guest, original, account(UUID)
+        init(_ id: UUID?) { self = id.map(Partner.account) ?? .original }
+    }
+    // A nil primary keeps the original save path.
+    var accounts: [UUID] = []
+    var primary: UUID?
+    var secondary: Partner = .guest
+    var mode: Mode = .solo
+
+    static func folder(_ id: UUID?, in root: URL) -> URL {
+        guard let id else { return root }
+        return root.appendingPathComponent("players").appendingPathComponent(id.uuidString)
+    }
+
+    static func checkPath(_ id: UUID?, in root: URL) throws {
+        let folder = folder(id, in: root)
+        var paths = [folder.appendingPathComponent("saves"), folder.appendingPathComponent("driver.json")]
+        if id != nil { paths += [folder, folder.deletingLastPathComponent()] }
+        for path in paths where (try? FileManager.default.destinationOfSymbolicLink(atPath: path.path)) != nil {
+            throw LaunchError("Account folders and saves must not be symbolic links.")
+        }
+    }
+
+    func profiles(in root: URL) throws -> [UUID?: DriverProfile] {
+        guard Set(accounts).count == accounts.count,
+              primary.map(accounts.contains) ?? true, secondary != Partner(primary),
+              secondary == .guest || secondary == .original || accounts.contains(where: { secondary == .account($0) }) else { throw LaunchError("Invalid local player selection.") }
+        var result: [UUID?: DriverProfile] = [:]
+        for id in [nil] + accounts.map(Optional.some) {
+            try Self.checkPath(id, in: root)
+            let folder = Self.folder(id, in: root)
+            if id != nil && !Session.readable(folder.appendingPathComponent("driver.json").path) {
+                throw LaunchError("A local account is missing. Reconnect its data folder before playing.")
+            }
+            result[id] = try DriverProfile.read(from: folder)
+        }
+        return result
+    }
+
+    static func read(from root: URL) throws -> Self {
+        let file = root.appendingPathComponent("players.json")
+        guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+    }
+
+    func save(to root: URL) throws {
+        _ = try profiles(in: root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try JSONEncoder().encode(self).write(to: root.appendingPathComponent("players.json"), options: .atomic)
+    }
+
+    mutating func select(_ id: UUID?) {
+        if Partner(id) == secondary { secondary = Partner(primary) }
+        primary = id
+    }
+
+    mutating func add(in root: URL, profile: DriverProfile? = nil) throws {
+        let id = UUID()
+        try Self.checkPath(id, in: root)
+        try (profile ?? DriverProfile(name: "Player \(accounts.count + 2)")).save(to: Self.folder(id, in: root))
+        accounts.append(id)
+        primary = id
+    }
+}
+
+/// Volatile settings. Never put a private invite in UserDefaults, the
+/// command line, per-player sidecars or the session log.
+struct PrivateLAN {
+    var enabled = false
+    var invite = ""
+    var slot = 1
+    var host = false
+
+    var endpoint: String? {
+        guard enabled, (1...16).contains(slot) else { return nil }
+        var value = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("ARMGT_LAN=") { value.removeFirst("ARMGT_LAN=".count) }
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, let port = UInt16(parts[1]), port >= 1024, String(port) == parts[1],
+              parts[2].utf8.count == 32, parts[2].allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        let ip = parts[0].split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        guard ip.count == 4, ip.map(String.init).joined(separator: ".") == parts[0],
+              ip[0] == 10 || ip[0] == 127 || (ip[0] == 192 && ip[1] == 168) ||
+              (ip[0] == 172 && (16...31).contains(ip[1])) ||
+              (ip[0] == 100 && (64...127).contains(ip[1])) else { return nil }
+        return value
+    }
+}
+
 struct Session {
     let game, stage, daemon, fonts, modules, checkout: String
     let renderer: Renderer
@@ -82,6 +224,9 @@ struct Session {
     let data: URL
     var graphics = GraphicsOptions()
     var updateRuntime = false
+    var players = LocalPlayers()
+    var lan = PrivateLAN()
+    var playerData: URL { LocalPlayers.folder(players.primary, in: data) }
     static let fm = FileManager.default
 
     static func folder(_ path: String) -> Bool {
@@ -157,7 +302,21 @@ struct Session {
     }
 
     func checkRenderer() throws {
+        if lan.enabled && (renderer != .main || lan.endpoint == nil || players.mode != .solo) {
+            throw LaunchError("Use shadGT, one player per Mac and a private relay invite for LAN Battle.")
+        }
         let bytes = try Data(contentsOf: URL(fileURLWithPath: daemonBinary), options: .mappedIfSafe)
+        if renderer == .main && players.mode != .solo {
+            guard bytes.range(of: Data("ARMGT_LOCAL_PADS".utf8)) != nil else {
+                throw LaunchError("Choose the bundled shadGT renderer for two players.")
+            }
+            if !updateRuntime {
+                let runtime = try Data(contentsOf: URL(fileURLWithPath: stage + "/runtime/libarmgt_runtime.dylib"), options: .mappedIfSafe)
+                guard runtime.range(of: Data("ARMGT_LOCAL_PADS".utf8)) != nil else {
+                    throw LaunchError("Enable Update runtime on Play for two players.")
+                }
+            }
+        }
         let direct = bytes.range(of: Data("[armgt-direct-only]".utf8)) != nil
         guard bytes.range(of: Data("[armgt-shader-delay]".utf8)) != nil || direct else {
             throw LaunchError("This does not look like a supported armGT renderer. Choose armGT Renderer.app from your build.")
@@ -172,7 +331,7 @@ struct Session {
 
     var arguments: [String] {
         var args = ["--stage", stage, "--app0", game, daemon.hasSuffix(".app") ? "--daemon-app" : "--daemon-bin", daemon,
-                    "--guest-data", data.appendingPathComponent("saves").path,
+                    "--guest-data", playerData.appendingPathComponent("saves").path,
                     "--daemon-log", data.appendingPathComponent("renderer.log").path,
                     "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
         if renderer == .main { args += ["--user-dir", data.appendingPathComponent("shaders").path] }
@@ -186,6 +345,27 @@ struct Session {
 
     var environment: [String: String] {
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ARMGT_") && !$0.key.hasPrefix("PYTHON") }
+        if let profile = try? DriverProfile.read(from: playerData) {
+            if !profile.name.isEmpty { env["ARMGT_USER_NAME"] = profile.name }
+            if !profile.country.isEmpty { env["ARMGT_USER_COUNTRY"] = profile.country }
+        }
+        if renderer == .main && players.mode != .solo {
+            env["ARMGT_LOCAL_PADS"] = players.mode.rawValue
+            if players.secondary != .guest {
+                let folder: URL
+                if case .account(let id) = players.secondary { folder = LocalPlayers.folder(id, in: data) }
+                else { folder = data }
+                if let second = try? DriverProfile.read(from: folder) {
+                    if !second.country.isEmpty { env["ARMGT_USER_COUNTRY_2"] = second.country }
+                    env["ARMGT_USER_NAME_2"] = second.name.isEmpty ? "armGT" : second.name
+                }
+            }
+        }
+        if renderer == .main, players.mode == .solo, let endpoint = lan.endpoint {
+            env["ARMGT_LAN"] = endpoint
+            env["ARMGT_LAN_SLOT"] = String(lan.slot)
+            if lan.host { env["ARMGT_LAN_HOST"] = "1" }
+        }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)
         env["ARMGT_METAL_ASYNC_SHADER_THREADS"] = String(workers)
         env["ARMGT_ASYNC_COMPILE_QOS"] = "utility"

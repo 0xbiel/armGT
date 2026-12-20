@@ -748,10 +748,28 @@ def main() -> int:
             if args.update_runtime:
                 from armgt_runtime_update import update_on_play
                 update_on_play(binary.parent)
+            if os.environ.get("ARMGT_LOCAL_PADS") in ("independent", "mirror"):
+                # An optional runtime refresh can be skipped on an older stage.
+                runtime = binary.parent / "runtime/libarmgt_runtime.dylib"
+                if b"ARMGT_LOCAL_PADS" not in runtime.read_bytes():
+                    raise RuntimeError("Two players require a newer runtime. Check the runtime update in session.log.")
             args.guest_data.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="armgt-native-") as work, ExitStack() as session:
                 env = {**os.environ, "TMPDIR": work, "ARMGT_APP0": str(app0.resolve()),
                        "ARMGT_GUEST_DATA": str(args.guest_data.resolve())}
+                # Supply the optional summary in the private session directory.
+                # The actual stock and car descriptions come from the game.
+                env.pop("ARMGT_LOCAL_SHOP_FILE", None)
+                if os.environ.get("ARMGT_LOCAL_SHOP", "1") == "1":
+                    summary = Path(work) / "armgt-local-shop.json"
+                    empty = {"cars": []}
+                    summary.write_text(json.dumps({
+                        "used_car_dealer": {"online_car_shop": empty},
+                        "legend_car_dealer": {"online_car_shop": empty},
+                        "brand_central_dealer": {"online_car_shop": empty, "date": time.strftime("%Y%m%d", time.gmtime())},
+                        "trade_in": {"trade_in": empty},
+                    }), encoding="utf-8")
+                    env["ARMGT_LOCAL_SHOP_FILE"] = str(summary)
                 env.setdefault("ARMGT_STUB_UNKNOWN", "1")
                 if args.fonts_dir:
                     env["ARMGT_FONTS_DIR"] = str(args.fonts_dir.resolve())
@@ -765,7 +783,24 @@ def main() -> int:
                     shm_path = args.shm.resolve() if args.shm else Path(work) / "armgt.shm"
                     shm_path.unlink(missing_ok=True)
                     daemon_env = os.environ.copy()
+                    # Launch Services forwards environment overrides on the open
+                    # command line. Keep the private room code out of argv.
+                    daemon_env.pop("ARMGT_LAN", None)
+                    for target in (env, daemon_env):
+                        target.pop("ARMGT_LAN_FILE", None)
+                    if invite := env.pop("ARMGT_LAN", None):
+                        spec = Path(work) / "lan"
+                        with spec.open("x", encoding="ascii") as output:
+                            os.fchmod(output.fileno(), 0o600)
+                            output.write(invite)
+                        env["ARMGT_LAN_FILE"] = str(spec)
+                    keyboard = Path(work) / "keyboard"
+                    with keyboard.open("xb") as channel:
+                        os.fchmod(channel.fileno(), 0o600)
+                        channel.truncate(4096)
+                    env["ARMGT_TEXT_INPUT"] = daemon_env["ARMGT_TEXT_INPUT"] = str(keyboard)
                     daemon_env.pop("ARMGT_LAUNCH_SOCKET", None)
+                    daemon_env.pop("ARMGT_LOCAL_SHOP_FILE", None)
                     for var in ("ARMGT_RACE_PREWARM", "ARMGT_RACE_KEY", "ARMGT_RACE_PHASE_FILE",
                                 "ARMGT_RACE_ARCHIVE_MIB", "ARMGT_RACE_LIBRARY_TRACE"):
                         daemon_env.pop(var, None)

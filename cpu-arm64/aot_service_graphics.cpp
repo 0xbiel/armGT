@@ -139,7 +139,7 @@ Libraries::VideoOut::VideoOutPort* g_active_vo_port = nullptr;
 
 // Latest pad input received from armgt-daemon.
 std::mutex g_pad_mutex;
-armgt::PadInput g_latest_pad{};
+armgt::PadInput g_latest_pad[2]{};
 std::optional<armgt::PadMotion> g_latest_motion;
 
 struct GuestPageProtection {
@@ -494,9 +494,10 @@ void CompleteVideoOutFlip(Libraries::VideoOut::VideoOutPort& port, s32 buffer_in
 
 void ProcessOneReversePacket(const armgt::ReversePacket& pkt) {
     switch (pkt.opcode) {
+    case armgt::ReverseOpcode::GuestPadInput2:
     case armgt::ReverseOpcode::GuestPadInput: {
         std::scoped_lock lk{g_pad_mutex};
-        g_latest_pad = pkt.payload.pad;
+        g_latest_pad[pkt.opcode == armgt::ReverseOpcode::GuestPadInput2] = pkt.payload.pad;
         break;
     }
     case armgt::ReverseOpcode::GuestPadMotion: {
@@ -831,9 +832,9 @@ void notify_runtime_ready() {
     }
 }
 
-armgt::PadInput latest_pad_input() {
+armgt::PadInput latest_pad_input(bool second) {
     std::scoped_lock lk{g_pad_mutex};
-    return g_latest_pad;
+    return g_latest_pad[second];
 }
 
 std::optional<armgt::PadMotion> latest_pad_motion() {

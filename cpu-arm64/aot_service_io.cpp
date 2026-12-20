@@ -33,11 +33,13 @@
 #include <unordered_map>
 #include <vector>
 #include <cstdlib>
+#include "aot_local_players.hpp"
+#include "aot_ime.hpp"
 
 namespace armgt::aot {
 
 // Provided by aot_service_graphics.cpp (from armgt-daemon reverse ring).
-armgt::PadInput latest_pad_input();
+armgt::PadInput latest_pad_input(bool second);
 std::optional<armgt::PadMotion> latest_pad_motion();
 // Controller output, applied by armgt-daemon to the host controller.
 void set_pad_vibration(uint8_t large_motor, uint8_t small_motor);
@@ -186,9 +188,21 @@ struct OrbisPadControllerInformation {
 std::atomic<bool> g_pad_init{false};
 std::atomic<int32_t> g_next_pad_handle{1};
 
-static void fill_pad_data(OrbisPadData* out) {
+static bool second_pad(int handle) { return two_players() && handle == 2; }
+static int open_pad(int user) {
+    if (!two_players()) return g_next_pad_handle.fetch_add(1);
+    // Keep handles 1 and 2 stable across close/reopen and system-user requests.
+    if (user == 1 || user == 2) return user;
+    return 2 + g_next_pad_handle.fetch_add(1);
+}
+static void fill_pad_data(OrbisPadData* out, int handle) {
     std::memset(out, 0, sizeof(*out));
-    auto pad = latest_pad_input();
+    const bool independent = handle == 2 && local_pads() == LocalPads::Independent;
+    auto pad = latest_pad_input(independent);
+    if (handle == 1) {
+        lan::tick();
+        if (ime::consume(pad.buttons)) pad = {};
+    }
     out->buttons = pad.buttons;
     // Neutral sticks are 128 when pad hasn't received live input yet.
     const bool has_sticks = (pad.sticks[0] | pad.sticks[1] | pad.sticks[2] | pad.sticks[3]) != 0;
@@ -200,7 +214,7 @@ static void fill_pad_data(OrbisPadData* out) {
     out->r2 = pad.r2;
     out->ow = 1.0f;
     out->ay = 0.96f;
-    if (const auto motion = latest_pad_motion()) {
+    if (const auto motion = independent ? std::nullopt : latest_pad_motion()) {
         out->ox = motion->orientation[0];
         out->oy = motion->orientation[1];
         out->oz = motion->orientation[2];
@@ -231,19 +245,19 @@ ARMGT_SERVICE(scePadOpen) {
     int32_t type = call.i32(1);
     if (user_id < 0) { call.status(int32_t(0x80920001)); return true; }
     if (type == 16 && user_id != 255) { call.status(int32_t(0x80920001)); return true; }
-    call.status(g_next_pad_handle.fetch_add(1));
+    call.status(open_pad(call.i32(0)));
     return true;
 }
 ARMGT_SERVICE(scePadOpenExt) {
-    call.status(g_next_pad_handle.fetch_add(1));
+    call.status(open_pad(call.i32(0)));
     return true;
 }
 ARMGT_SERVICE(scePadClose) { call.result(0); return true; }
-ARMGT_SERVICE(scePadGetHandle) { call.status(1); return true; }
+ARMGT_SERVICE(scePadGetHandle) { call.status(two_players() && call.i32(0) == 2 ? 2 : 1); return true; }
 ARMGT_SERVICE(scePadReadState) {
     auto* data = call.pointer<OrbisPadData>(1);
     if (!data) { call.status(int32_t(0x80920001)); return true; }
-    fill_pad_data(data);
+    fill_pad_data(data, call.i32(0));
     call.result(0);
     return true;
 }
@@ -251,7 +265,7 @@ ARMGT_SERVICE(scePadRead) {
     auto* data = call.pointer<OrbisPadData>(1);
     int32_t num = call.i32(2);
     if (!data || num < 1) { call.status(int32_t(0x80920001)); return true; }
-    fill_pad_data(data);
+    fill_pad_data(data, call.i32(0));
     call.status(1);
     return true;
 }
@@ -300,16 +314,16 @@ struct OrbisPadVibrationParam {
 ARMGT_SERVICE(scePadSetLightBar) {
     const auto* p = call.pointer<OrbisPadLightBarParam>(1);
     if (!p) { call.status(int32_t(0x80920001)); return true; }
-    set_pad_light_bar(std::array<uint8_t, 3>{p->r, p->g, p->b});
+    if (!second_pad(call.i32(0))) set_pad_light_bar(std::array<uint8_t, 3>{p->r, p->g, p->b});
     call.result(0);
     return true;
 }
-ARMGT_SERVICE(scePadResetLightBar) { set_pad_light_bar(std::nullopt); call.result(0); return true; }
-ARMGT_SERVICE(scePadResetOrientation) { reset_pad_orientation(); call.result(0); return true; }
+ARMGT_SERVICE(scePadResetLightBar) { if (!second_pad(call.i32(0))) set_pad_light_bar(std::nullopt); call.result(0); return true; }
+ARMGT_SERVICE(scePadResetOrientation) { if (!second_pad(call.i32(0))) reset_pad_orientation(); call.result(0); return true; }
 ARMGT_SERVICE(scePadSetVibration) {
     const auto* p = call.pointer<OrbisPadVibrationParam>(1);
     if (!p) { call.status(int32_t(0x80920001)); return true; }
-    set_pad_vibration(p->largeMotor, p->smallMotor);
+    if (!second_pad(call.i32(0))) set_pad_vibration(p->largeMotor, p->smallMotor);
     call.result(0);
     return true;
 }
@@ -1202,6 +1216,7 @@ ARMGT_SERVICE(scePthreadEqual) {
 }
 
 const bool registered = [] {
+    ime::install();
     register_services(std::begin(services), std::end(services));
     // BluetoothHid init/callback NIDs observed in GT7 boot
     register_nid_service("tul3-GzejQc", sceBluetoothHidStub);

@@ -1,6 +1,7 @@
 // libSceUserService, libSceAppContentUtil, and libSceRandom.
 
 #include "aot_services.hpp"
+#include "aot_local_players.hpp"
 
 #include <arpa/inet.h>
 
@@ -17,11 +18,11 @@ namespace {
 
 using armgt::aot::ServiceCall;
 
-// One local user, signed in at boot.
+using armgt::aot::two_players;
 constexpr int32_t UserId = 1;
 constexpr int32_t UserServiceInvalidArgument = int32_t(0x80960005);
 constexpr int32_t UserServiceNoEvent = int32_t(0x80960007);
-std::atomic<bool> login_reported{false};
+std::atomic<int32_t> login_reported{0};
 
 ARMGT_SERVICE(sceUserServiceInitialize) { call.result(0); return true; }
 ARMGT_SERVICE(sceUserServiceGetInitialUser) {
@@ -34,44 +35,38 @@ ARMGT_SERVICE(sceUserServiceGetInitialUser) {
     call.result(0);
     return true;
 }
-// The first poll reports the login of the initial user; later polls have no events.
+// Report each configured local user once, even with concurrent pollers.
 ARMGT_SERVICE(sceUserServiceGetEvent) {
     auto* event = call.pointer<int32_t>(0);  // {int32 type (0 = login), int32 user}
     if (!event) {
         call.status(UserServiceInvalidArgument);
         return true;
     }
-    if (login_reported.exchange(true)) {
+    int32_t reported = login_reported.load();
+    const int32_t count = two_players() ? 2 : 1;
+    while (reported < count && !login_reported.compare_exchange_weak(reported, reported + 1)) {}
+    if (reported >= count) {
         call.status(UserServiceNoEvent);
         return true;
     }
     event[0] = 0;
-    event[1] = UserId;
+    event[1] = UserId + reported;
     call.result(0);
     return true;
 }
 
-// A local display name only. The numeric user, save mounts and PSN state never change.
-static const char* local_user_name() {
-    constexpr const char* fallback = "armGT";
-    const char* value = std::getenv("ARMGT_USER_NAME");
-    if (!value || !*value || *value == ' ') return fallback;
-    size_t i = 0;
-    for (; value[i]; ++i) {
-        if (i >= 16 || value[i] < ' ' || value[i] > '~') return fallback;
-    }
-    return value[i - 1] == ' ' ? fallback : value;
-}
+using armgt::aot::local_user_name;
 
 // sceUserServiceGetUserName(user, buffer, size)
 ARMGT_SERVICE(sceUserServiceGetUserName) {
     char* buffer = call.pointer<char>(1);
     uint64_t size = call.arg(2);
-    if (!buffer || call.i32(0) != UserId) {
+    const bool second = two_players() && call.i32(0) == 2;
+    if (!buffer || (!second && call.i32(0) != UserId)) {
         call.status(UserServiceInvalidArgument);
         return true;
     }
-    const char* name = local_user_name();
+    const char* name = local_user_name(second);
     if (size <= std::strlen(name)) {
         call.status(int32_t(0x8096000A));  // ORBIS_USER_SERVICE_ERROR_BUFFER_TOO_SHORT
         return true;
@@ -88,7 +83,7 @@ ARMGT_SERVICE(sceUserServiceGetLoginUserIdList) {
         return true;
     }
     list[0] = UserId;
-    list[1] = -1;
+    list[1] = two_players() ? 2 : -1;
     list[2] = -1;
     list[3] = -1;
     call.result(0);
