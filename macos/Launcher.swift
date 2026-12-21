@@ -179,6 +179,7 @@ struct Launcher: View {
     @AppStorage("autoRuntimeUpdates") var autoRuntimeUpdates = true
     @AppStorage("autoPrepareShaders") var autoPrepare = true
     @State private var confirmPreparation = false
+    @AppStorage("waitForShaders") var waitForShaders = false
     @AppStorage("workers") var workers = 6
     @AppStorage("resolution") var resolution = OutputResolution.hd1080
     @AppStorage("upscaler") var upscaler = Upscaler.off
@@ -238,7 +239,7 @@ struct Launcher: View {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
                 data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, players: players,
-                lan: renderer == .main && players.mode == .solo ? lan : PrivateLAN())
+                lan: renderer == .main && players.mode == .solo ? lan : PrivateLAN(), waitForShaders: waitForShaders)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -655,7 +656,7 @@ struct Launcher: View {
                 HStack { Text("Graphics").font(.headline); Spacer(); Button("Edit") { page = .graphics }.buttonStyle(.borderless) }
                 HStack { Text("Resolution"); Spacer(); Text("\(graphicsOptions.width) × \(graphicsOptions.height)").monospacedDigit() }
                 HStack { Text("Upscaling"); Spacer(); Text(upscaler.label) }
-                HStack { Text("Shader workers"); Spacer(); Text("\(workers) + \(workers)").monospacedDigit() }
+                HStack { Text("Shader workers"); Spacer(); Text(workerLabel(workers)).monospacedDigit() }
                 HStack { Text("Metal HUD"); Spacer(); Toggle("Metal HUD", isOn: $hud).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(busy) }
             }.panel()
             VStack(alignment: .leading, spacing: 9) {
@@ -780,7 +781,7 @@ struct Launcher: View {
                         .disabled(driver != savedDriver)
                 }
             }
-            Text(driver.valid ? "Save to apply on next Play. Turning off Debug Settings hides the menu on supported stages. Existing cars and progress stay in your save." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
+            Text(driver.valid ? "On supported stages, turning this off hides the debug menu and skips the free cars on a new save. Existing cars and progress stay in place." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
                 .font(.callout).foregroundStyle(driver.valid ? Color.secondary : Color.orange)
                 .fixedSize(horizontal: false, vertical: true)
             if renderer == .main {
@@ -901,6 +902,9 @@ struct Launcher: View {
             }
         }.panel()
     }
+    private func workerLabel(_ n: Int) -> String {
+        renderer == .main && waitForShaders ? String(n) : "\(n) + \(n)"
+    }
     @ViewBuilder var graphics: some View {
         heading("Graphics", "Settings apply the next time you press Play.")
         rendererPicker.disabled(busy)
@@ -934,10 +938,16 @@ struct Launcher: View {
         VStack(alignment: .leading, spacing: 16) {
             Toggle("Metal performance HUD", isOn: $hud).toggleStyle(.switch).controlSize(.small)
             Divider()
+            if renderer == .main {
+                Toggle("Wait for shaders", isOn: $waitForShaders).toggleStyle(.switch).controlSize(.small)
+                Text("Reduces flicker from missing effects by waiting for new shaders. First visits to a track or scene can pause for a while.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Prepare shaders from previous sessions…") { page = .storage }.buttonStyle(.borderless)
+            }
             Picker("Shader workers", selection: $workers) {
-                ForEach([2,4,6], id: \.self) { n in Text("\(n) + \(n)").tag(n) }
+                ForEach([2,4,6], id: \.self) { n in Text(workerLabel(n)).tag(n) }
             }.pickerStyle(.segmented)
-            Text("The two pools handle parallel and background compilation. Lower the count if other apps slow down.").font(.callout).foregroundStyle(.secondary)
+            Text(config.synchronousShaders ? "Only the parallel workers run while waiting for shaders." : "The two pools handle parallel and background compilation. Lower the count if other apps slow down.").font(.callout).foregroundStyle(.secondary)
         }.panel().disabled(busy)
         Button("Choose renderer app…") { page = .files }.buttonStyle(.borderless)
     }
@@ -957,7 +967,7 @@ struct Launcher: View {
             }
             Toggle("Prepare automatically after playing with shadGT", isOn: $autoPrepare)
                 .toggleStyle(.switch).controlSize(.small).disabled(busy)
-            Text(renderer == .main ? "Builds missing shaders and pipelines locally with Xcode’s Metal tools. Cancel anytime to play; completed work is kept. New scenes can still compile during play." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.")
+            Text(renderer == .main ? "Builds shaders and pipelines recorded during previous sessions with Xcode’s Metal tools. New effects can still compile during play. Cancelling keeps completed work." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.panel()
         VStack(alignment: .leading, spacing: 12) {
@@ -1369,7 +1379,9 @@ private struct SwitchUser: View {
                 }
                 Toggle("Allow Debug Settings", isOn: $draft.allowDebugSettings)
                     .toggleStyle(.switch).controlSize(.small)
-                Text(draft.valid && !draft.name.isEmpty ? "This user starts with a new save." : "Enter 1–16 printable ASCII characters without outer spaces.")
+                Text(draft.valid && !draft.name.isEmpty
+                     ? (draft.allowDebugSettings ? "This stage may give the new user all cars at startup." : "Start a new save without the free cars on supported stages.")
+                     : "Enter 1–16 printable ASCII characters without outer spaces.")
                     .foregroundStyle(.secondary)
                 HStack {
                     Spacer()

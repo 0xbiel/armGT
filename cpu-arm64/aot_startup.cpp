@@ -1146,6 +1146,18 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
             available = runtime.override_fast_target(base + race::debugAvailable, [](ThreadState* s) {
                 if (!race::returnDebugOff(*s)) available(s);
             });
+            if (race::forcedStarterFleet(base)) {
+                if (!runtime.lookup_fast_target(base + race::starterFleet) ||
+                    !runtime.lookup_fast_target(base + race::afterFleet)) {
+                    std::fprintf(stderr, "[armgt] Cannot disable the starter fleet on this stage.\n");
+                    return 2;
+                }
+                static Runtime::TargetFn fleet;
+                fleet = runtime.override_fast_target(base + race::starterFleet, [](ThreadState* s) {
+                    if (!race::skipStarterFleet(*s, base)) fleet(s);
+                    else std::fprintf(stderr, "[armgt-starter-fleet] Automatic car grant disabled.\n");
+                });
+            }
             std::fprintf(stderr, "[armgt] Debug Settings disabled for this session.\n");
         }
         if ((race::country(false) || race::country(true)) && race::regionsCompatible(base) &&

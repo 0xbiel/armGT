@@ -579,6 +579,15 @@ def address_batches(entries, address):
             yield page[first:first + 256]
 
 
+def build_progress(phase, total, results):
+    """Report completed batches without logging input paths or game data."""
+    print(f"[armGT stage] {phase} (0/{total})", flush=True)
+    for count, result in enumerate(results, 1):
+        if count % 250 == 0 or count == total:
+            print(f"[armGT stage] {phase} ({count}/{total})", flush=True)
+        yield result
+
+
 def cached_object(cache, inputs, emit):
     obj = cache / (hashlib.sha256(inputs).hexdigest() + ".o")
     if obj.is_file():
@@ -640,9 +649,12 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
                     raise ValueError(f"ambiguous export {key}")
     rows, segments, code_objects, targets = {}, [], [], []
     lifted_objects = []
-    # eboot-relative entries Runtime::override_fast_target wraps (aot_startup.cpp PRT fixups):
-    # never chain lifted exits into or out of them.
-    eboot_no_chain = (0x271c3d3, 0x271c3d7, 0x271c3df, 0x271c3e7, 0x271c905)
+    # Keep runtime overrides visible to the dispatcher, even when a caller
+    # and its target are both compiled into the stage.
+    eboot_no_chain = (
+        0x271c3d3, 0x271c3d7, 0x271c3df, 0x271c3e7, 0x271c905,  # PRT fixups
+        0x1f55c0, 0x209d00, 0x2d351e9,  # Debug Settings and the starter fleet
+    )
 
     def no_chain_args(image):
         if image.path.name != "eboot.bin":
@@ -672,6 +684,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         host_exports = {pc: key for key, pc in exports.items()
                         if key[1:] == (("libc", 1), "libc") and key[0] in LIBC_FUNCTIONS}
         guard_acquire = exports.get(("3GPpjQdAMTw", ("libc", 1), "libc"))
+        print("[armGT stage] Discovering entry points", flush=True)
         phase_start = time.monotonic()
         if all_functions and jobs > 1:
             vectors = parallel_targets(images, roots, host_exports, instruction_limit, observed, guard_acquire, jobs)
@@ -735,7 +748,9 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
             batches = list(address_batches(entries, lambda entry: entry))
             reused = 0
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                for batch, (obj, cached, addresses) in zip(batches, pool.map(compile_batch, batches), strict=True):
+                results = build_progress(f"Native objects for module {image.modid}", len(batches),
+                                         pool.map(compile_batch, batches))
+                for batch, (obj, cached, addresses) in zip(batches, results, strict=True):
                     code_objects.append((image.base + batch[0], obj))
                     lifted_objects.append(obj)
                     targets.extend(addresses)
@@ -793,7 +808,8 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         vector_batches = list(address_batches(sorted(vectors.items()), lambda entry: entry[0]))
         reused_vectors = 0
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            for batch, (obj, cached) in zip(vector_batches, pool.map(compile_vectors, vector_batches), strict=True):
+            results = build_progress("Vector objects", len(vector_batches), pool.map(compile_vectors, vector_batches))
+            for batch, (obj, cached) in zip(vector_batches, results, strict=True):
                 code_objects.append((batch[0][0], obj))
                 reused_vectors += cached
         if object_cache is not None and vector_batches:
@@ -808,6 +824,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         # Lifted exits tail-call their constant targets (recompile.cpp ChainExits). Give every
         # referenced target without compiled code a bare `ret`: the exit already stored s->pc,
         # so Runtime::run dispatches it (import, JIT or error) exactly as before.
+        print("[armGT stage] Checking object references", flush=True)
         def chained_refs(obj):
             return [s for s in subprocess.check_output(["/usr/bin/nm", "-uj", obj], text=True).split()
                     if s.startswith("_armgt_guest_")]
@@ -825,6 +842,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         # Assemble it directly so Clang need not parse hundreds of thousands of C++ declarations.
         if not targets:
             raise ValueError("no native entry points were compiled")
+        print("[armGT stage] Assembling dispatch table", flush=True)
         table_source = work / "targets.s"
         table_object = table_source.with_suffix(".o")
         with table_source.open("w") as output:
@@ -873,6 +891,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
                 obj = copy.relative_to(package)
             kept.append(obj)
         (runtime / "objects.txt").write_text("".join(f"{obj}\n" for obj in kept))
+        print("[armGT stage] Linking runtime and executable", flush=True)
         link_runtime(runtime, object_list, package / "armgt-game", jobs)
         os.rename(package, destination)
     print(f"Staged {len(targets)} native entry points in {destination}")

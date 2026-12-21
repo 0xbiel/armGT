@@ -140,6 +140,16 @@ class NativeLaunchTests(unittest.TestCase):
                 self.run_launcher(lambda: None)
             self.assertFalse(self.commands)
             runtime.write_bytes(b"ARMGT_DEBUG_SETTINGS")
+            with self.assertRaisesRegex(RuntimeError, "without free cars"):
+                self.run_launcher(lambda: None)
+            self.assertFalse(self.commands)
+            save = self.root / "save/download0/gt7save.bin"
+            save.parent.mkdir(parents=True, exist_ok=True)
+            save.write_bytes(b"existing")
+            self.assertEqual(self.run_launcher(lambda: None), 0)
+            self.assertEqual(save.read_bytes(), b"existing")
+            save.unlink()
+            runtime.write_bytes(b"ARMGT_DEBUG_SETTINGS\0[armgt-starter-fleet]")
             self.assertEqual(self.run_launcher(lambda: None), 0)
             self.assertEqual(self.environments[1]["ARMGT_DEBUG_SETTINGS"], "0")
         runtime.write_bytes(b"old")

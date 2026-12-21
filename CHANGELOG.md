@@ -1,5 +1,11 @@
 # armGT releases
 
+## 0.3.11 · December 21, 2026
+
+- New profiles with **Allow Debug Settings** off skip the automatic starter fleet on supported GT7 1.71 stages. Existing saves keep their cars and credits.
+- Try **Graphics → Wait for shaders** in shadGT if new effects flicker. Waiting can pause the game while new shaders compile. Background compilation remains the default.
+- Native stage preparation reports build phases and progress, and warns about incomplete destinations. The XProtect report is still under investigation.
+
 ## 0.3.10 · December 21, 2026
 
 - Fixed a shadGT compute queue stall that could leave a black screen after a race. The renderer now handles inactive output buffers consistently with the shader compiler.

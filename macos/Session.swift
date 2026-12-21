@@ -295,6 +295,8 @@ struct Session {
     var updateRuntime = false
     var players = LocalPlayers()
     var lan = PrivateLAN()
+    var waitForShaders = false
+    var synchronousShaders: Bool { renderer == .main && waitForShaders }
     var playerData: URL { LocalPlayers.folder(players.primary, in: data) }
     static let fm = FileManager.default
 
@@ -418,7 +420,7 @@ struct Session {
         var args = ["--stage", stage, "--app0", game, daemon.hasSuffix(".app") ? "--daemon-app" : "--daemon-bin", daemon,
                     "--guest-data", playerData.appendingPathComponent("saves").path,
                     "--daemon-log", data.appendingPathComponent("renderer.log").path,
-                    "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
+                    synchronousShaders ? "--no-async-shaders" : "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
         if renderer == .main { args += ["--user-dir", data.appendingPathComponent("shaders").path] }
         else { args += ["--no-shader-cache"] }
         if updateRuntime { args.append("--update-runtime") }
@@ -454,18 +456,22 @@ struct Session {
             if lan.host { env["ARMGT_LAN_HOST"] = "1" }
         }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)
-        env["ARMGT_METAL_ASYNC_SHADER_THREADS"] = String(workers)
-        env["ARMGT_ASYNC_COMPILE_QOS"] = "utility"
+        if !synchronousShaders {
+            env["ARMGT_METAL_ASYNC_SHADER_THREADS"] = String(workers)
+            env["ARMGT_ASYNC_COMPILE_QOS"] = "utility"
+        }
         if renderer == .main {
             // Record only pipelines actually drawn. Reuse prepared blocks on workers;
             // keep normal driver archives for compute, tessellation and new recipes.
             env["ARMGT_LEARN_PIPELINES"] = "1"
             env["ARMGT_LIVE_CATALOG_ARCHIVE"] = "1"
             env["ARMGT_ARCHIVE_BUDGETED"] = "1"
-            env["ARMGT_RASTER_DEMAND_COMPILE"] = "1"
-            env["ARMGT_RASTER_SHORT_JOBS"] = "3"
-            env["ARMGT_ASYNC_VISIBLE_PRIORITY"] = "1"
-            env["ARMGT_ASYNC_READER_QOS"] = "default"
+            if !synchronousShaders {
+                env["ARMGT_RASTER_DEMAND_COMPILE"] = "1"
+                env["ARMGT_RASTER_SHORT_JOBS"] = "3"
+                env["ARMGT_ASYNC_VISIBLE_PRIORITY"] = "1"
+                env["ARMGT_ASYNC_READER_QOS"] = "default"
+            }
         }
         env["TMPDIR"] = data.appendingPathComponent("tmp").path
         // Keep newly compiled code out of the original stage. Separate builds by file identity.

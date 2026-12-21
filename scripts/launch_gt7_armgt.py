@@ -755,6 +755,11 @@ def main() -> int:
                 runtime = (binary.parent / "runtime/libarmgt_runtime.dylib").read_bytes()
                 if debug_off and b"ARMGT_DEBUG_SETTINGS" not in runtime:
                     raise RuntimeError("Disabling Debug Settings requires a newer runtime. Enable Update runtime on Play and check session.log.")
+                # The first toggle only hid the menu. Don't let an older runtime
+                # fill a fresh garage before the user can update it.
+                if (debug_off and b"[armgt-starter-fleet]" not in runtime
+                        and not (args.guest_data / "download0/gt7save.bin").is_file()):
+                    raise RuntimeError("Starting without free cars requires a newer runtime. Enable Update runtime on Play and check session.log.")
                 if two_players and b"ARMGT_LOCAL_PADS" not in runtime:
                     raise RuntimeError("Two players require a newer runtime. Check the runtime update in session.log.")
             args.guest_data.mkdir(mode=0o700, parents=True, exist_ok=True)

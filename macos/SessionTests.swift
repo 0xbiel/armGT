@@ -440,7 +440,21 @@ struct SessionTests {
             precondition(!updating.arguments.contains("--update-runtime"))
             updating.updateRuntime = true
             precondition(updating.arguments.contains("--update-runtime"))
+            var strict = config
+            strict.waitForShaders = true
+            precondition(strict.arguments.contains("--no-async-shaders") == (mode == .main))
+            precondition(strict.arguments.contains("--async-shaders") == (mode == .direct))
+            precondition(strict.environment["ARMGT_METAL_COMPILE_THREADS"] == "6")
+            if mode == .main {
+                for key in ["ARMGT_METAL_ASYNC_SHADER_THREADS", "ARMGT_ASYNC_VISIBLE_PRIORITY",
+                            "ARMGT_ASYNC_COMPILE_QOS", "ARMGT_RASTER_DEMAND_COMPILE"] {
+                    precondition(strict.environment[key] == nil)
+                }
+                precondition(strict.environment["ARMGT_LEARN_PIPELINES"] == "1")
+                precondition(strict.arguments.contains("--user-dir"))
+            }
             let values = config.arguments
+            precondition(values.contains("--async-shaders") && !values.contains("--no-async-shaders"))
             for flag in ["--stage-cache-mib", "--min-free-space-mib", "--memory-limit-mib", "--memory-limit-only"] {
                 precondition(!values.contains(flag))
             }

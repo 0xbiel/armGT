@@ -9,7 +9,13 @@ fail() { echo "$*" >&2; exit 1; }
 elf=$1
 stage=${2:-"$PWD/local/native-cpu-tools/aot-stage"}
 [[ $elf == /* && $stage == /* ]] || fail 'Use full paths, not relative paths.'
-[[ ! -e $stage && ! -L $stage ]] || fail "Stage already exists: $stage. Select it in armGT or supply a fresh destination."
+if [[ -e $stage || -L $stage ]]; then
+  if [[ -d $stage && -f $stage/armgt-game && -x $stage/armgt-game &&
+        -s $stage/runtime/libarmgt_runtime.dylib && -s $stage/image-1-0.bin ]]; then
+    fail "Stage already exists at $stage. Check that it matches your game before selecting it."
+  fi
+  fail "Destination exists without a complete stage at $stage. Its contents were left untouched."
+fi
 [[ -f $elf/eboot.bin && -d $elf/sce_module ]] || fail 'Select an ELF folder with eboot.bin and sce_module/, not a package or a firmware folder.'
 python3 - "$elf" <<'PY'
 import sys
@@ -80,6 +86,8 @@ for f in NotoSans-Regular.ttf NotoSansArabic-Regular.ttf NotoSansCJK-Regular.ttc
   "$base/font-embed" -nostatic "$ARMGT_SHADGT_DIR/src/imgui/renderer/fonts/$f" "imgui_font_${name%.*}" > "$fonts/$name.g.cpp.tmp"
   mv "$fonts/$name.g.cpp.tmp" "$fonts/$name.g.cpp"
 done
+printf '[armGT stage] macOS %s (%s), LLVM %s, %s workers, %s UTC\n' \
+  "$(sw_vers -productVersion)" "$(sw_vers -buildVersion)" "$llvm" "$jobs" "$(date -u '+%Y-%m-%d %H:%M:%S')"
 "$base/venv/bin/python" -u cpu-arm64/stage_aot.py "$elf" "$stage" \
   --compiler "$PWD/local/native-cpu-build/cpu-arm64/armgt-recompile" --all-functions --jobs "$jobs" \
   --entry eboot.bin+0x33499a0

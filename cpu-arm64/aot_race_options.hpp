@@ -21,6 +21,27 @@ inline bool forcedDebugSettings(Address base) {
         "\xc6\x07\x01\xc3\x90\x50\x48\x89\xfb\x48\x8b\x3e\xe8\xaf\x48\x55\x03\x88\x03");
 }
 
+// On this offline stage a separate one-time helper fills the garage on a
+// new save. Its caller then saves the profile. Leave that write, the saved
+// inventory loader and all ordinary rewards and purchases alone.
+constexpr Address starterFleet = 0x2d351e9, afterFleet = 0x2d35a56;
+inline bool forcedStarterFleet(Address base) {
+    return matches(base + starterFleet,
+        "\x48\x8d\x05\x20\x7a\x09\x04\x80\x38\x00\x74\x01\xc3\x41\x54\x41\x55\x48\x83\xec\x08") &&
+           matches(base + 0x2d354b2,
+        "\xbe\x3f\x02\x00\x00\xbf\x8d\x00\x00\x00\xe8\x0f\xfa\xff\xff\x48\x83\xc4\x08\x41\x5d\x41\x5c\xc3") &&
+           matches(base + afterFleet - 8,
+        "\xc6\x00\x01\xe8\x93\xf7\xff\xff\xe8\x75\xfa\xff\xff");
+}
+
+inline bool skipStarterFleet(ThreadState& s, Address base) {
+    auto* ret = reinterpret_cast<const Address*>(s.gpr[SP]);
+    if (!accessible(ret, sizeof(*ret), VM_PROT_READ) || *ret != base + afterFleet) return false;
+    s.pc = *ret;
+    s.gpr[SP] += sizeof(Address);
+    return true;
+}
+
 inline bool returnDebugOff(ThreadState& s) {
     auto* out = reinterpret_cast<uint8_t*>(s.gpr[DI]);
     auto* ret = reinterpret_cast<const Address*>(s.gpr[SP]);
