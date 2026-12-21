@@ -99,18 +99,23 @@ The helper downloads pinned CPU dependencies, builds the compiler and stages the
 
 ## Local accounts and split screen
 
-Click the current user in the sidebar to **Switch User**. Choose a profile or **New User**. Use the arrow keys or a controller’s D-pad to move, Return or Cross to select, and Escape or Circle to cancel. **Play** starts the selected user directly.
+Click your name in the sidebar. Choose **Switch user** beside **P1**, then select a profile or **New User**. Use the arrow keys or a controller’s D-pad to move, Return or Cross to select, and Escape or Circle to cancel. **Play** starts the selected user directly.
 
-Edit the username, photo and flag under **Overview → Local accounts**, then choose **Save**. Names can use up to 16 printable ASCII characters. GT7 1.71 uses your flag for your driver in local World Circuits races. The country next to a circuit identifies the track. The runtime also supplies your local username when the game requests it. These are offline profiles.
+Edit the username, photo and flag under **Overview → Local accounts**, then choose **Save**. Names can use up to 16 printable ASCII characters. The picker lists the 78 countries and regions supported by GT7 1.71 in local World Circuits races. Older unsupported flags appear as **No flag**. The country next to a circuit identifies the track. The runtime also supplies your local username when the game requests it. These are offline profiles.
 
 **Original** keeps the existing `saves/` folder. New accounts start with empty saves under `players/<UUID>/saves/` in the selected renderer’s data folder. Renaming a player keeps their save. Back up the entire renderer data folder to keep all profiles, including `players.json` and `driver.json`.
 
-For experimental local multiplayer, choose shadGT and enable **Update runtime on Play** with a compatible build. Pick a second account or Guest and choose a control mode before starting the game.
+In armGT 0.3.10 and later, **Allow Debug Settings** is off for new users. Existing profiles keep their previous behavior. To change it, go to **Overview → Local accounts**, change the switch, choose **Save**, then launch with **Update runtime on Play** enabled. On supported GT7 1.71 stages this hides the Debug Settings tab in Options. Allowing it again uses the stage’s own behavior. Cars, credits and progress already saved stay in place.
 
-- **Separate controls** assigns the first controller to P1. P2 uses a second controller or the keyboard. Motion and feedback are available on P1 only.
-- **Mirror P1** sends the same input to both players. Both cars steer together.
+To delete a local profile, stop the game and shader preparation. Right-click a user in **Switch User** or select **Delete Profile…** under **Local accounts**. Confirm **Move to Trash** to remove the profile and all its saves. Deleting the active profile switches back to **Original**, which cannot be deleted.
 
-With multiple compatible controllers, the switcher and shadGT renderer assign light bars in input order (blue, red, green, pink). Only two players can supply game input. A single controller keeps the game’s lighting.
+For experimental local multiplayer in armGT 0.3.10 or later, choose **shadGT** and enable **Update runtime on Play**. Connect your controllers to macOS, click your name in the sidebar and choose **Add controller** beside **P2**. Select the input first, then choose a second profile, **Guest** or **New User**.
+
+- Pick either controller for P2. P1 uses the other controller and can also use the Mac keyboard.
+- Pick **Mac keyboard** for P2 to give P1 the first controller. **Mirror P1** lets one input drive both cars.
+- **Change → Remove P2** returns to solo play and keeps both profiles. Older **Separate controls** configurations still send the keyboard and second controller to P2.
+
+Use Up and Down to change controls and Left and Right to select a profile. Compatible light bars show blue for P1 and red for P2 when both pads are assigned. Identical models use macOS connection order. Motion and feedback are available on P1 only.
 
 Choose split screen in the game if available. Only P1’s save is mounted. Switch the primary account before launch to play another career.
 

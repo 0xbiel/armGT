@@ -1132,6 +1132,22 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
         namespace race = armgt::aot::race_options;
         static const Address base = desc->executable_base;
         static Runtime::TargetFn regions, option;
+        const auto* debug = std::getenv("ARMGT_DEBUG_SETTINGS");
+        if (debug && !std::strcmp(debug, "0") && race::forcedDebugSettings(base)) {
+            if (!runtime.lookup_fast_target(base + race::debugEnabled) ||
+                !runtime.lookup_fast_target(base + race::debugAvailable)) {
+                std::fprintf(stderr, "[armgt] Cannot disable Debug Settings on this stage.\n");
+                return 2;
+            }
+            static Runtime::TargetFn enabled, available;
+            enabled = runtime.override_fast_target(base + race::debugEnabled, [](ThreadState* s) {
+                if (!race::returnDebugOff(*s)) enabled(s);
+            });
+            available = runtime.override_fast_target(base + race::debugAvailable, [](ThreadState* s) {
+                if (!race::returnDebugOff(*s)) available(s);
+            });
+            std::fprintf(stderr, "[armgt] Debug Settings disabled for this session.\n");
+        }
         if ((race::country(false) || race::country(true)) && race::regionsCompatible(base) &&
             runtime.lookup_fast_target(base + race::localRegions)) {
             regions = runtime.override_fast_target(base + race::localRegions, [](ThreadState* s) {

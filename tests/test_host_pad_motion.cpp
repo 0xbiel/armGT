@@ -1,4 +1,5 @@
 #include "armgt/host_pad_motion.hpp"
+#include "armgt/host_pad_slots.hpp"
 #include "armgt/protocol.hpp"
 #include "armgt/shm_ring.hpp"
 #include "test_check.hpp"
@@ -10,6 +11,25 @@
 namespace {
 
 bool Near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+
+void CheckSlots() {
+    armgt::HostPadSlots<int> pads;
+    const auto model = [](int id) -> std::string_view { return id == 1 ? "DS4" : "DualSense"; };
+    pads.Update({1}, false, "DualSense", model);
+    ARMGT_CHECK(!pads.players[0] && pads.players[1] == 1);
+    pads.Update({1, 2}, false, "DualSense", model);
+    ARMGT_CHECK(pads.players[0] == 2 && pads.players[1] == 1);
+    pads.Update({1}, false, "", model);
+    ARMGT_CHECK(!pads.players[0] && pads.players[1] == 1);
+    pads.Update({1, 3}, false, "", model);
+    ARMGT_CHECK(pads.players[0] == 3 && pads.players[1] == 1);
+    pads.Update({}, false, "", model);
+    pads.Update({2}, true, "", model);
+    ARMGT_CHECK(!pads.players[0] && pads.players[1] == 2);
+    pads.Update({2, 3}, true, "", model);
+    pads.Update({3, 2}, true, "", model);
+    ARMGT_CHECK(pads.players[0] == 3 && pads.players[1] == 2);
+}
 
 void CheckAxes() {
     using armgt::Ps4Acceleration;
@@ -150,6 +170,7 @@ void CheckSharedWords() {
 } // namespace
 
 int main() {
+    CheckSlots();
     CheckAxes();
     CheckOrientation();
     CheckTiltCorrection();

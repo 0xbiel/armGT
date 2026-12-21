@@ -1,5 +1,14 @@
 # armGT releases
 
+## 0.3.10 · December 21, 2026
+
+- Fixed a shadGT compute queue stall that could leave a black screen after a race. The renderer now handles inactive output buffers consistently with the shader compiler.
+- Choose **Add controller** in the sidebar to assign a second player a controller or the Mac keyboard. You can also mirror P1. Only P1’s save is loaded.
+- The flag picker lists the 78 countries and regions supported by GT7 1.71. Older unsupported flags appear as **No flag**.
+
+- Local profiles can be moved to Trash with their saves. The original profile is protected.
+- New profiles default to hiding Debug Settings on supported GT7 1.71 stages. Existing profiles keep their current behavior.
+
 ## 0.3.9 · December 21, 2026
 
 - **Experimental LAN Battle** lets players test GT7’s room discovery and entry with a private relay. It’s off by default. [Setup and known limitations](server/LAN.md)

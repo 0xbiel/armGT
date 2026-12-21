@@ -78,10 +78,22 @@ struct DriverProfile: Codable, Equatable {
     var name = ""
     var country = ""
     var photo: Data?
+    // Older profiles inherit the stage's behavior until the user opts out.
+    var debugSettings: Bool?
+    var allowDebugSettings: Bool {
+        get { debugSettings ?? true }
+        set { debugSettings = newValue }
+    }
 
-    static let regions = Locale.Region.isoRegions.map(\.identifier).filter {
-        $0.utf8.count == 2 && $0.utf8.allSatisfy { (65...90).contains($0) }
-    }.sorted { title($0).localizedStandardCompare(title($1)) == .orderedAscending }
+    // GT7 1.71's race flag table, excluding the special PD, SP and UN entries.
+    // The full macOS region list includes flags the game replaces with UN.
+    static let regions = """
+        AE AR AT AU BE BG BH BO BR BY CA CH CL CN CO CR CY CZ DE DK
+        EC ES FI FR GB GE GR GT HK HN HR HU ID IE IL IN IS IT JP KR
+        KW LB LT LU LV MC MK MT MX MY NI NL NO NZ OM PA PE PH PL PT
+        PY QA RO RU SA SE SG SI SK SV TH TR TW UA US UY VN ZA
+        """.split(whereSeparator: \.isWhitespace).map(String.init)
+        .sorted { title($0).localizedStandardCompare(title($1)) == .orderedAscending }
 
     static func title(_ code: String) -> String {
         Locale.current.localizedString(forRegionCode: code) ?? code
@@ -102,7 +114,12 @@ struct DriverProfile: Codable, Equatable {
     static func read(from data: URL) throws -> Self {
         let file = data.appendingPathComponent("driver.json")
         guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
-        let profile = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        var profile = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        // Keep old profiles playable without rewriting their sidecar on load.
+        if !profile.country.isEmpty, !regions.contains(profile.country),
+           Locale.Region.isoRegions.contains(where: { $0.identifier == profile.country }) {
+            profile.country = ""
+        }
         guard profile.valid else { throw LaunchError("Invalid local driver profile.") }
         return profile
     }
@@ -115,13 +132,14 @@ struct DriverProfile: Codable, Equatable {
 }
 
 struct LocalPlayers: Codable, Equatable {
-    enum Mode: String, Codable, CaseIterable {
-        case solo, independent, mirror
-        var label: String {
+    enum Mode: String, Codable {
+        // "independent" preserves the original keyboard + second pad layout.
+        case solo, independent, controller, swapped, keyboard, mirror
+
+        var inputArgument: String? {
             switch self {
-            case .solo: "Solo"
-            case .independent: "Separate controls"
-            case .mirror: "Mirror P1"
+            case .controller, .swapped, .keyboard: rawValue
+            default: nil
             }
         }
     }
@@ -134,7 +152,19 @@ struct LocalPlayers: Codable, Equatable {
     var accounts: [UUID] = []
     var primary: UUID?
     var secondary: Partner = .guest
-    var mode: Mode = .solo
+    // Keep the 0.3.9 mode field readable by older launchers.
+    private enum CodingKeys: String, CodingKey {
+        case accounts, primary, secondary, savedMode = "mode", secondInput
+    }
+    private var savedMode: Mode = .solo
+    private var secondInput: Mode?
+    var mode: Mode {
+        get { savedMode == .independent ? secondInput ?? .independent : savedMode }
+        set {
+            secondInput = newValue.inputArgument == nil ? nil : newValue
+            savedMode = secondInput == nil ? newValue : .independent
+        }
+    }
 
     static func folder(_ id: UUID?, in root: URL) -> URL {
         guard let id else { return root }
@@ -151,7 +181,8 @@ struct LocalPlayers: Codable, Equatable {
     }
 
     func profiles(in root: URL) throws -> [UUID?: DriverProfile] {
-        guard Set(accounts).count == accounts.count,
+        guard secondInput == nil || (savedMode == .independent && secondInput?.inputArgument != nil),
+              Set(accounts).count == accounts.count,
               primary.map(accounts.contains) ?? true, secondary != Partner(primary),
               secondary == .guest || secondary == .original || accounts.contains(where: { secondary == .account($0) }) else { throw LaunchError("Invalid local player selection.") }
         var result: [UUID?: DriverProfile] = [:]
@@ -183,12 +214,50 @@ struct LocalPlayers: Codable, Equatable {
         primary = id
     }
 
-    mutating func add(in root: URL, profile: DriverProfile? = nil) throws {
+    mutating func setPartner(_ partner: Partner, mode: Mode) throws {
+        guard mode == .solo || partner != Partner(primary) else {
+            throw LaunchError("Choose a different user for Player 2.")
+        }
+        secondary = mode == .solo ? .guest : partner
+        self.mode = mode
+    }
+
+    mutating func add(in root: URL, profile: DriverProfile? = nil, forPartner: Mode? = nil) throws {
         let id = UUID()
         try Self.checkPath(id, in: root)
-        try (profile ?? DriverProfile(name: "Player \(accounts.count + 2)")).save(to: Self.folder(id, in: root))
+        var newProfile = profile ?? DriverProfile(name: "Player \(accounts.count + 2)")
+        if newProfile.debugSettings == nil { newProfile.debugSettings = false }
+        try newProfile.save(to: Self.folder(id, in: root))
         accounts.append(id)
-        primary = id
+        if let forPartner { try setPartner(.account(id), mode: forPartner) }
+        else { primary = id }
+    }
+
+    // A UUID is required so the original profile can never be removed.
+    mutating func delete(_ id: UUID, expected: DriverProfile, in root: URL,
+                         trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) throws {
+        let lock = try Session.lockSession()
+        defer { try? lock.close() }
+        guard accounts.contains(id), try Self.read(from: root) == self,
+              try profiles(in: root)[id] == expected else {
+            throw LaunchError("Account data changed. Reopen the launcher before deleting this profile.")
+        }
+        var next = self
+        next.accounts.removeAll { $0 == id }
+        if next.primary == id { next.primary = nil }
+        if next.secondary == .account(id) || next.secondary == Partner(next.primary) {
+            next.secondary = .guest
+        }
+        // Commit the new list before moving anything. A failed write must
+        // never leave the active profile pointing to missing saves.
+        try next.save(to: root)
+        do {
+            try trash(Self.folder(id, in: root))
+        } catch {
+            try save(to: root)
+            throw error
+        }
+        self = next
     }
 }
 
@@ -228,6 +297,19 @@ struct Session {
     var lan = PrivateLAN()
     var playerData: URL { LocalPlayers.folder(players.primary, in: data) }
     static let fm = FileManager.default
+
+    static func lockSession() throws -> FileHandle {
+        // Same lock as the Python launcher, including sessions started from Terminal.
+        let locks = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/armGT")
+        try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
+        let fd = open(locks.appendingPathComponent("launch.lock").path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw LaunchError("Couldn’t open the session lock.") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw LaunchError("Another session or shader preparation is running.")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
 
     static func folder(_ path: String) -> Bool {
         var dir: ObjCBool = false
@@ -310,6 +392,9 @@ struct Session {
             guard bytes.range(of: Data("ARMGT_LOCAL_PADS".utf8)) != nil else {
                 throw LaunchError("Choose the bundled shadGT renderer for two players.")
             }
+            if players.mode.inputArgument != nil && bytes.range(of: Data("ARMGT_P2_INPUT".utf8)) == nil {
+                throw LaunchError("Use the updated bundled shadGT renderer for controller assignments.")
+            }
             if !updateRuntime {
                 let runtime = try Data(contentsOf: URL(fileURLWithPath: stage + "/runtime/libarmgt_runtime.dylib"), options: .mappedIfSafe)
                 guard runtime.range(of: Data("ARMGT_LOCAL_PADS".utf8)) != nil else {
@@ -346,11 +431,13 @@ struct Session {
     var environment: [String: String] {
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ARMGT_") && !$0.key.hasPrefix("PYTHON") }
         if let profile = try? DriverProfile.read(from: playerData) {
+            if !profile.allowDebugSettings { env["ARMGT_DEBUG_SETTINGS"] = "0" }
             if !profile.name.isEmpty { env["ARMGT_USER_NAME"] = profile.name }
             if !profile.country.isEmpty { env["ARMGT_USER_COUNTRY"] = profile.country }
         }
         if renderer == .main && players.mode != .solo {
-            env["ARMGT_LOCAL_PADS"] = players.mode.rawValue
+            env["ARMGT_LOCAL_PADS"] = players.mode == .mirror ? "mirror" : "independent"
+            env["ARMGT_P2_INPUT"] = players.mode.inputArgument
             if players.secondary != .guest {
                 let folder: URL
                 if case .account(let id) = players.secondary { folder = LocalPlayers.folder(id, in: data) }

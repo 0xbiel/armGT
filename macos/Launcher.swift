@@ -49,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             try config.checkRenderer()
             let cache = ShaderCache(root: config.data.deletingLastPathComponent())
             guard Session.folder(cache.directory.path) else { throw LaunchError("Play with shadGT first to record shaders.") }
-            let lock = try cache.lockSession()
+            let lock = try Session.lockSession()
             let proc = Process(), pipe = Pipe()
             proc.executableURL = URL(fileURLWithPath: config.daemonBinary)
             proc.arguments = ["--prepare-shaders", "--user-dir", cache.directory.path]
@@ -123,7 +123,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: python)
             proc.arguments = ["-E", "-s", "-B", "-u", script.path] + config.arguments
-            proc.environment = config.environment
+            var environment = config.environment
+            if config.players.mode == .controller || config.players.mode == .swapped {
+                let pads = GCController.controllers().filter { $0.extendedGamepad != nil }
+                if pads.count >= 2 && pads[0].productCategory != pads[1].productCategory {
+                    environment["ARMGT_P1_MODEL"] = pads[config.players.mode == .swapped ? 1 : 0].productCategory
+                }
+            }
+            proc.environment = environment
             proc.currentDirectoryURL = config.data
             proc.standardOutput = output
             proc.standardError = output
@@ -166,6 +173,7 @@ struct Launcher: View {
     @State private var lastSave: Date?
     @State private var driverFolder: URL?
     @State private var savedDriver = DriverProfile()
+    @State private var deletingProfile: UUID?
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
     @AppStorage("autoRuntimeUpdates") var autoRuntimeUpdates = true
@@ -525,6 +533,45 @@ struct Launcher: View {
         .sheet(isPresented: $showGuide) { guide }
     }
 
+    private var switchUserButton: some View {
+        Button { showUsers() } label: {
+            HStack(spacing: 9) {
+                portrait
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(labels[players.primary] ?? "armGT").fontWeight(.medium).lineLimit(1)
+                    Text(renderer == .main && players.mode != .solo ? "Split screen" : "Switch User").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+            }.padding(7).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+        }.buttonStyle(.plain).disabled(busy || driverFolder != config.data)
+            .popover(isPresented: $switching, arrowEdge: .trailing) {
+                SwitchUser(players: players, profiles: profiles, multiplayer: renderer == .main, cancel: { switching = false }, remove: { id in
+                    switching = false
+                    deletingProfile = id
+                }) { user, profile, mode in
+                    switching = false
+                    guard !busy else { return }
+                    changePlayers { next in
+                        if let profile { try next.add(in: config.data, profile: profile, forPartner: mode) }
+                        else if let mode { try next.setPartner(user, mode: mode) }
+                        else if case .account(let id) = user { next.select(id) }
+                        else if user == .original { next.select(nil) }
+                    }
+                }
+            }
+        .alert("Delete “\(deletingProfile.flatMap { labels[$0] } ?? "armGT")”?", isPresented: Binding(
+            get: { deletingProfile != nil }, set: { if !$0 { deletingProfile = nil } }
+        ), presenting: deletingProfile) { id in
+            Button("Cancel", role: .cancel) {}
+            Button("Move to Trash", role: .destructive) { deleteProfile(id) }
+        } message: { id in
+            Text(id == players.primary
+                 ? "This moves the profile, photo and all its saves to Trash and switches back to the original profile."
+                 : "This moves the profile, photo and all its saves to Trash.")
+        }
+    }
+
     var sidebar: some View {
         VStack(alignment: .leading, spacing: 5) {
             Canvas { context, size in
@@ -538,27 +585,7 @@ struct Launcher: View {
             .frame(width: 89, height: 46)
             .accessibilityLabel("armGT")
             .padding(.top, 40).padding(.bottom, 10).padding(.leading, 11)
-            Button { showUsers() } label: {
-                HStack(spacing: 9) {
-                    portrait
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(labels[players.primary] ?? "armGT").fontWeight(.medium).lineLimit(1)
-                        Text("Switch User").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
-                }.padding(7).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-            }.buttonStyle(.plain).disabled(busy || driverFolder != config.data)
-                .popover(isPresented: $switching, arrowEdge: .trailing) {
-                    SwitchUser(players: players, profiles: profiles, cancel: { switching = false }) { id, profile in
-                        switching = false
-                        guard !busy else { return }
-                        changePlayers { next in
-                            if let profile { try next.add(in: config.data, profile: profile) }
-                            else { next.select(id) }
-                        }
-                    }
-                }
+            switchUserButton
             ForEach(Page.allCases, id: \.self) { item in
                 if item == .overview || item == .graphics {
                     Text(item == .overview ? "WORKSPACE" : "SETTINGS").tracking(1).font(.system(size: 10, weight: .medium))
@@ -668,6 +695,18 @@ struct Launcher: View {
         switching = true
     }
 
+    private func deleteProfile(_ id: UUID) {
+        guard !busy, driverFolder == config.data, driver == savedDriver, let profile = profiles[id] else { return }
+        do {
+            let wasPrimary = players.primary == id
+            var next = players
+            try next.delete(id, expected: profile, in: config.data)
+            try loadPlayers(next)
+            app.notice = wasPrimary ? "Profile and saves moved to Trash. Switched to the original profile."
+                                    : "Profile and saves moved to Trash."
+        } catch { app.notice = error.localizedDescription }
+    }
+
     private func choosePhoto() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .jpeg, .heic]
@@ -695,32 +734,6 @@ struct Launcher: View {
             Button("Choose photo…") { choosePhoto() }
             if driver.photo != nil { Button("Remove") { driver.photo = nil } }
         }
-    }
-
-    private var localControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Picker("Controls", selection: Binding(get: { players.mode }, set: { mode in
-                changePlayers { $0.mode = mode }
-            })) {
-                ForEach(LocalPlayers.Mode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
-            }.pickerStyle(.segmented)
-            if players.mode != .solo {
-                Picker("Player 2", selection: Binding(get: { players.secondary }, set: { id in
-                    changePlayers { $0.secondary = id }
-                })) {
-                    Text("Guest").tag(LocalPlayers.Partner.guest)
-                    if players.primary != nil {
-                        Text((labels[nil] ?? "armGT") + " · Original").tag(LocalPlayers.Partner.original)
-                    }
-                    ForEach(players.accounts.filter { $0 != players.primary }, id: \.self) { id in
-                        Text(labels[id] ?? "Player").tag(LocalPlayers.Partner.account(id))
-                    }
-                }
-                Text(players.mode == .mirror ? "One controller or keyboard drives both players together." :
-                     "P1 uses the first controller. P2 uses a second controller or the keyboard.")
-                Text("Only P1’s save is loaded. Select split screen in the game.")
-            }
-        }.font(.callout).disabled(driver != savedDriver)
     }
 
     private var driverPanel: some View {
@@ -753,16 +766,26 @@ struct Launcher: View {
                         try LocalPlayers.checkPath(players.primary, in: config.data)
                         try driver.save(to: config.playerData)
                         try loadPlayers(players)
-                        app.notice = "Driver saved. The local username applies on next Play."
+                        app.notice = "Profile saved. Changes apply on next Play."
                     } catch { app.notice = error.localizedDescription }
                 }.disabled(!driver.valid || driver == savedDriver)
                 if driver != savedDriver { Button("Undo") { driver = savedDriver } }
             }
-            Text(driver.valid ? "Each account has separate saves. Names and World Circuits flags apply on Play." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
+            HStack {
+                Toggle("Allow Debug Settings", isOn: $driver.allowDebugSettings)
+                    .toggleStyle(.switch).controlSize(.small)
+                Spacer()
+                if let id = players.primary {
+                    Button("Delete Profile…", role: .destructive) { deletingProfile = id }
+                        .disabled(driver != savedDriver)
+                }
+            }
+            Text(driver.valid ? "Save to apply on next Play. Turning off Debug Settings hides the menu on supported stages. Existing cars and progress stay in your save." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
                 .font(.callout).foregroundStyle(driver.valid ? Color.secondary : Color.orange)
                 .fixedSize(horizontal: false, vertical: true)
             if renderer == .main {
-                localControls
+                Button("Players and controllers", systemImage: "gamecontroller", action: showUsers)
+                    .buttonStyle(.borderless).disabled(driver != savedDriver)
                 if players.mode == .solo {
                     DisclosureGroup("Private LAN Battle · Experimental") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1042,54 +1065,134 @@ private struct DriverPortrait: View {
 }
 
 private struct SwitchUser: View {
+    typealias Partner = LocalPlayers.Partner
+    typealias Mode = LocalPlayers.Mode
     let players: LocalPlayers
     let profiles: [UUID?: DriverProfile]
+    let multiplayer: Bool
     let cancel: () -> Void
-    let select: (UUID?, DriverProfile?) -> Void
+    let remove: (UUID) -> Void
+    let select: (Partner, DriverProfile?, Mode?) -> Void
+
+    private enum Page { case seats, primary, partner }
+    @State private var page: Page = .seats
     @State private var cursor = 0
+    @State private var mode: Mode = .controller
     @State private var creating = false
     @State private var draft = DriverProfile()
     @State private var previous: Int?
+    @State private var pads: [GCController] = []
+    @State private var lit: [GCController] = []
+    @State private var originals: [GCColor?] = []
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    private var ids: [UUID?] { [nil] + players.accounts.map(Optional.some) }
-    private func move(_ step: Int) { cursor = min(ids.count, max(0, cursor + step)) }
+    private var paired: Bool { multiplayer && players.mode != .solo }
+    private var primary: Partner { Partner(players.primary) }
+    private var choices: [Partner] {
+        let users: [Partner] = [.original] + players.accounts.map(Partner.account)
+        return page == .partner ? [.guest] + users.filter { $0 != primary } : users
+    }
+    private var devices: [Mode] {
+        var modes: [Mode] = [.controller, .swapped, .keyboard, .mirror]
+        if players.mode == .independent { modes.append(.independent) }
+        return modes
+    }
+    private func profile(_ user: Partner) -> DriverProfile {
+        switch user {
+        case .guest: return DriverProfile(name: "Guest")
+        case .original: return profiles[nil] ?? DriverProfile()
+        case .account(let id): return profiles[id] ?? DriverProfile()
+        }
+    }
+    private func name(_ user: Partner) -> String {
+        let value = profile(user).name
+        return value.isEmpty ? "armGT" : value
+    }
+    private func padName(_ index: Int) -> String {
+        guard pads.indices.contains(index) else { return "Controller \(index + 1) · Offline" }
+        let pad = pads[index]
+        let label = pad.vendorName ?? pad.productCategory
+        return pads.filter { ($0.vendorName ?? $0.productCategory) == label }.count > 1 ? "\(label) · \(index + 1)" : label
+    }
+    private func device(_ input: Mode) -> String {
+        switch input {
+        case .solo: "Not connected"
+        case .controller: padName(1)
+        case .swapped: padName(0)
+        case .keyboard: "Mac keyboard"
+        case .mirror: "Mirror P1"
+        case .independent: "Controller 2 + keyboard"
+        }
+    }
+    private var primaryDevice: String {
+        let index = paired && players.mode == .swapped ? 1 : 0
+        if pads.indices.contains(index) { return padName(index) }
+        return paired && (players.mode == .keyboard || players.mode == .independent)
+            ? "Connect a controller" : "Mac keyboard"
+    }
+
+    private func open(_ second: Bool) {
+        page = second ? .partner : .primary
+        mode = paired ? players.mode : pads.isEmpty ? .swapped : pads.count == 1 ? .keyboard : .controller
+        cursor = choices.firstIndex(of: second ? players.secondary : primary) ?? 0
+        focused = true
+    }
+    private func back() {
+        if page == .seats || !multiplayer { cancel(); return }
+        cursor = page == .partner ? 1 : 0
+        page = .seats
+        focused = true
+    }
+    private func move(_ step: Int) {
+        cursor = min(page == .seats ? 1 : choices.count, max(0, cursor + step))
+    }
+    private func vertical(_ step: Int) {
+        if page == .partner, let index = devices.firstIndex(of: mode) {
+            mode = devices[(index + step + devices.count) % devices.count]
+        } else { move(step) }
+    }
     private func choose() {
-        if cursor == 0 {
-            draft = DriverProfile(name: "Player \(players.accounts.count + 2)")
-            creating = true
+        if page == .seats { open(cursor == 1) }
+        else if choices.indices.contains(cursor) {
+            select(choices[cursor], nil, page == .partner ? mode : nil)
         } else {
-            select(ids[cursor - 1], nil)
+            draft = DriverProfile(name: "Player \(players.accounts.count + 2)", debugSettings: false)
+            creating = true
         }
     }
 
     private func poll() {
         guard NSApp.isActive, NSApp.keyWindow != nil else { light([]); previous = nil; return }
-        let pads = GCController.controllers().filter { $0.extendedGamepad != nil }
-        light(pads)
+        let connected = GCController.controllers().filter { $0.extendedGamepad != nil }
+        if !connected.elementsEqual(pads, by: { $0 === $1 }) { pads = connected; previous = nil }
+        var ordered = connected
+        if (page == .partner ? mode : players.mode) == .swapped && ordered.count > 1 { ordered.swapAt(0, 1) }
+        light(ordered)
         guard !creating else { previous = nil; return }
         var buttons = 0
-        for pad in pads.compactMap(\.extendedGamepad) {
+        for pad in connected.compactMap(\.extendedGamepad) {
             if pad.dpad.left.isPressed || pad.leftThumbstick.xAxis.value < -0.65 { buttons |= 1 }
             if pad.dpad.right.isPressed || pad.leftThumbstick.xAxis.value > 0.65 { buttons |= 2 }
             if pad.buttonA.isPressed { buttons |= 4 }
             if pad.buttonB.isPressed { buttons |= 8 }
+            if pad.dpad.up.isPressed || pad.leftThumbstick.yAxis.value > 0.65 { buttons |= 16 }
+            if pad.dpad.down.isPressed || pad.leftThumbstick.yAxis.value < -0.65 { buttons |= 32 }
         }
         defer { previous = buttons }
         guard let previous else { return }
         let pressed = buttons & ~previous
-        if pressed & 8 != 0 { cancel() }
+        if pressed & 8 != 0 { back() }
         else if pressed & 4 != 0 { choose() }
         else if pressed & 1 != 0 { move(-1) }
         else if pressed & 2 != 0 { move(1) }
+        else if pressed & 16 != 0 { vertical(-1) }
+        else if pressed & 32 != 0 { vertical(1) }
     }
 
-    @State private var lit: [GCController] = []
-    @State private var originals: [GCColor?] = []
-
     private func light(_ controllers: [GCController]) {
-        let next = controllers.count < 2 ? [] : Array(controllers.prefix(4))
+        let singleP2 = controllers.count == 1 && (page == .partner ? mode : players.mode) == .swapped
+        let next = controllers.count < 2 && !singleP2 ? [] : Array(controllers.prefix(4))
         guard !next.elementsEqual(lit, by: { $0 === $1 }) else { return }
         for (pad, old) in zip(lit, originals) {
             if let old { pad.light?.color = old }
@@ -1097,71 +1200,162 @@ private struct SwitchUser: View {
         lit = next
         originals = next.map { $0.light?.color }
         let colors: [(Float, Float, Float)] = [(0, 0.28, 1), (1, 0.05, 0.08), (0, 1, 0.27), (1, 0.13, 0.66)]
-        for (pad, color) in zip(next, colors) {
+        for (pad, color) in zip(next, colors.dropFirst(singleP2 ? 1 : 0)) {
             pad.light?.color = GCColor(red: color.0, green: color.1, blue: color.2)
         }
     }
 
+    private func tag(_ second: Bool) -> some View {
+        let tint: Color = second ? .red : .blue
+        return Text(second ? "P2" : "P1").font(.system(size: 10, weight: .bold))
+            .foregroundStyle(tint).padding(.horizontal, 5).padding(.vertical, 2)
+            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 4))
+    }
+    private func portrait(_ user: Partner, size: CGFloat) -> some View {
+        let index = (user == .original ? 0 : players.accounts.firstIndex { .account($0) == user }.map { $0 + 1 }) ?? 1
+        return DriverPortrait(profile: profile(user), index: index)
+            .scaleEffect(size / 128).frame(width: size, height: size)
+            .overlay(alignment: .bottomTrailing) { Text(profile(user).flag).font(.system(size: 13)).offset(x: 4, y: 1) }
+    }
+    private func seat(_ second: Bool) -> some View {
+        let empty = second && !paired
+        let user = second ? players.secondary : primary
+        let input = second ? device(players.mode) : primaryDevice
+        return HStack(spacing: 12) {
+            if empty {
+                Image(systemName: "person.fill").foregroundStyle(.secondary).frame(width: 38, height: 38)
+                    .overlay { Circle().strokeBorder(.secondary.opacity(0.5), style: StrokeStyle(dash: [3, 3])) }
+            } else { portrait(user, size: 38) }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    tag(second)
+                    Text(empty ? "Player 2" : name(user)).fontWeight(.semibold).lineLimit(1)
+                }
+                HStack(spacing: 5) {
+                    if !empty {
+                        Image(systemName: input == "Mac keyboard" ? "keyboard" : "gamecontroller.fill")
+                            .foregroundStyle(second ? Color.red : Color.blue)
+                    }
+                    Text(input).lineLimit(1).help(input)
+                }.font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button { open(second) } label: {
+                if empty { Label("Add controller", systemImage: "plus") }
+                else { Text(second ? "Change" : "Switch user") }
+            }.focusable(false)
+                .overlay { if cursor == (second ? 1 : 0) { RoundedRectangle(cornerRadius: 7).stroke(.tint.opacity(0.65)) } }
+        }.frame(height: 65).contentShape(Rectangle()).onTapGesture { open(second) }
+    }
+
     private func tile(_ i: Int) -> some View {
-        let id = i == 0 ? nil : ids[i - 1]
-        let user = profiles[id] ?? DriverProfile()
-        let title = i == 0 ? "New User" : (user.name.isEmpty ? "armGT" : user.name)
-        let primary = i > 0 && id == players.primary
-        let partner = i > 0 && players.mode != .solo && players.secondary == .init(id)
+        let user = choices.indices.contains(i) ? choices[i] : nil
+        let title = user.map(name) ?? "New User"
+        let active = cursor == i
+        let tint: Color = page == .partner ? .red : .blue
         return Button {
             cursor = i
             choose()
         } label: {
             VStack(spacing: 5) {
-                if i == 0 {
+                if let user { portrait(user, size: 42) }
+                else {
                     Image(systemName: "plus").font(.system(size: 19, weight: .medium))
-                        .frame(width: 44, height: 44).foregroundStyle(.secondary)
+                        .frame(width: 42, height: 42).foregroundStyle(.secondary)
                         .background(.primary.opacity(0.06), in: Circle())
-                } else {
-                    DriverPortrait(profile: user, index: i - 1).scaleEffect(44.0 / 128).frame(width: 44, height: 44)
-                        .overlay(alignment: .bottomTrailing) { Text(user.flag).font(.system(size: 14)).offset(x: 4, y: 1) }
                 }
                 Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                if primary || partner {
-                    Label(primary ? "Player 1" : "Player 2", systemImage: "gamecontroller.fill")
-                        .foregroundStyle(primary ? Color.blue : Color.red).font(.caption)
-                } else {
-                    Text(i == 0 ? "Create" : "Local user").foregroundStyle(.secondary).font(.caption)
+                if user == primary { tag(false) }
+                else if paired && user == players.secondary { tag(true) }
+                else {
+                    Text(user == nil ? "Create" : user == .original ? "Original" : user == .guest ? "Temporary" : "Local user")
+                        .foregroundStyle(.secondary).font(.caption)
                 }
-            }.padding(.horizontal, 4).frame(width: 94, height: 106)
-                .background(.primary.opacity(cursor == i ? 0.075 : 0.035), in: RoundedRectangle(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(cursor == i ? Color.blue : Color.primary.opacity(0.06), lineWidth: cursor == i ? 1.5 : 1) }
+            }.padding(.horizontal, 4).frame(width: 93, height: 102)
+                .background(.primary.opacity(active ? 0.075 : 0.035), in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(active ? tint : Color.primary.opacity(0.06), lineWidth: active ? 1.5 : 1) }
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).focusable(false)
-            .accessibilityLabel(title).accessibilityAddTraits(cursor == i ? .isSelected : [])
+            .accessibilityLabel(title).accessibilityAddTraits(active ? .isSelected : [])
+            .contextMenu {
+                if case .account(let id) = user {
+                    Button("Delete Profile…", systemImage: "trash", role: .destructive) { remove(id) }
+                }
+            }
+    }
+
+    private var chooser: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if page == .partner {
+                HStack {
+                    Picker("Controls", selection: $mode) {
+                        ForEach(devices, id: \.self) { item in Text(device(item)).tag(item) }
+                    }.focusable(false)
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.up.arrow.down").font(.caption).foregroundStyle(.secondary)
+                        .help("Use Up and Down to change controls")
+                }
+            }
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(0...choices.count, id: \.self) { i in tile(i).id(i) }
+                    }.padding(.bottom, 5)
+                }.onChange(of: cursor, initial: true) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { reader.scrollTo(cursor, anchor: .center) }
+                }
+            }.frame(height: 109)
+            HStack {
+                Text(page == .primary ? "Choose a user to switch saves." :
+                    mode == .mirror ? "P1 controls both cars." : "Choose a user to assign these controls.")
+                    .foregroundStyle(.secondary).font(.caption)
+                Spacer()
+                if page == .partner && paired {
+                    Button("Remove P2", role: .destructive) { select(.guest, nil, .solo) }
+                        .buttonStyle(.borderless).foregroundStyle(.red)
+                }
+            }
+        }.padding(.top, 12)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Switch User").font(.headline)
-                Spacer()
-                Button(action: cancel) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                    .buttonStyle(.plain).accessibilityLabel("Close")
-            }.padding(.horizontal, 15).frame(height: 39)
-            ScrollViewReader { reader in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(0...ids.count, id: \.self) { i in tile(i).id(i) }
-                    }.padding(.horizontal, 12).padding(.bottom, 12)
-                }.onChange(of: cursor, initial: true) {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { reader.scrollTo(cursor, anchor: .center) }
+            HStack(spacing: 7) {
+                if page != .seats && multiplayer {
+                    Button(action: back) { Image(systemName: "chevron.left") }
+                        .buttonStyle(.plain).accessibilityLabel("Back")
+                    tag(page == .partner)
                 }
-            }.frame(height: 118)
-        }.frame(width: CGFloat(min(4, ids.count + 1)) * 102 + 16)
+                Text(page == .seats ? "Switch User" : "Who’s playing?").font(.headline)
+                Spacer()
+                if page == .seats {
+                    Text(paired ? "Split screen" : "Solo").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button(action: cancel) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel("Close")
+                }
+            }
+            if page == .seats {
+                seat(false)
+                Divider()
+                seat(true)
+                if paired {
+                    Divider()
+                    Text("Only P1’s save is loaded. Select split screen in GT7.")
+                        .font(.caption).foregroundStyle(.secondary).padding(.top, 10)
+                }
+            } else { chooser }
+        }.padding(16).frame(width: 430)
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear { light([]) }
         .focusable().focusEffectDisabled().focused($focused)
-        .onAppear { cursor = (ids.firstIndex(of: players.primary) ?? 0) + 1; focused = true }
+        .onAppear { poll(); if !multiplayer { open(false) }; focused = true }
         .onKeyPress(.leftArrow) { move(-1); return .handled }
         .onKeyPress(.rightArrow) { move(1); return .handled }
+        .onKeyPress(.upArrow) { vertical(-1); return .handled }
+        .onKeyPress(.downArrow) { vertical(1); return .handled }
         .onKeyPress(.return) { choose(); return .handled }
-        .onKeyPress(.escape) { cancel(); return .handled }
+        .onKeyPress(.escape) { back(); return .handled }
         .onReceive(Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()) { _ in poll() }
         .sheet(isPresented: $creating, onDismiss: { focused = true }) {
             VStack(alignment: .leading, spacing: 16) {
@@ -1173,6 +1367,8 @@ private struct SwitchUser: View {
                         Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
                     }
                 }
+                Toggle("Allow Debug Settings", isOn: $draft.allowDebugSettings)
+                    .toggleStyle(.switch).controlSize(.small)
                 Text(draft.valid && !draft.name.isEmpty ? "This user starts with a new save." : "Enter 1–16 printable ASCII characters without outer spaces.")
                     .foregroundStyle(.secondary)
                 HStack {
@@ -1180,7 +1376,7 @@ private struct SwitchUser: View {
                     Button("Cancel") { creating = false }.keyboardShortcut(.cancelAction)
                     Button("Create") {
                         creating = false
-                        select(nil, draft)
+                        select(.guest, draft, page == .partner ? mode : nil)
                     }.keyboardShortcut(.defaultAction).disabled(!draft.valid || draft.name.isEmpty)
                 }
             }.padding(24).frame(width: 380)

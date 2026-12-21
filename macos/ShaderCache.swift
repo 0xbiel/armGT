@@ -37,21 +37,8 @@ struct ShaderCache {
 
     func measure() throws -> Usage { try scan(remove: false) }
 
-    func lockSession() throws -> FileHandle {
-        // Same lock as the Python launcher, including sessions started from Terminal.
-        let locks = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/armGT")
-        try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
-        let fd = open(locks.appendingPathComponent("launch.lock").path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw LaunchError("Couldn’t open the session lock. Cache left unchanged.") }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            close(fd)
-            throw LaunchError("Another session or shader preparation is running.")
-        }
-        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    }
-
     func clear() throws {
-        let lock = try lockSession()
+        let lock = try Session.lockSession()
         defer { try? lock.close() }
         _ = try scan(remove: true)
     }

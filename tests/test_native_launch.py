@@ -131,6 +131,21 @@ class NativeLaunchTests(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stderr(self.errors))
             return launcher.main()
 
+    def test_debug_settings_require_support_only_when_disabling(self):
+        runtime = self.root / "runtime/libarmgt_runtime.dylib"
+        runtime.parent.mkdir()
+        runtime.write_bytes(b"old")
+        with patch.dict(os.environ, ARMGT_DEBUG_SETTINGS="0"):
+            with self.assertRaisesRegex(RuntimeError, "Debug Settings"):
+                self.run_launcher(lambda: None)
+            self.assertFalse(self.commands)
+            runtime.write_bytes(b"ARMGT_DEBUG_SETTINGS")
+            self.assertEqual(self.run_launcher(lambda: None), 0)
+            self.assertEqual(self.environments[1]["ARMGT_DEBUG_SETTINGS"], "0")
+        runtime.write_bytes(b"old")
+        with patch.dict(os.environ, ARMGT_DEBUG_SETTINGS="1"):
+            self.assertEqual(self.run_launcher(lambda: None), 0)
+
     def test_local_shop_is_ephemeral_and_can_be_disabled(self):
         def inspect(env):
             path = Path(env["ARMGT_LOCAL_SHOP_FILE"])

@@ -1192,7 +1192,8 @@ bool PrepareMetalShaderStageInputsInto(
                         compute_check->descriptor_mismatch = true;
                         error += " (binding=" + std::to_string(source->descriptor_binding) +
                                  " stride=" + std::to_string(source->stride) +
-                                 " writable=" + std::to_string(source->writable || binding.writable) + ")";
+                                 " writable=" + std::to_string(source->writable || binding.writable) +
+                                 " specialized_null=" + std::to_string(source->null_descriptor) + ")";
                     }
                 }
                 return false;

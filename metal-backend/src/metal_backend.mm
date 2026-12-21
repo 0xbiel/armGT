@@ -7468,10 +7468,8 @@ PadInput DirectMetalBackend::ReadHostPadInput(unsigned slot, bool keyboard) cons
             const long raw = std::lround(static_cast<double>(v) * 255.0);
             return static_cast<std::uint8_t>(std::clamp(raw, 0L, 255L));
         };
-        for (GCController* controller in [GCController controllers]) {
-            GCExtendedGamepad* gp = controller.extendedGamepad;
-            if (!gp) continue;
-            if (slot) { --slot; continue; }
+        if (!impl_->host_pad) impl_->host_pad = std::make_unique<HostPad>();
+        if (GCExtendedGamepad* gp = impl_->host_pad->Controller(slot).extendedGamepad) {
             if (gp.buttonA.pressed) pad.buttons |= kCross;
             if (gp.buttonB.pressed) pad.buttons |= kCircle;
             if (gp.buttonX.pressed) pad.buttons |= kSquare;
@@ -7512,7 +7510,6 @@ PadInput DirectMetalBackend::ReadHostPadInput(unsigned slot, bool keyboard) cons
             if (kb_ly == 0 || std::fabs(ly) > 0.1f) pad.sticks[1] = axis_u8(ly, true);
             pad.sticks[2] = axis_u8(rx, false);
             pad.sticks[3] = axis_u8(ry, true);
-            break;
         }
     }
     return pad;

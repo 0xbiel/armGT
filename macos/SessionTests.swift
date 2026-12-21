@@ -3,6 +3,67 @@ import Foundation
 
 @main
 struct SessionTests {
+    static func testProfileRemoval(in root: URL) throws {
+        let fm = FileManager.default
+        let original = root.appendingPathComponent("saves")
+        try fm.createDirectory(at: original, withIntermediateDirectories: true)
+        try Data([7]).write(to: original.appendingPathComponent("keep"))
+        var users = LocalPlayers()
+        try users.add(in: root)
+        let first = users.primary!
+        let firstRoot = LocalPlayers.folder(first, in: root)
+        let driver = try DriverProfile.read(from: firstRoot)
+        try users.add(in: root, profile: DriverProfile(name: "Keep", debugSettings: true))
+        let second = users.primary!
+        users.select(first)
+        users.secondary = .original
+        users.mode = .independent
+        try users.save(to: root)
+        let before = users
+        let saves = firstRoot.appendingPathComponent("saves")
+        try fm.createSymbolicLink(at: saves, withDestinationURL: original)
+        func mustReject() throws {
+            do {
+                try users.delete(first, expected: driver, in: root) { _ in fatalError("unexpected trash") }
+                fatalError("unsafe deletion")
+            } catch is LaunchError {}
+        }
+        try mustReject()
+        try fm.removeItem(at: saves)
+        try fm.createDirectory(at: saves, withIntermediateDirectories: false)
+        try Data([9]).write(to: saves.appendingPathComponent("save"))
+        let lock = try Session.lockSession()
+        try mustReject()
+        try lock.close()
+        var changed = users
+        changed.select(second)
+        try changed.save(to: root)
+        try mustReject()
+        try before.save(to: root)
+        do {
+            try users.delete(first, expected: driver, in: root) { _ in throw CocoaError(.fileWriteNoPermission) }
+            fatalError("ignored Trash failure")
+        } catch is CocoaError {}
+        let restored = try LocalPlayers.read(from: root)
+        precondition(restored == before && users == before)
+        let trash = root.appendingPathComponent("test-trash")
+        try users.delete(first, expected: driver, in: root) { try fm.moveItem(at: $0, to: trash) }
+        let reloaded = try LocalPlayers.read(from: root)
+        precondition(reloaded == users && users.primary == nil && users.secondary == .guest)
+        precondition(users.accounts == [second] && !fm.fileExists(atPath: firstRoot.path))
+        let remaining = try users.profiles(in: root)
+        precondition(remaining[second]?.name == "Keep")
+        let moved = try Data(contentsOf: trash.appendingPathComponent("saves/save"))
+        let kept = try Data(contentsOf: original.appendingPathComponent("keep"))
+        precondition(moved == Data([9]) && kept == Data([7]))
+        users.secondary = .account(second)
+        try users.save(to: root)
+        try users.delete(second, expected: remaining[second]!, in: root) {
+            try fm.moveItem(at: $0, to: root.appendingPathComponent("other-trash"))
+        }
+        precondition(users.primary == nil && users.secondary == .guest && users.accounts.isEmpty)
+    }
+
     static func main() async throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("armGT test \(UUID().uuidString)")
@@ -27,6 +88,21 @@ struct SessionTests {
                     workers: 6, data: tmp.appendingPathComponent(mode.folder))
         }
         let driverSession = session(.main, .main)
+        precondition(DriverProfile.regions.count == 78 && Set(DriverProfile.regions).count == 78)
+        for code in DriverProfile.regions {
+            let user = DriverProfile(country: code)
+            precondition(user.valid && user.flag.count == 1 && DriverProfile.title(code) != code)
+        }
+        for code in ["PD", "SP", "UN", "AD", "AQ"] {
+            precondition(!DriverProfile(country: code).valid)
+        }
+        let oldDriver = #"{"name":"Legacy","country":"AD","debugSettings":false}"#
+        try file("main/driver.json", oldDriver)
+        let migrated = try DriverProfile.read(from: driverSession.data)
+        precondition(migrated.name == "Legacy" && migrated.flag.isEmpty && !migrated.allowDebugSettings)
+        precondition(driverSession.environment["ARMGT_USER_COUNTRY"] == nil)
+        let untouched = try String(contentsOf: driverSession.data.appendingPathComponent("driver.json"), encoding: .utf8)
+        precondition(untouched == oldDriver)
         let profile = DriverProfile(name: "Driver 7", country: "ES")
         precondition(profile.flag == "🇪🇸")
         precondition(!DriverProfile(name: " Driver").valid && !DriverProfile(name: "🚘").valid)
@@ -63,6 +139,15 @@ struct SessionTests {
         try local.players.add(in: local.data)
         let newRoot = local.playerData
         let second = local.players.primary!
+        precondition(local.environment["ARMGT_DEBUG_SETTINGS"] == "0")
+        var enabled = try DriverProfile.read(from: newRoot)
+        enabled.allowDebugSettings = true
+        try enabled.save(to: newRoot)
+        precondition(local.environment["ARMGT_DEBUG_SETTINGS"] == nil)
+        enabled.allowDebugSettings = false
+        try enabled.save(to: newRoot)
+        precondition(local.environment["ARMGT_DEBUG_SETTINGS"] == "0")
+        precondition(driverSession.environment["ARMGT_DEBUG_SETTINGS"] == nil)
         precondition(newRoot != local.data && !fm.fileExists(atPath: newRoot.appendingPathComponent("saves").path))
         try DriverProfile(name: "New", country: "JP").save(to: newRoot)
         local.players.mode = .independent
@@ -76,11 +161,12 @@ struct SessionTests {
         switched.select(second)
         precondition(switched == restored)
         let legacy = try JSONDecoder().decode(DriverProfile.self, from: Data(#"{"name":"Driver 7","country":"ES"}"#.utf8))
-        precondition(legacy == profile)
-        let portrait = DriverProfile(name: "Alex", country: "GB", photo: Data([1, 2, 3]))
+        precondition(legacy == profile && legacy.allowDebugSettings)
+        let portrait = DriverProfile(name: "Alex", country: "GB", photo: Data([1, 2, 3]), debugSettings: true)
         try switched.add(in: tmp.appendingPathComponent("portrait"), profile: portrait)
         let saved = try DriverProfile.read(from: LocalPlayers.folder(switched.primary, in: tmp.appendingPathComponent("portrait")))
         precondition(saved == portrait)
+        try testProfileRemoval(in: tmp.appendingPathComponent("remove"))
         precondition(!DriverProfile(photo: Data(count: 262145)).valid)
         precondition(local.arguments.contains(newRoot.appendingPathComponent("saves").path))
         precondition(local.arguments.contains(local.data.appendingPathComponent("shaders").path))
@@ -89,12 +175,32 @@ struct SessionTests {
         precondition(local.environment["ARMGT_USER_NAME"] == "New")
         precondition(local.environment["ARMGT_USER_NAME_2"] == profile.name)
         precondition(local.environment["ARMGT_LOCAL_PADS"] == "independent")
+        precondition(local.environment["ARMGT_P2_INPUT"] == nil)
+        for mode in [LocalPlayers.Mode.controller, .swapped, .keyboard] {
+            try local.players.setPartner(.original, mode: mode)
+            try local.players.save(to: local.data)
+            let saved = try LocalPlayers.read(from: local.data)
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: local.data.appendingPathComponent("players.json"))) as! [String: Any]
+            precondition(json["mode"] as? String == "independent" && json["secondInput"] as? String == mode.rawValue)
+            precondition(saved == local.players && local.playerData == newRoot)
+            precondition(local.environment["ARMGT_LOCAL_PADS"] == "independent")
+            precondition(local.environment["ARMGT_P2_INPUT"] == mode.rawValue)
+            precondition(local.environment["ARMGT_USER_COUNTRY_2"] == "ES")
+            do { try local.players.setPartner(.account(second), mode: mode); fatalError("P1 duplicated") }
+            catch is LaunchError {}
+        }
+        var pair = restored
+        let partnerRoot = tmp.appendingPathComponent("two-player")
+        try pair.add(in: partnerRoot, profile: DriverProfile(name: "New P2"), forPartner: .keyboard)
+        precondition(pair.primary == second && pair.secondary == .account(pair.accounts.last!) && pair.mode == .keyboard)
+        try pair.setPartner(.guest, mode: .solo)
+        precondition(pair.primary == second && pair.secondary == .guest && pair.mode == .solo)
         local.players.primary = nil
         local.players.secondary = .account(second)
         local.players.mode = .mirror
         precondition(local.arguments.contains(original.path))
         precondition(local.environment["ARMGT_USER_NAME_2"] == "New")
-        precondition(local.environment["ARMGT_LOCAL_PADS"] == "mirror")
+        precondition(local.environment["ARMGT_LOCAL_PADS"] == "mirror" && local.environment["ARMGT_P2_INPUT"] == nil)
         var direct = session(.direct, .direct)
         direct.players = local.players
         precondition(direct.environment["ARMGT_LOCAL_PADS"] == nil)

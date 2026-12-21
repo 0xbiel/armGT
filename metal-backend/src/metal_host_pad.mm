@@ -1,6 +1,7 @@
 #include "metal_host_pad.h"
 
 #include "armgt/host_pad_motion.hpp"
+#include "armgt/host_pad_slots.hpp"
 
 #import <CoreHaptics/CoreHaptics.h>
 #import <Foundation/Foundation.h>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 // One rumble motor on the rumble queue. GameController haptic engines reject CoreHaptics'
 // advanced (looping) players with error 4097, so each level plays as a plain player holding a
@@ -53,9 +55,9 @@ struct PlayerLights {
         count = 0;
     }
 
-    bool Update(GCController* const (&next)[4], unsigned size) {
+    bool Update(const std::array<GCController*, 4>& next, unsigned size) {
         if (size < 2) size = 0;
-        if (size == count && std::equal(next, next + size, pads)) return false;
+        if (size == count && std::equal(next.begin(), next.begin() + size, pads)) return false;
         Restore();
         constexpr float colors[][3] = {{0, .28f, 1}, {1, .05f, .08f}, {0, 1, .27f}, {1, .13f, .66f}};
         count = size;
@@ -154,6 +156,23 @@ struct HostPad::State {
     GCController* controller = nil;
     GCColor* original_light = nil;
     PlayerLights lights;
+    HostPadSlots<GCController*> slots;
+    const std::string input = std::getenv("ARMGT_P2_INPUT") ?: "";
+    const std::string primary = std::getenv("ARMGT_P1_MODEL") ?: "";
+
+    std::array<GCController*, 4> Controllers() {
+        std::array<GCController*, 4> pads{};
+        unsigned count = 0;
+        for (GCController* pad in [GCController controllers]) {
+            if (pad.extendedGamepad) pads[count++] = pad;
+            if (count == pads.size()) break;
+        }
+        if (input != "controller" && input != "swapped") return pads;
+        slots.Update(pads, input == "swapped", primary, [](GCController* pad) {
+            return std::string_view{pad.productCategory.UTF8String ?: ""};
+        });
+        return slots.players;
+    }
     dispatch_queue_t rumble_queue = dispatch_queue_create("org.armgt.rumble", DISPATCH_QUEUE_SERIAL);
     ArmGtPadMotor* large = [ArmGtPadMotor new];
     ArmGtPadMotor* small = [ArmGtPadMotor new];
@@ -229,15 +248,17 @@ HostPad::~HostPad() {
     }
 }
 
+GCController* HostPad::Controller(unsigned slot) {
+    if (slot >= 4 || (slot == 1 && state_->input == "keyboard")) return nil;
+    return state_->Controllers()[slot];
+}
+
 PadMotion HostPad::Poll(std::uint32_t orientation_resets) {
     @autoreleasepool {
         auto& s = *state_;
-        GCController* pads[4]{};
-        unsigned count = 0;
-        for (GCController* pad in [GCController controllers]) {
-            if (pad.extendedGamepad) pads[count++] = pad;
-            if (count == 4) break;
-        }
+        const auto pads = s.Controllers();
+        unsigned count = pads.size();
+        while (count && !pads[count - 1]) --count;
         GCController* c = pads[0];
         if (c != s.controller) {
             s.lights.Restore();

@@ -5971,7 +5971,8 @@ void CheckInteriorAceRelease(bool block_first_irq) {
 
 enum class ComputeSpecialization { Current, StaleOnce, StaleUntilYield, StaleCachePair, AlwaysStale, AwaitInput, MissingInput, CompileError };
 
-void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization::Current) {
+void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization::Current,
+                             std::array<std::uint32_t, 4> inactive = {}) {
     using namespace armgt;
     constexpr auto shader = kGuestBase + 0x100;
     constexpr auto fence = kGuestBase + 0x200;
@@ -6047,12 +6048,13 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
     DirectMetalBackend backend;
     ARMGT_CHECK(backend.Initialize(config, &memory));
     backend.MapComputeQueue(0, 0, kGuestBase + 0x400, kGuestBase + 0x300, 128);
-    constexpr std::array commands{
+    const std::array commands{
         0xc0027602u, 0x20cu, std::uint32_t(shader >> 8), std::uint32_t(shader >> 40),
         0xc0027602u, 0x212u, 0u, 8u << 1,
         0xc0037602u, 0x207u, 1u, 1u, 1u,
         // The first dispatch has one valid output. The second has only null outputs.
-        0xc0087602u, 0x240u, std::uint32_t(value), std::uint32_t(value >> 32), 4u, 0u, 0u, 0u, 0u, 0u,
+        0xc0087602u, 0x240u, std::uint32_t(value), std::uint32_t(value >> 32), 4u, 0u,
+        inactive[0], inactive[1], inactive[2], inactive[3],
         0xc0031502u, 1u, 1u, 1u, 1u,
         0xc0054902u, 0x3862fu, 0x23000000u, std::uint32_t(fence), std::uint32_t(fence >> 32), 1u, 0u,
         0xc0047602u, 0x240u, 0u, 0u, 0u, 0u,
@@ -6060,6 +6062,12 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         0xc0054902u, 0x3862fu, 0x23000000u, std::uint32_t(fence), std::uint32_t(fence >> 32), 2u, 0u,
     };
     backend.SubmitAsc(1, commands.data(), commands.size());
+    if (inactive[2]) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!interrupts && !backend.GetTelemetry().ace_queues_failed &&
+               std::chrono::steady_clock::now() < limit) backend.PollCompletions();
+        ARMGT_CHECK(!backend.GetTelemetry().ace_queues_failed && interrupts > 0);
+    }
     if (late_input || mode == ComputeSpecialization::CompileError) {
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!lookups && std::chrono::steady_clock::now() < limit) backend.PollCompletions();
@@ -6115,6 +6123,20 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         (mode == ComputeSpecialization::StaleOnce || mode == ComputeSpecialization::StaleUntilYield || late_input ? 1u : 0u);
     ARMGT_CHECK(backend.GetTelemetry().compute_inputs_recovered == recoveries);
     ARMGT_CHECK(backend.GetTelemetry().compute_dispatches_encoded == 1);
+    if (inactive[2]) {
+        // Reusing the slot for a real output must reject the cached null variant.
+        constexpr auto next = value + 16;
+        ARMGT_CHECK(read(next) == 0);
+        constexpr std::array rebind{
+            0xc0047602u, 0x244u, std::uint32_t(next), std::uint32_t(next >> 32), 4u, 0u,
+            0xc0031502u, 1u, 1u, 1u, 1u,
+            0xc0054902u, 0x3862fu, 0x23000000u, std::uint32_t(fence), std::uint32_t(fence >> 32), 3u, 0u,
+        };
+        backend.SubmitAsc(1, rebind.data(), rebind.size());
+        while (interrupts < 3 && std::chrono::steady_clock::now() < deadline) backend.PollCompletions();
+        ARMGT_CHECK(interrupts == 3 && read(fence) == 3 && read(next) == 1);
+        ARMGT_CHECK(backend.GetTelemetry().compute_dispatches_encoded == 2);
+    }
 }
 
 void CheckGraphicsComputeReadsPendingFence(armgt::GuestMemoryMap& memory) {
@@ -8597,6 +8619,12 @@ int main(int argc, char** argv) {
         CheckGraphicsFenceDuringAceRelease(false, true);
         CheckGraphicsFenceDuringAceRelease(true, true);
         CheckNullComputeOutputs();
+        // An inactive UAV can contain an image descriptor or a range larger
+        // than guest VA. shadGT specializes both as null. Keep the adjacent
+        // store and both ordered releases, with no writes to the inactive slot.
+        CheckNullComputeOutputs(ComputeSpecialization::Current,
+                                {std::uint32_t(kGuestBase + 0x1010), std::uint32_t(kGuestBase >> 32), 4, 0x80000000u});
+        CheckNullComputeOutputs(ComputeSpecialization::Current, {0x4000, 0x10000000, 0x40000000, 0});
         CheckNullComputeOutputs(ComputeSpecialization::StaleOnce);
         CheckNullComputeOutputs(ComputeSpecialization::StaleUntilYield);
         CheckNullComputeOutputs(ComputeSpecialization::StaleCachePair);

@@ -748,10 +748,14 @@ def main() -> int:
             if args.update_runtime:
                 from armgt_runtime_update import update_on_play
                 update_on_play(binary.parent)
-            if os.environ.get("ARMGT_LOCAL_PADS") in ("independent", "mirror"):
+            two_players = os.environ.get("ARMGT_LOCAL_PADS") in ("independent", "mirror")
+            debug_off = os.environ.get("ARMGT_DEBUG_SETTINGS") == "0"
+            if two_players or debug_off:
                 # An optional runtime refresh can be skipped on an older stage.
-                runtime = binary.parent / "runtime/libarmgt_runtime.dylib"
-                if b"ARMGT_LOCAL_PADS" not in runtime.read_bytes():
+                runtime = (binary.parent / "runtime/libarmgt_runtime.dylib").read_bytes()
+                if debug_off and b"ARMGT_DEBUG_SETTINGS" not in runtime:
+                    raise RuntimeError("Disabling Debug Settings requires a newer runtime. Enable Update runtime on Play and check session.log.")
+                if two_players and b"ARMGT_LOCAL_PADS" not in runtime:
                     raise RuntimeError("Two players require a newer runtime. Check the runtime update in session.log.")
             args.guest_data.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="armgt-native-") as work, ExitStack() as session:

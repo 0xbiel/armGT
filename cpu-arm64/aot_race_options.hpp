@@ -2,11 +2,33 @@
 #include "aot_local_players.hpp"
 #include "aot_memory_access.hpp"
 #include "aot_state.hpp"
+#include <cstdlib>
+#include <cstring>
 
 namespace armgt::aot::race_options {
 template<size_t N> bool matches(Address address, const char (&bytes)[N]) {
     const auto* p = reinterpret_cast<const void*>(address);
     return accessible(p,N-1,VM_PROT_READ) && !std::memcmp(p,bytes,N-1);
+}
+
+// Some GT7 1.71 stages always answer true to both script queries. Only
+// suppress that specific behavior. Never enable extra options on other builds.
+constexpr Address debugEnabled = 0x1f55c0, debugAvailable = 0x209d00;
+inline bool forcedDebugSettings(Address base) {
+    return matches(base + debugEnabled,
+        "\xc6\x07\x01\xc3\x90\x50\x48\x89\xfb\x48\x8b\x3e\xe8\x9f\x5d\x5b\x03\x88\x03") &&
+           matches(base + debugAvailable,
+        "\xc6\x07\x01\xc3\x90\x50\x48\x89\xfb\x48\x8b\x3e\xe8\xaf\x48\x55\x03\x88\x03");
+}
+
+inline bool returnDebugOff(ThreadState& s) {
+    auto* out = reinterpret_cast<uint8_t*>(s.gpr[DI]);
+    auto* ret = reinterpret_cast<const Address*>(s.gpr[SP]);
+    if (!accessible(out, 1, VM_PROT_WRITE) || !accessible(ret, sizeof(*ret), VM_PROT_READ)) return false;
+    *out = 0;
+    s.pc = *ret;
+    s.gpr[SP] += sizeof(Address);
+    return true;
 }
 
 // GT7 1.71 finishes copying the two local driver regions under the race

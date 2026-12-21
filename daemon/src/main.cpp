@@ -607,6 +607,11 @@ int main(int argc, char** argv) {
         std::string pending_metal_capture;
         const char* pads = std::getenv("ARMGT_LOCAL_PADS");
         const bool independent = pads && std::strcmp(pads, "independent") == 0;
+        const char* p2 = std::getenv("ARMGT_P2_INPUT");
+        // Older profiles share keyboard and pad 2. An explicit pad assignment
+        // leaves the keyboard with P1, even if P2 uses the only connected pad.
+        const bool keyboard_for_p2 = independent &&
+            !(p2 && (!std::strcmp(p2, "controller") || !std::strcmp(p2, "swapped")));
         armgt::PadInput sent_second{0, {128, 128, 128, 128}, 0, 0, {}};
 #endif
         while (!g_stop.load(std::memory_order_relaxed) &&
@@ -669,10 +674,10 @@ int main(int argc, char** argv) {
                 }
                 constexpr armgt::PadInput neutral{0, {128, 128, 128, 128}, 0, 0, {}};
 #ifdef ARMGT_HAS_SHADGT_RECOMPILER
-                metal_pad.Poll(live_input_path, live_input_only ? neutral : metal_backend->ReadHostPadInput(0, !independent),
+                metal_pad.Poll(live_input_path, live_input_only ? neutral : metal_backend->ReadHostPadInput(0, !keyboard_for_p2),
                                publish_pad);
 #else
-                const auto host_pad = metal_backend->ReadHostPadInput(0, !independent);
+                const auto host_pad = metal_backend->ReadHostPadInput(0, !keyboard_for_p2);
                 static auto last_metal_pad = neutral;
                 if (last_metal_pad != host_pad && bridge.EmitGuestPadInput(host_pad)) {
                     last_metal_pad = host_pad;
@@ -684,7 +689,7 @@ int main(int argc, char** argv) {
                 const bool host_controller = true;
 #endif
                 if (host_controller && independent) {
-                    const auto second = metal_backend->ReadHostPadInput(1, true);
+                    const auto second = metal_backend->ReadHostPadInput(1, keyboard_for_p2);
                     if (second != sent_second && bridge.EmitGuestPadInput(second, true)) sent_second = second;
                 }
                 if (host_controller) {

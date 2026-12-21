@@ -12,6 +12,10 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     target_include_directories(test_aot_local_shop PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_local_shop COMMAND test_aot_local_shop)
 
+    add_executable(test_aot_debug_settings test_aot_debug_settings.cpp)
+    target_include_directories(test_aot_debug_settings PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    add_test(NAME aot_debug_settings COMMAND test_aot_debug_settings)
+
     add_executable(test_aot_direct_output test_aot_direct_output.cpp
         "${PROJECT_SOURCE_DIR}/cpu-arm64/native_direct_memory.cpp")
     target_include_directories(test_aot_direct_output PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")

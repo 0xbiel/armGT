@@ -1231,8 +1231,12 @@ void AttachStageClosures(MetalVerifiedShaderStage& stage, const StageClosureSpec
         using PostOp = Shader::SharpFetchPostOp;
         using AddressMode = MetalVerifiedShaderBuffer::AddressMode;
         const auto op = bspec.resource.post_op;
-        const bool fast_post_op = op == PostOp::None || op == PostOp::OffsetByProgramBase ||
-                                  op == PostOp::ReadConstPointer;
+        // GetSharp canonicalizes invalid descriptor types and impossible VA
+        // ranges to null. The raw fast decoder rejects those same words, even
+        // immediately after recompilation. Reuse the compiler's decoder for
+        // null compute slots so a real replacement still forces a new variant.
+        const bool fast_post_op = (bspec.graphics || !dst.null_descriptor) &&
+            (op == PostOp::None || op == PostOp::OffsetByProgramBase || op == PostOp::ReadConstPointer);
         dst.fast_address_mode = op == PostOp::ReadConstPointer ? AddressMode::ScalarPointer :
                                 op == PostOp::OffsetByProgramBase ? AddressMode::ProgramRelative :
                                                                    AddressMode::Descriptor;
