@@ -65,6 +65,7 @@
 #include <dispatch/dispatch.h>
 #include <spirv_cross/spirv_cross_c.h>
 
+#include <dlfcn.h>
 #include <algorithm>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -1580,12 +1581,44 @@ struct FrameCpuTrace {
     pthread_t owner{};
     std::uint64_t time_ns{}, thread_ns{}, process_ns{};
     std::array<std::uint64_t, 7> previous{};
+    // Instructions and cycles for this thread. Unlike CPU time, instructions do not
+    // change with core type, clock speed or other apps. Optional in the OS.
+    // Instructions and cycles, first for the performance cores, then the efficiency cores.
+    std::array<std::uint64_t, 4> counts{};
+    int (*const read_counts)(int, void*, std::size_t) =
+        reinterpret_cast<int (*)(int, void*, std::size_t)>(dlsym(RTLD_DEFAULT, "thread_selfcounts"));
+
+    // How the guest groups draws decides whether a submission is worth splitting.
+    struct Group { std::uint64_t submissions, draws, batches, select_ns; };
+    std::array<Group, 12> groups{};
+    std::uint64_t grouped = 0;
+    void Submission(std::size_t draws, std::size_t batches, std::uint64_t select_ns) {
+        auto& group = groups[std::min<std::size_t>(std::bit_width(draws), groups.size() - 1)];
+        ++group.submissions;
+        group.draws += draws;
+        group.batches += batches;
+        group.select_ns += select_ns;
+        if (++grouped % 4096) return;
+        std::fprintf(stderr, "[armgt-draw-groups]");
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (!groups[i].submissions) continue;
+            std::fprintf(stderr, " <%zu:n=%llu,d=%llu,b=%llu,us=%llu", std::size_t{1} << i,
+                         static_cast<unsigned long long>(groups[i].submissions),
+                         static_cast<unsigned long long>(groups[i].draws),
+                         static_cast<unsigned long long>(groups[i].batches),
+                         static_cast<unsigned long long>(groups[i].select_ns / 1000));
+        }
+        std::fprintf(stderr, "\n");
+        groups = {};
+    }
 
     void Sample(const PerfTelemetry& perf) {
         const auto thread = pthread_self();
         const auto cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         const auto process = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
         const auto now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        std::array<std::uint64_t, 4> work{};
+        if (read_counts && read_counts(2, work.data(), sizeof(work)) != 0) work = {};
         const std::array totals{perf.select_ns, perf.raster_encode_ns, perf.compute_ns,
                                 perf.compile_ns, perf.present_ns, perf.draws, perf.compute_batches};
         if (owner == thread && time_ns && now > time_ns && cpu >= thread_ns && process >= process_ns) {
@@ -1600,7 +1633,14 @@ struct FrameCpuTrace {
                 static_cast<unsigned long long>(cpu - thread_ns),
                 static_cast<unsigned long long>(process - process_ns),
                 delta(0), delta(1), delta(2), delta(3), delta(4), delta(5), delta(6));
+            if (work[1] + work[3] > counts[1] + counts[3]) {
+                std::fprintf(stderr, "[armgt-frame-work] %llu %llu %llu %llu\n", static_cast<unsigned long long>(now),
+                             static_cast<unsigned long long>(work[0] + work[2] - counts[0] - counts[2]),
+                             static_cast<unsigned long long>(work[1] + work[3] - counts[1] - counts[3]),
+                             static_cast<unsigned long long>(work[3] - counts[3]));
+            }
         }
+        counts = work;
         owner = thread;
         time_ns = now;
         thread_ns = cpu;
@@ -4232,14 +4272,60 @@ struct DirectMetalBackend::Impl {
     std::vector<ProvenFullOverwriteKey> proven_full_overwrite_clears;
     std::vector<ProvenUniformFill> proven_uniform_fills;
     std::vector<ProvenFullOverwriteKey> proven_non_uniform_fills;
-    std::vector<KnownUniformFill> known_uniform_fills;
+    // Nearly every write asks whether it touches one of these fills. The mask rules
+    // most of them out without walking the list. It can only be too broad.
+    class KnownUniformFills {
+        std::vector<KnownUniformFill> fills_;
+        metal::BlockRangeMask<14, 1024> mask_;
+        std::size_t stale_ = 0;
+
+    public:
+        static constexpr std::size_t kMax = 2048;
+        bool empty() const { return fills_.empty(); }
+        std::size_t size() const { return fills_.size(); }
+        auto begin() const { return fills_.begin(); }
+        auto end() const { return fills_.end(); }
+        auto rbegin() const { return fills_.rbegin(); }
+        auto rend() const { return fills_.rend(); }
+        bool MayOverlap(std::uint64_t address, std::uint64_t bytes) const {
+            return mask_.MayOverlap(address, bytes);
+        }
+        void clear() {
+            fills_.clear();
+            mask_.Clear();
+            stale_ = 0;
+        }
+        void push_back(const KnownUniformFill& fill) {
+            // A forgotten fill only costs a fresh check. Drop the oldest in groups.
+            if (fills_.size() >= kMax) {
+                fills_.erase(fills_.begin(), fills_.begin() + 64);
+                Forget(64);
+            }
+            fills_.push_back(fill);
+            mask_.Add(fill.address, fill.size);
+        }
+        template <typename Match>
+        void EraseIf(const Match& match) {
+            if (const auto erased = std::erase_if(fills_, match)) Forget(erased);
+        }
+
+    private:
+        void Forget(std::size_t count) {
+            stale_ += count;
+            if (stale_ < 64) return;
+            stale_ = 0;
+            mask_.Clear();
+            for (const auto& fill : fills_) mask_.Add(fill.address, fill.size);
+        }
+    };
+    KnownUniformFills known_uniform_fills;
     void InvalidateKnownUniformFills(std::uint64_t address, std::size_t bytes,
                                      std::source_location loc = std::source_location::current()) {
-        if (!bytes || known_uniform_fills.empty()) return;
+        if (!bytes || known_uniform_fills.empty() || !known_uniform_fills.MayOverlap(address, bytes)) return;
         const auto w_end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
         static const bool s_trace = LivePerfEnabled();
         std::vector<KnownUniformFill> splits;
-        std::erase_if(known_uniform_fills, [&](const KnownUniformFill& f) {
+        known_uniform_fills.EraseIf([&](const KnownUniformFill& f) {
             const auto f_end = f.address + f.size;
             const bool hit = address < f_end && f.address < w_end;
             if (hit) {
@@ -4264,12 +4350,11 @@ struct DirectMetalBackend::Impl {
             return hit;
         });
         for (const auto& s : splits) {
-            if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
             known_uniform_fills.push_back(s);
         }
     }
     bool IsCoveredByKnownUniformFill(std::uint64_t address, std::size_t bytes, std::uint32_t word) const {
-        if (!bytes || known_uniform_fills.empty()) return false;
+        if (!bytes || known_uniform_fills.empty() || !known_uniform_fills.MayOverlap(address, bytes)) return false;
         const auto end = address + bytes;
         if (end < address) return false;
         for (const auto& f : known_uniform_fills) {
@@ -4280,7 +4365,8 @@ struct DirectMetalBackend::Impl {
         return false;
     }
     const KnownUniformFill* FindCoveringKnownFillEntry(std::uint64_t address, std::size_t bytes) const {
-        if (!bytes || known_uniform_fills.empty() || address + bytes < address) return nullptr;
+        if (!bytes || known_uniform_fills.empty() || address + bytes < address ||
+            !known_uniform_fills.MayOverlap(address, bytes)) return nullptr;
         for (auto it = known_uniform_fills.rbegin(); it != known_uniform_fills.rend(); ++it) {
             if (it->address <= address && it->address + it->size >= address + bytes) return &*it;
         }
@@ -4288,7 +4374,7 @@ struct DirectMetalBackend::Impl {
     }
     std::optional<std::uint32_t> FindCoveringKnownUniformFill(
         std::uint64_t address, std::size_t bytes, std::uint64_t require_epoch = 0) const {
-        if (!bytes || known_uniform_fills.empty()) return std::nullopt;
+        if (!bytes || known_uniform_fills.empty() || !known_uniform_fills.MayOverlap(address, bytes)) return std::nullopt;
         const auto end = address + bytes;
         if (end < address) return std::nullopt;
         for (auto it = known_uniform_fills.rbegin(); it != known_uniform_fills.rend(); ++it) {
@@ -4405,6 +4491,7 @@ struct DirectMetalBackend::Impl {
             // compaction cannot release this job's copy of their ownership.
             MetalShaderWords vertex_spirv;
             MetalShaderWords fragment_spirv;
+            RasterCubeProofInputs selector_inputs;
             metal::FragmentLookup fragment_lookup;
             const Traffic* demand = nullptr;
             metal::PipelineDemandTrace* trace = nullptr;
@@ -4421,6 +4508,7 @@ struct DirectMetalBackend::Impl {
             RasterKey key;
             std::size_t shader_set = 0;
             std::optional<MetalRasterPipeline> compiled;
+            std::vector<RasterCubeSelector> selectors;
             bool has_fragment = false;
         };
 
@@ -4431,6 +4519,7 @@ struct DirectMetalBackend::Impl {
         MetalPipelineArchives* archives = nullptr;
         std::atomic_uint* active_compiles = nullptr;
         MetalRaceWarmup* race = nullptr;
+        RasterSelectorProofs& proofs;
 
         std::mutex mutex;
         std::condition_variable wake;
@@ -4471,8 +4560,10 @@ struct DirectMetalBackend::Impl {
         Stats stats;
 
         AsyncRasterPsoCompiler(unsigned threads, id<MTLDevice> dev, MetalFunctionCache* fn,
-                               MetalPipelineArchives* arch, std::atomic_uint* active, MetalRaceWarmup* warmup)
-            : device(dev), functions(fn), archives(arch), active_compiles(active), race(warmup) {
+                               MetalPipelineArchives* arch, std::atomic_uint* active, MetalRaceWarmup* warmup,
+                               RasterSelectorProofs& selector_proofs)
+            : device(dev), functions(fn), archives(arch), active_compiles(active), race(warmup),
+              proofs(selector_proofs) {
             if (live_demand && threads) {
                 const char* outputs = std::getenv("ARMGT_RASTER_SHARED_OUTPUTS");
                 if (outputs && !std::strcmp(outputs, "1")) {
@@ -4692,9 +4783,19 @@ struct DirectMetalBackend::Impl {
                     job.has_stencil, functions, job.sample_count, archives, race);
                 if (active_compiles) active_compiles->fetch_sub(1, std::memory_order_relaxed);
             }
+            // Parsing both modules can take milliseconds. Finish it here so
+            // the render thread only has to publish the result.
+            std::vector<RasterCubeSelector> selectors;
+            if (compiled) {
+                // This is short CPU work on a pipeline a draw is waiting for.
+                // At compile priority it could spend much longer on an E core.
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                selectors = ProveRasterCubeSelectors(job.selector_inputs, *compiled, proofs);
+                pthread_set_qos_class_self_np(AsyncCompileQos(), 0);
+            }
             std::lock_guard lock(mutex);
             if (schedule) schedule->Finish(job.fragment_spirv.Hash(), compiled.has_value());
-            done.push_back({std::move(job.key), job.shader_set, std::move(compiled), has_fragment});
+            done.push_back({std::move(job.key), job.shader_set, std::move(compiled), std::move(selectors), has_fragment});
             return true;
         }
 
@@ -4763,6 +4864,7 @@ struct DirectMetalBackend::Impl {
                     .shader_set = shader_set,
                     .vertex_spirv = verified.vertex.program.spirv,
                     .fragment_spirv = verified.fragment ? verified.fragment->program.spirv : MetalShaderWords{},
+                    .selector_inputs = RasterCubeProofInputs(verified),
                     .fragment_lookup = {partners.get(), verified},
                     .demand = &waiting.demand,
                     .trace = waiting.trace.get(),
@@ -4788,7 +4890,6 @@ struct DirectMetalBackend::Impl {
         void Merge(std::unordered_map<RasterKey, CachedRasterPipeline, RasterKeyHash>& raster_pipelines,
                    std::vector<std::uint8_t>& raster_shader_has_pipeline,
                    const std::vector<MetalVerifiedRasterPrograms>& verified_programs,
-                   RasterSelectorProofs& selector_proofs,
                    std::atomic<std::uint64_t>& spirv_compiles) {
             if (!outstanding) return;
             std::vector<Done> finished;
@@ -4818,10 +4919,8 @@ struct DirectMetalBackend::Impl {
                 }
                 --outstanding;
                 if (item.compiled && item.shader_set < verified_programs.size()) {
-                    auto selectors = ProveRasterCubeSelectors(
-                        verified_programs[item.shader_set], *item.compiled, selector_proofs);
                     raster_pipelines.try_emplace(
-                        item.key, CachedRasterPipeline{std::move(*item.compiled), std::move(selectors)});
+                        item.key, CachedRasterPipeline{std::move(*item.compiled), std::move(item.selectors)});
                     if (item.shader_set >= raster_shader_has_pipeline.size()) {
                         raster_shader_has_pipeline.resize(item.shader_set + 1, 0);
                     }
@@ -4837,9 +4936,10 @@ struct DirectMetalBackend::Impl {
 
         Stats TakeStats() { return std::exchange(stats, Stats{}); }
     };
+    // Compile workers use these until async_pso_compiler joins them.
+    RasterSelectorProofs selector_proofs;
     std::unique_ptr<AsyncRasterPsoCompiler> async_pso_compiler;
     std::unordered_set<std::uint64_t> seen_raster_pass_sigs;
-    RasterSelectorProofs selector_proofs;
     PipelineShaderSets raster_shader_sets;
     PipelineShaderSets tessellation_shader_sets;
     using GeometryKey = std::tuple<std::size_t, MTLPixelFormat, MTLPixelFormat, bool, MetalColorPipelineState, bool>;
@@ -5095,6 +5195,111 @@ struct DirectMetalBackend::Impl {
         Stats TakeStats() { return std::exchange(stats, Stats{}); }
     };
     std::unique_ptr<AsyncTessPsoCompiler> async_tess_compiler;
+    // Line pipelines need two compute kernels and a render pipeline. Building one on the
+    // render thread stopped the game for most of a second when a race opened.
+    struct AsyncGeometryCompiler {
+        struct Job {
+            GeometryKey key;
+            MetalVerifiedGeometryPrograms programs;
+        };
+        struct Done {
+            GeometryKey key;
+            std::unique_ptr<MetalGeometryPipeline> compiled;
+        };
+        id<MTLDevice> device = nil;
+        MetalFunctionCache& functions;
+        MetalPipelineArchives& archives;
+        std::atomic_uint& active_compiles;
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::deque<Job> queue;
+        std::vector<Done> done;
+        bool stopping = false;
+        // Only the render thread uses these. A failed key is built once more in place,
+        // which reports the error the usual way.
+        std::set<GeometryKey> pending, failed;
+        std::thread worker;
+
+        AsyncGeometryCompiler(id<MTLDevice> dev, MetalFunctionCache& fn, MetalPipelineArchives& arch,
+                              std::atomic_uint& active)
+            : device(dev), functions(fn), archives(arch), active_compiles(active), worker([this] { Run(); }) {}
+        ~AsyncGeometryCompiler() {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            wake.notify_all();
+            worker.join();
+        }
+
+        void Run() {
+            pthread_set_qos_class_self_np(AsyncCompileQos(), 0);
+            for (;;) {
+                std::optional<Job> job;
+                {
+                    std::unique_lock lock(mutex);
+                    wake.wait(lock, [&] { return stopping || !queue.empty(); });
+                    if (stopping) return;
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                }
+                std::unique_ptr<MetalGeometryPipeline> compiled;
+                @autoreleasepool {
+                    VisibleCompileScope priority;
+                    active_compiles.fetch_add(1, std::memory_order_relaxed);
+                    const auto& [set, color, depth, stencil, blend, flip_y] = job->key;
+                    std::string ignored;
+                    compiled = MetalGeometryPipeline::Create(device, job->programs, color, depth, blend, flip_y,
+                                                             functions, archives, ignored, stencil);
+                    active_compiles.fetch_sub(1, std::memory_order_relaxed);
+                }
+                std::lock_guard lock(mutex);
+                done.push_back({std::move(job->key), std::move(compiled)});
+            }
+        }
+
+        // True while the pipeline is being built and its draws should be skipped.
+        bool Defer(const GeometryKey& key, const MetalVerifiedGeometryPrograms& programs) {
+            if (failed.contains(key)) return false;
+            if (!pending.insert(key).second) return true;
+            {
+                std::lock_guard lock(mutex);
+                queue.push_back({key, programs});
+            }
+            wake.notify_one();
+            return true;
+        }
+
+        void Merge(std::map<GeometryKey, std::unique_ptr<MetalGeometryPipeline>>& pipelines,
+                   std::atomic<std::uint64_t>& spirv_compiles) {
+            if (pending.empty()) return;
+            std::vector<Done> finished;
+            {
+                std::lock_guard lock(mutex);
+                finished.swap(done);
+            }
+            for (auto& item : finished) {
+                pending.erase(item.key);
+                if (item.compiled) {
+                    pipelines.try_emplace(item.key, std::move(item.compiled));
+                    spirv_compiles.fetch_add(4, std::memory_order_relaxed);
+                } else {
+                    failed.insert(item.key);
+                }
+            }
+        }
+    };
+    std::unique_ptr<AsyncGeometryCompiler> async_geometry_compiler;
+    // The last geometry submission stopped at a pipeline that is still being built.
+    bool geometry_deferred = false;
+    bool DeferGeometryPipeline(const GeometryKey& key, const MetalVerifiedGeometryPrograms& programs) {
+        if (!config.async_shader_compilation) return false;
+        if (!async_geometry_compiler) {
+            async_geometry_compiler = std::make_unique<AsyncGeometryCompiler>(
+                device, shader_functions, pipeline_archives, shader_compilations_active);
+        }
+        return async_geometry_compiler->Defer(key, programs);
+    }
     struct GuestSamplerHash {
         std::size_t operator()(const MetalGuestSampler& s) const noexcept {
             std::uint64_t h = 0xcbf29ce484222325ull;
@@ -5171,8 +5376,10 @@ struct DirectMetalBackend::Impl {
                                      std::size_t& bytes, std::size_t budget, bool compute, bool independent_ace,
                                      GetCommands&& begin_transfer) {
         static const bool enabled = [] {
+            // GT7 keeps its distant shadows in a partly resident map. Without this
+            // everything beyond the near cascade is drawn as if it were in shadow.
             const auto* env = std::getenv("ARMGT_METAL_SAMPLED_PRT_DEPTH");
-            return env && std::strcmp(env, "1") == 0;
+            return !env || std::strcmp(env, "0") != 0;
         }();
         if (!enabled || !depth.surface.IsSparseDepth16() || depth.crop ||
             depth.type != MetalGuestTextureType::Texture2D || depth.slices.first || depth.slices.count != 1 ||
@@ -7536,6 +7743,7 @@ void DirectMetalBackend::Shutdown() {
     impl_->async_compiler.reset();
     impl_->async_pso_compiler.reset();
     impl_->async_tess_compiler.reset();
+    impl_->async_geometry_compiler.reset();
     impl_->race_warmup.reset();
     impl_->async_compile_memory.reset();
     if (impl_->uma_graphics && impl_->memory_map) impl_->memory_map->SetBeforeRendererWrite({});
@@ -9596,9 +9804,6 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
                             seed_zero = true;
                             uniform_clear = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                             if (!uma_in_flight && !memory_map->HasFileAliases()) {
-                                if (known_uniform_fills.size() >= 2048) {
-                                    known_uniform_fills.erase(known_uniform_fills.begin());
-                                }
                                 known_uniform_fills.push_back({addr, total_bytes, 0u, false, graphics_srt_epoch});
                             }
                         } else if (enable_word_seed && backing.encoding == MetalColorEncoding::Rg11b10Float &&
@@ -10571,9 +10776,6 @@ bool DirectMetalBackend::Impl::PrepareStencilTexture(
                 }
                 is_uniform = IsUniformByte(tiled.data(), stride, uniform_val);
                 if (is_uniform && !memory_map->HasFileAliases()) {
-                    if (known_uniform_fills.size() >= 2048) {
-                        known_uniform_fills.erase(known_uniform_fills.begin());
-                    }
                     known_uniform_fills.push_back(
                         {start, stride, std::uint32_t{uniform_val} * 0x01010101u, false, graphics_srt_epoch});
                 }
@@ -11341,7 +11543,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         if (!async_pso_compiler && compilers.parallel.raster) {
             async_pso_compiler = std::make_unique<AsyncRasterPsoCompiler>(
                 background_threads, device, &shader_functions, &pipeline_archives, &shader_compilations_active,
-                race_warmup.get());
+                race_warmup.get(), selector_proofs);
         }
         if (!async_tess_compiler && compilers.parallel.patch) {
             async_tess_compiler = std::make_unique<AsyncTessPsoCompiler>(
@@ -11351,9 +11553,10 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         if (config.async_shader_compilation) {
             if (async_pso_compiler) {
                 async_pso_compiler->Merge(raster_pipelines, raster_shader_has_pipeline,
-                                          config.verified_raster_programs, selector_proofs, spirv_compiles);
+                                          config.verified_raster_programs, spirv_compiles);
             }
             if (async_tess_compiler) async_tess_compiler->Merge(tessellation_pipelines, spirv_compiles);
+            if (async_geometry_compiler) async_geometry_compiler->Merge(geometry_pipelines, spirv_compiles);
             if (compilers) {
                 if (!async_compiler) {
                     async_compile_memory = std::make_unique<MetalShaderInputMemory>(*memory_map);
@@ -11523,6 +11726,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
         &graphics_program_index, shader_code_epoch, depth_strides);
     const auto select_t1 = FastPerfNowNs();
     perf.select_ns += select_t1 - select_t0;
+    if (frame_cpu_trace.enabled) frame_cpu_trace.Submission(draws.size(), batches ? batches->size() : 0, select_t1 - select_t0);
     if (!batches) return false;
     InsertDeferredTargetLoads(*batches, deferred_target_loads);
     perf.draws += draws.size();
@@ -11956,7 +12160,10 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             if (!encoded) {
                 // No pipeline was created, so no unsupported shader ran. Preserve
                 // attachment clears and continue with the other draws and fences.
-                if (!unsupported_write()) { record_encode(); return false; }
+                if (!std::exchange(geometry_deferred, false) && !unsupported_write()) {
+                    record_encode();
+                    return false;
+                }
                 last_error.clear();
                 perf.skipped_raster_draws += pending.size();
                 if (!initialize_targets()) return false;
@@ -12226,7 +12433,6 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
             // The blit above leaves the CMASK fully expanded (all 0xff) in GPU stream order.
             // Remember that so later fast-clear checks on this target classify it without a
             // GPU round trip (EnsureCpuVisible) just to read back bytes we already know.
-            if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
             known_uniform_fills.push_back({address, size, 0xffffffffu, false, graphics_srt_epoch});
             frame.InvalidateGuestCopies(clear->surface.address, attachment->guest_bytes);
             InvalidateAttachmentCopies(address, size);
@@ -12551,6 +12757,11 @@ bool DirectMetalBackend::Impl::PrecomputeGeometryPass(
             const GeometryKey key{batch_meta.shader_set, color_fmt, depth_fmt, bool(target->stencil),
                                   blend, viewport->flip_vertex_y};
             auto pipeline = geometry_pipelines.find(key);
+            if (pipeline == geometry_pipelines.end() && DeferGeometryPipeline(key, verified)) {
+                // The ordinary path skips the draws and keeps the attachment clears.
+                batch_ok = false;
+                break;
+            }
             if (pipeline == geometry_pipelines.end()) {
                 const ScopedShaderCompilation compiling{shader_compilations_active};
                 auto compiled = MetalGeometryPipeline::Create(device, verified, color_fmt, depth_fmt, blend,
@@ -12935,6 +13146,10 @@ bool DirectMetalBackend::Impl::EncodeGeometrySubmission(
             key = GeometryKey{shader_set, color, depth, bool(target->stencil), blend, viewport->flip_vertex_y};
         }
         auto pipeline = geometry_pipelines.find(*key);
+        if (pipeline == geometry_pipelines.end() && DeferGeometryPipeline(*key, verified)) {
+            geometry_deferred = true;
+            return false;
+        }
         if (pipeline == geometry_pipelines.end()) {
             const ScopedShaderCompilation compiling{shader_compilations_active};
             const auto color = std::get<1>(*key);
@@ -27079,9 +27294,6 @@ bool DirectMetalBackend::Impl::FinishComputeBatch(PendingComputeBatch& batch, st
                         }
                         if (is_uniform) {
                             InvalidateKnownUniformFills(wb.address, wb.size);
-                            if (known_uniform_fills.size() >= 2048) {
-                                known_uniform_fills.erase(known_uniform_fills.begin());
-                            }
                             known_uniform_fills.push_back({wb.address, wb.size, word0, false, graphics_srt_epoch});
                             const bool exists = std::ranges::any_of(proven_uniform_fills, [&](const auto& e) {
                                 return e.key == *rec.pure_value_key;
@@ -30834,7 +31046,6 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                     const auto& wb = rec.writebacks[wi];
                     record_written({wb.address, wb.size});
                     if (writeback_fill_index == wi && proven_fill_word && !memory_map->HasFileAliases()) {
-                        if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
                         known_uniform_fills.push_back({wb.address, wb.size, *proven_fill_word, true, graphics_srt_epoch});
                     }
                 }
@@ -30926,9 +31137,6 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
                 InvalidateScanouts(r.address, r.size);
                 InvalidateKnownUniformFills(r.address, r.size);
                 if (uw.proven_fill_word) {
-                    if (known_uniform_fills.size() >= 2048) {
-                        known_uniform_fills.erase(known_uniform_fills.begin());
-                    }
                     known_uniform_fills.push_back({r.address, r.size, *uw.proven_fill_word, false, graphics_srt_epoch});
                 }
                 RecordHtileWrite(r.address, r.size);
@@ -31191,7 +31399,6 @@ bool DirectMetalBackend::Impl::ExecuteDmaOp(bool src_is_data, bool src_is_gds, b
                     PendingComputeBatch::AppendCoalesced(
                         frame->uma_writes, frame->uma_writes_min, frame->uma_writes_max, {dst_addr, num_bytes});
                     InvalidateKnownUniformFills(dst_addr, num_bytes);
-                    if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
                     known_uniform_fills.push_back({dst_addr, num_bytes, fill_data, false, graphics_srt_epoch});
                     cpu_sampled_textures.Invalidate(dst_addr, num_bytes);
                     InvalidateAttachmentCopies(dst_addr, num_bytes);
@@ -31292,7 +31499,6 @@ bool DirectMetalBackend::Impl::ExecuteDmaOp(bool src_is_data, bool src_is_gds, b
                             gpu_written_blocks.Add(dst_addr, num_bytes);
                             InvalidateKnownUniformFills(dst_addr, num_bytes);
                             if (src_is_data) {
-                                if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
                                 known_uniform_fills.push_back({dst_addr, num_bytes, fill_data, false, graphics_srt_epoch});
                             }
                             cpu_sampled_textures.Invalidate(dst_addr, num_bytes);
@@ -31511,7 +31717,6 @@ bool DirectMetalBackend::Impl::ExecuteDmaOp(bool src_is_data, bool src_is_gds, b
         InvalidateKnownUniformFills(dest.address, dest.size);
     }
     if (src_is_data && num_bytes >= 4 && (num_bytes % 4) == 0 && destinations.size() == 1) {
-        if (known_uniform_fills.size() >= 2048) known_uniform_fills.erase(known_uniform_fills.begin());
         known_uniform_fills.push_back({dst_addr, num_bytes, fill_data, false, graphics_srt_epoch});
     }
     RecordHtileWrite(dst_addr, num_bytes);

@@ -1,5 +1,14 @@
 # armGT releases
 
+## 0.3.12 · December 22, 2026
+
+- shadGT races run faster. macOS was running part of the renderer’s main thread on efficiency cores, so it now asks for performance cores. The renderer also does less work per draw, and the published build is optimized with a profile recorded during a race.
+- Fixed distant scenery and track being drawn as if in shadow, with a straight dark edge that moved with the car.
+- New shaders compile faster. They declare only the texture functions they use, which gives Metal’s compiler much less to read.
+- **Storage → Prepare Now** builds several pipelines at once, and its cache limit is now 4 GiB. The previous 1 GiB cache could fill up and stop saving new pipelines.
+- Shortened a freeze as a race opens by building line pipelines in the background.
+- Native runtime: GT7 1.71’s audio filter runs as native code. Other versions keep the original.
+
 ## 0.3.11 · December 21, 2026
 
 - New profiles with **Allow Debug Settings** off skip the automatic starter fleet on supported GT7 1.71 stages. Existing saves keep their cars and credits.

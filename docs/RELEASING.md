@@ -16,3 +16,14 @@ python3 scripts/check_source_release.py HEAD
 
 5. Mount the DMG read-only. Check the Applications link, artwork, both helpers and `codesign --verify --deep --strict` on the app. Compare it with the extracted update ZIP. Smoke-test using an isolated data folder. The Sparkle signature authenticates updates; it is not Apple notarization.
 6. Add the matching renderer source archives and generate `shasum -a 256 *.zip *.dmg *.tar.gz appcast.xml > SHA256SUMS.txt` in the output directory. Review every file for redistribution rights and private data. Tag the reviewed commit and upload all six assets to the same GitHub release. Do not edit the signed XML or recompress the ZIP. Verify the latest release feed and download checksums after publishing.
+
+## Profile-guided renderer
+
+The published shadGT renderer uses a profile recorded during a race. In testing it ran about 27% fewer instructions per frame on the submission thread. Builds without a profile work the same way but use more CPU.
+
+1. Configure a separate build with `-DARMGT_PGO_RECORD=/absolute/folder` and build `armgt-daemon`.
+2. Play through the home map, a race menu and at least a minute of racing with that daemon. Close the game normally so the profile is written.
+3. Run `xcrun llvm-profdata merge -o race.profdata /absolute/folder/*.profraw`.
+4. Set `ARMGT_PGO_PROFILE` to the absolute path of `race.profdata` before running `macos/build.sh`.
+
+Use the same checkout path and Xcode version for both builds. Functions that changed since recording lose their profile, so record again after large renderer changes. Keep the profile outside the repository.

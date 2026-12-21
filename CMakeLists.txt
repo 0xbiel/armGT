@@ -9,6 +9,23 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Release renderers can be tuned with a profile recorded during a race. See docs/RELEASING.md.
+set(ARMGT_PGO_RECORD "" CACHE PATH "Build an instrumented renderer that writes raw profiles to this folder")
+set(ARMGT_PGO_PROFILE "" CACHE FILEPATH "Optimize with this merged .profdata file and ThinLTO")
+if(ARMGT_PGO_RECORD AND ARMGT_PGO_PROFILE)
+    message(FATAL_ERROR "Set ARMGT_PGO_RECORD or ARMGT_PGO_PROFILE, not both")
+elseif(ARMGT_PGO_RECORD)
+    add_compile_options("-fprofile-generate=${ARMGT_PGO_RECORD}")
+    add_link_options("-fprofile-generate=${ARMGT_PGO_RECORD}")
+elseif(ARMGT_PGO_PROFILE)
+    if(NOT EXISTS "${ARMGT_PGO_PROFILE}")
+        message(FATAL_ERROR "ARMGT_PGO_PROFILE does not exist: ${ARMGT_PGO_PROFILE}")
+    endif()
+    add_compile_options("-fprofile-use=${ARMGT_PGO_PROFILE}" -flto=thin
+        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+    add_link_options("-fprofile-use=${ARMGT_PGO_PROFILE}" -flto=thin)
+endif()
+
 option(ARMGT_BUILD_TESTS "Build armGT unit, integration, and native renderer tests" ON)
 option(ARMGT_ENABLE_SHADGT_ARM64 "Build native arm64 shadGT GCN->SPIR-V recompiler bridge when shadGT sources exist" ON)
 option(ARMGT_BUILD_SHADGT_RENDERER "Build the native arm64 shadGT Vulkan renderer for the optional MoltenVK backend" OFF)

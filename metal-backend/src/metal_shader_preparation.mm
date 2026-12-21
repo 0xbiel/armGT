@@ -2,6 +2,7 @@
 #include "armgt/process_usage.h"
 #include "metal_msl_library.h"
 #include "metal_pipeline_catalog.h"
+#include "metal_slim_textures.h"
 #include "metal_stage_file.h"
 #include "metal_warm_record.h"
 
@@ -276,6 +277,7 @@ bool ValidLibrary(id<MTLDevice> device, const fs::path& path, const Job& job) {
 struct Slot {
     pid_t pid = -1;
     Job* job = nullptr;
+    bool slim = false;
     fs::path scratch, target;
 
     ~Slot() {
@@ -303,11 +305,19 @@ struct Slot {
         return false;
     }
 
-    bool Compile() {
+    bool Compile(bool allow_slim = true) {
         const auto input = scratch / "input.metal";
         const auto output = scratch / "result.metallib";
         MetalMslSource program;
         if (!job->source.Read(program.source) || msl::LibraryDigest(program) != job->digest) return false;
+        // The library is filed under its original source. Both forms build the same code.
+        slim = false;
+        if (allow_slim) {
+            if (auto text = metal::SlimTextures::Rewrite(program.source)) {
+                program.source = std::move(*text);
+                slim = true;
+            }
+        }
         std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(input.c_str(), "wb"), &std::fclose);
         if (!f || std::fwrite(program.source.data(), 1, program.source.size(), f.get()) != program.source.size() ||
             std::fclose(f.release())) return false;
@@ -329,6 +339,7 @@ struct Slot {
             ++p.compiled;
         } else {
             ::unlink((scratch / "result.metallib").c_str());
+            if (slim && Compile(false)) return;
             ++p.failed;
         }
     }
@@ -555,8 +566,7 @@ int Prepare(Progress& p, const fs::path& cache, const fs::path& seed) {
         OpenMetalSpirvMslCache({});
         if (p.limit || p.stop.load()) return p.End("cancelled", "", 130);
         if (result == pipeline_catalog::Result::Capacity) {
-            p.pipelines.skipped = p.pipelines.total - p.pipelines.ready;
-            return p.End("limited", "Reached the 1 GiB pipeline cache limit. Other pipelines will compile during play.", 3);
+            return p.End("limited", "Reached the 4 GiB pipeline cache limit. Other pipelines will compile during play.", 3);
         }
         if (result != pipeline_catalog::Result::Complete)
             return p.End("limited", "Could not save another pipeline block. Saved work is still usable.", 3);

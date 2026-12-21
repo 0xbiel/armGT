@@ -12,13 +12,16 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 
@@ -118,7 +121,10 @@ namespace {
 namespace fs = std::filesystem;
 constexpr std::size_t kBlock = 32;
 constexpr std::size_t kBlockBytes = 16u << 20;
-constexpr std::size_t kTotalBytes = 1024u << 20;
+constexpr unsigned kPipelineJobs = 4;
+// Room for every recipe at the usual 4 MiB per block. Blocks are opened on demand,
+// so this bounds disk use and not memory.
+constexpr std::size_t kTotalBytes = std::size_t{4096} << 20;
 constexpr auto kDirectory = "armgt_pso_v1";
 
 struct Loaded {
@@ -278,6 +284,7 @@ Result Prepare(id<MTLDevice> device, const fs::path& directory, const std::atomi
     File handle{::open(dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)};
     if (handle.fd < 0 || flock(handle.fd, LOCK_EX | LOCK_NB)) return Result::Unavailable;
     std::size_t used = 0;
+    bool full = false;
     for (std::size_t n = 0; n < kMaxEntries / kBlock; ++n)
         used += std::min(kTotalBytes, BlockBytes(BlockPath(dir, n)));
 
@@ -294,23 +301,50 @@ Result Prepare(id<MTLDevice> device, const fs::path& directory, const std::atomi
             std::uint32_t saved = old.mask & eligible;
             if (saved != eligible) {
                 const auto before = std::min(used, BlockBytes(path));
-                if (used - before > kTotalBytes - kBlockBytes) return Result::Capacity;
+                if (used - before > kTotalBytes - kBlockBytes) {
+                    // Later blocks may already be complete. Keep counting them.
+                    full = true;
+                    counts.ready += std::popcount(saved);
+                    counts.skipped += group.size() - std::popcount(saved);
+                    continue;
+                }
                 MetalFunctionCache functions;
                 functions.UsePrecompiledLibraries(directory);
                 MetalPipelineArchives previous(old.archive);
                 std::vector<MTLRenderPipelineDescriptor*> selected;
                 std::uint32_t live = 0;
-                for (std::size_t j = 0; j < group.size(); ++j) {
-                    if (!(eligible & (1u << j))) continue;
-                    if (!more()) return Result::Interrupted;
-                    @autoreleasepool {
-                        std::string error;
-                        MTLRenderPipelineDescriptor* descriptor = nil;
-                        if (!group[j].Replay(device, functions, error, old.archive ? &previous : nullptr,
-                                             &descriptor) || !descriptor) continue;
-                        selected.push_back(descriptor);
-                        live |= 1u << j;
+                // Most of this is waiting for the driver. Build a few at once, and
+                // keep the archive in recipe order whatever finishes first.
+                std::array<MTLRenderPipelineDescriptor*, kBlock> built{};
+                std::atomic_size_t next{0};
+                std::atomic_uint running{kPipelineJobs};
+                std::atomic_bool cancel{false};
+                {
+                    std::array<std::thread, kPipelineJobs> jobs;
+                    for (auto& job : jobs) job = std::thread([&] {
+                        for (std::size_t j; !cancel.load() && (j = next.fetch_add(1)) < group.size();) {
+                            if (!(eligible & (1u << j))) continue;
+                            @autoreleasepool {
+                                std::string error;
+                                MTLRenderPipelineDescriptor* descriptor = nil;
+                                if (group[j].Replay(device, functions, error, old.archive ? &previous : nullptr,
+                                                    &descriptor)) built[j] = descriptor;
+                            }
+                        }
+                        running.fetch_sub(1);
+                    });
+                    // Progress, limits and cancellation stay on this thread.
+                    while (running.load()) {
+                        if (!cancel.load() && !more()) cancel.store(true);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
+                    for (auto& job : jobs) job.join();
+                }
+                if (cancel.load()) return Result::Interrupted;
+                for (std::size_t j = 0; j < group.size(); ++j) {
+                    if (!built[j]) continue;
+                    selected.push_back(built[j]);
+                    live |= 1u << j;
                 }
                 if (!more()) return Result::Interrupted;
                 // Do not discard an earlier success on a transient compiler failure.
@@ -325,7 +359,8 @@ Result Prepare(id<MTLDevice> device, const fs::path& directory, const std::atomi
             counts.skipped += group.size() - std::popcount(saved);
         }
     }
-    return more() ? Result::Complete : Result::Interrupted;
+    if (!more()) return Result::Interrupted;
+    return full ? Result::Capacity : Result::Complete;
 }
 
 } // namespace armgt::pipeline_catalog

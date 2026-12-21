@@ -83,7 +83,7 @@ The session budget includes the libraries already on disk. Existing files are pr
 
 ### Opt-in Metal experiments
 
-These renderer environment settings default to off. Validate them separately before drawing conclusions about race performance.
+Except where noted, these renderer environment settings default to off. Validate them separately before drawing conclusions about race performance.
 
 | Setting | Scope and fallback |
 |---|---|
@@ -91,7 +91,7 @@ These renderer environment settings default to off. Validate them separately bef
 | `ARMGT_GPU_SPLIT_REDUCTIONS=1` | Lower a recognized single-workgroup reduction into two ordered dispatches. Use the original kernel until both pipelines and all resource checks are ready. |
 | `ARMGT_METAL_MERGE_COLOR_CLEAR=1` | Let the first full clear of an eligible, single-slice Rg11b10Float color target initialize recycled storage. Keep the render-pass boundary and every clear needed for preservation or aliasing. |
 | `ARMGT_METAL_PIXEL_SAMPLERS=1` | Use pixel-coordinate sampling only on matching pipelines and samplers. A mismatch keeps the normal sampling path. |
-| `ARMGT_METAL_SAMPLED_PRT_DEPTH=1` | Let graphics and compute shaders compare against the mapped tiles of a partially resident D16 texture. Unmapped tiles read as zero. A matching retained GPU image can supply a private depth copy. Only a single uncropped 2D slice up to 128 MiB is eligible. Unresolved writes, incompatible views and missing ownership keep the existing fallback. |
+| `ARMGT_METAL_SAMPLED_PRT_DEPTH=0` | On by default. Zero restores the old fallback for a partially resident D16 texture, which draws distant scenery as if it were in shadow. Otherwise shaders compare against the mapped tiles, unmapped tiles read as zero and a matching retained GPU image can supply a private depth copy. Only a single uncropped 2D slice up to 128 MiB is eligible. |
 
 Use `ARMGT_PROFILE_DEPTH_SAMPLERS=1` to check a run. In each `[armgt-depth-samples]` interval, `snapshots` counts sampled depth resolutions served through the texture cache, including hits. `uploads` and `upload_us` show how many needed fresh data and how long those uploads took. Check `fallback` separately. Inspect the same road, cars and scenery at several distances before calling a shadow defect fixed.
 

@@ -4,6 +4,10 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     target_link_libraries(test_aot_ime PRIVATE armgt_protocol)
     add_test(NAME aot_ime COMMAND test_aot_ime)
 
+    add_executable(test_aot_biquad test_aot_biquad.cpp)
+    target_include_directories(test_aot_biquad PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    add_test(NAME aot_biquad COMMAND test_aot_biquad)
+
     add_executable(test_aot_livery test_aot_livery.cpp)
     target_include_directories(test_aot_livery PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_livery COMMAND test_aot_livery)
@@ -219,6 +223,10 @@ if(TARGET armgt_metal_backend)
     target_include_directories(test_metal_archive_blocks PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
     add_test(NAME metal_archive_blocks COMMAND test_metal_archive_blocks)
     set_tests_properties(metal_archive_blocks PROPERTIES TIMEOUT 20)
+
+    add_executable(test_metal_slim_textures test_metal_slim_textures.cpp)
+    target_include_directories(test_metal_slim_textures PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
+    add_test(NAME metal_slim_textures COMMAND test_metal_slim_textures)
 
     add_executable(test_metal_color_seed_word test_metal_color_seed_word.cpp)
     target_include_directories(test_metal_color_seed_word PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")

@@ -5,6 +5,7 @@
 #include "metal_cache_limits.h"
 #include "metal_fragment_batch.h"
 #include "metal_fragment_hints.h"
+#include "metal_slim_textures.h"
 #include "armgt/metal_stage_budget.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -169,6 +170,38 @@ bool RewriteReadOnlyBuffersToConstant(std::string& src) {
 }
 
 
+// Compile with small texture declarations first. They produce the same code, but a
+// different OS toolchain may not accept them. Stop trying once it has refused a few
+// sources that build in their original form.
+class SlimCompiler {
+public:
+    static id<MTLLibrary> Build(id<MTLDevice> device, NSString* source, MTLCompileOptions* options, NSError** error) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("ARMGT_SLIM_TEXTURES");
+            return !value || std::strcmp(value, "0") != 0;
+        }();
+        bool refused = false;
+        if (enabled && refusals_.load(std::memory_order_relaxed) < 3) {
+            if (const auto slim = metal::SlimTextures::Rewrite(source.UTF8String)) {
+                NSString* text = [NSString stringWithUTF8String:slim->c_str()];
+                NSError* ignored = nil;
+                if (id<MTLLibrary> library = text ? [device newLibraryWithSource:text options:options error:&ignored] : nil) {
+                    return library;
+                }
+                refused = true;
+            }
+        }
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:error];
+        if (library && refused && refusals_.fetch_add(1, std::memory_order_relaxed) == 2) {
+            std::fprintf(stderr, "[armgt-msl] this Metal toolchain needs full texture declarations\n");
+        }
+        return library;
+    }
+
+private:
+    inline static std::atomic_uint refusals_{0};
+};
+
 } // namespace
 
 id<MTLFunction> CompileMetalFunction(id<MTLDevice> device, const MetalMslSource& program,
@@ -196,8 +229,7 @@ id<MTLFunction> CompileMetalFunction(id<MTLDevice> device, const MetalMslSource&
         compile_options.fastMathEnabled = NO;
     }
     NSError* metal_error = nil;
-    id<MTLLibrary> library =
-        [device newLibraryWithSource:source options:compile_options error:&metal_error];
+    id<MTLLibrary> library = SlimCompiler::Build(device, source, compile_options, &metal_error);
     if (!library) {
         SetMetalError(error, std::string(stage) + " MSL compilation failed", metal_error);
         return nil;
@@ -669,7 +701,7 @@ id<MTLFunction> MetalFunctionCache::CompileFragmentBatch(
                 if (!success) CompileProfile().lib_n.fetch_add(1, std::memory_order_relaxed);
             }
         } attempt;
-        id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
+        id<MTLLibrary> library = SlimCompiler::Build(device, source, options, &error);
         if (!library || error || library.functionNames.count != count + 1) return nil;
         id<MTLFunction> first = nil;
         for (std::size_t i = 0; i <= count; ++i) {

@@ -25,7 +25,8 @@ case ${1:-} in
     cmake -S . -B "$output/$branch" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
       -DARMGT_CPU_ONLY=OFF -DARMGT_BUILD_TESTS=OFF -DARMGT_BUILD_SHADGT_RENDERER=OFF \
       -DARMGT_ENABLE_SHADGT_ARM64="$shadgt" \
-      -DARMGT_SHADGT_DIR="${ARMGT_SHADGT_DIR:-}" -DARMGT_SPIRV_ROOT="${ARMGT_SPIRV_ROOT:-$(brew --prefix)}"
+      -DARMGT_SHADGT_DIR="${ARMGT_SHADGT_DIR:-}" -DARMGT_SPIRV_ROOT="${ARMGT_SPIRV_ROOT:-$(brew --prefix)}" \
+      -DARMGT_PGO_PROFILE="${ARMGT_PGO_PROFILE:-}"
     cmake --build "$output/$branch" --target armgt-daemon-app --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
     ;;
   *) echo 'Usage: bash macos/build.sh [--launcher-only]' >&2; exit 2;;

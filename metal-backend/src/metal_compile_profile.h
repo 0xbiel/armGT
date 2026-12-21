@@ -75,7 +75,8 @@ inline qos_class_t AsyncReaderQos() noexcept {
 #endif
 
 // Spare the render thread under a flood of misses, but don't leave every
-// currently visible material at background QoS. Share two slots across the
+// currently visible material at background QoS. Share a few slots (four unless
+// ARMGT_VISIBLE_COMPILE_SLOTS says otherwise) across the
 // raster, tessellation and shader workers. Never queue or block for a slot.
 class VisibleCompileScope {
 public:
@@ -88,9 +89,14 @@ public:
         if (!enabled || !live) return;
         const auto qos = AsyncCompileQos();
         if (qos != QOS_CLASS_BACKGROUND && qos != QOS_CLASS_UTILITY) return;
+        static const unsigned slots = [] {
+            const auto* v = std::getenv("ARMGT_VISIBLE_COMPILE_SLOTS");
+            const auto n = v ? std::strtoul(v, nullptr, 10) : 0ul;
+            return n >= 1 && n <= 16 ? static_cast<unsigned>(n) : 4u;
+        }();
         auto count = active.load(std::memory_order_relaxed);
         do {
-            if (count >= 2) return;
+            if (count >= slots) return;
         } while (!active.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
         if (pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0) != 0) {
             active.fetch_sub(1, std::memory_order_relaxed);

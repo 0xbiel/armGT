@@ -2,6 +2,7 @@
 #include "aot_runtime_api.hpp"
 #include "aot_direct_output.hpp"
 #include "aot_target_index.hpp"
+#include "aot_biquad.hpp"
 #include "aot_livery.hpp"
 #include "aot_local_shop.hpp"
 #include "aot_race_options.hpp"
@@ -1112,6 +1113,19 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                     else fitOriginal(s);
                 });
             }
+        }
+    }
+    if (!std::getenv("ARMGT_DISABLE_BIQUAD_SIMD") && !runtime.coverage.file) {
+        namespace bq = armgt::aot::biquad;
+        static Runtime::TargetFn original;
+        const auto pc = desc->executable_base + bq::entry;
+        const auto* text = reinterpret_cast<const unsigned char*>(pc);
+        constexpr size_t length = bq::end - bq::entry;
+        if (runtime.lookup_fast_target(pc) && armgt::aot::accessible(text, length, VM_PROT_READ) &&
+            bq::matches({text, length})) {
+            original = runtime.override_fast_target(pc, [](ThreadState* s) {
+                if (!armgt::aot::biquad::run(*s)) original(s);
+            });
         }
     }
     if (std::getenv("ARMGT_LOCAL_SHOP_FILE")) {

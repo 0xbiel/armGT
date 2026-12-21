@@ -19,28 +19,48 @@ struct RasterSelectorProofs {
     MetalSelectorProofs<MetalVertexByteSelector> vertex;
 };
 
+// Everything a proof reads from the verified profiles. A compile worker can own
+// this copy while the render thread keeps appending profiles.
+struct RasterCubeProofInputs {
+    struct Image { std::uint32_t descriptor_set, descriptor_binding; };
+    MetalShaderWords vertex, fragment;
+    std::uint64_t vertex_hash = 0, fragment_hash = 0;
+    std::vector<Image> images;
+
+    RasterCubeProofInputs() = default;
+    explicit RasterCubeProofInputs(const MetalVerifiedRasterPrograms& programs) {
+        if (!programs.fragment) return;
+        for (const auto& image : programs.fragment->images) {
+            if (image.type != MetalGuestTextureType::Texture2DArray || image.writable || image.sampled_layer_prefix) continue;
+            images.push_back({image.descriptor_set, image.descriptor_binding});
+        }
+        if (images.empty()) return;
+        const auto& ps = programs.fragment->program;
+        const auto& vs = programs.vertex.program;
+        vertex = vs.spirv;
+        fragment = ps.spirv;
+        vertex_hash = vs.orb_hash.value_or(vs.spirv.Hash());
+        fragment_hash = ps.orb_hash.value_or(ps.spirv.Hash());
+    }
+};
+
 inline std::vector<RasterCubeSelector> ProveRasterCubeSelectors(
-    const MetalVerifiedRasterPrograms& programs, const MetalRasterPipeline& pipeline, RasterSelectorProofs& fallback) {
-    auto& proofs = pipeline.SelectorProofs(fallback);
+    const RasterCubeProofInputs& input, const MetalRasterPipeline& pipeline, RasterSelectorProofs& fallback) {
     std::vector<RasterCubeSelector> selectors;
-    if (!programs.fragment) return selectors;
+    if (input.images.empty()) return selectors;
+    auto& proofs = pipeline.SelectorProofs(fallback);
     const auto fragment = pipeline.FragmentBindings();
     const auto vertex = pipeline.VertexBindings();
-    const auto& ps = programs.fragment->program;
-    const auto& vs = programs.vertex.program;
-    const auto frag_hash = ps.orb_hash.value_or(ps.spirv.Hash());
-    const auto vert_hash = vs.orb_hash.value_or(vs.spirv.Hash());
-    for (const auto& image : programs.fragment->images) {
-        if (image.type != MetalGuestTextureType::Texture2DArray || image.writable || image.sampled_layer_prefix) continue;
+    for (const auto& image : input.images) {
         const auto sampled = std::ranges::find_if(fragment, [&](const auto& binding) {
             return binding.descriptor_set == image.descriptor_set && binding.descriptor_binding == image.descriptor_binding &&
                 binding.kind == MetalTessellationResourceKind::Texture;
         });
         if (sampled == fragment.end()) continue;
-        const auto consumer = proofs.fragment.Lookup(ps.spirv, frag_hash,
+        const auto consumer = proofs.fragment.Lookup(input.fragment, input.fragment_hash,
             image.descriptor_set, image.descriptor_binding, ProveMetalSampledCubeSelector);
         if (!consumer) continue;
-        const auto source = proofs.vertex.Lookup(vs.spirv, vert_hash,
+        const auto source = proofs.vertex.Lookup(input.vertex, input.vertex_hash,
             consumer->location, consumer->component, ProveMetalVertexByteSelector);
         if (!source) continue;
         const auto fetched = std::ranges::find_if(vertex, [&](const auto& binding) {
@@ -53,6 +73,11 @@ inline std::vector<RasterCubeSelector> ProveRasterCubeSelectors(
         }
     }
     return selectors;
+}
+
+inline std::vector<RasterCubeSelector> ProveRasterCubeSelectors(
+    const MetalVerifiedRasterPrograms& programs, const MetalRasterPipeline& pipeline, RasterSelectorProofs& fallback) {
+    return ProveRasterCubeSelectors(RasterCubeProofInputs(programs), pipeline, fallback);
 }
 
 } // namespace armgt
