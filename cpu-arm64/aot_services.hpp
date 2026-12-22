@@ -84,6 +84,8 @@ bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t ar
 uint64_t current_guest_thread();
 uint64_t current_guest_pc();
 uint64_t current_guest_sp();
+// Registers and nearby stack of the guest code on this thread, for the crash log.
+void write_guest_state(int fd);
 // Ensures guest pages targeted by host kernel syscalls (read/pread/write/pwrite)
 // have host read/write permissions lifted if GPU write-watch or ownership protected them.
 bool prepare_guest_memory_access(const void* ptr, size_t size, bool is_write);

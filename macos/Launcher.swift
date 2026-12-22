@@ -42,6 +42,177 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var notice: String?
     @Published var stopping = false
     @Published var preparation: ShaderProgress?
+    @Published var stageBuild: StageBuild?
+    /// The LAN Battle relay this Mac is hosting. It lasts until Stop or until armGT quits.
+    @Published var relay: LANRelay?
+
+    func host(on address: String) async -> Bool {
+        let next = LANRelay()
+        do {
+            _ = try await next.start(on: address)
+            relay?.stop()
+            relay = next
+            notice = nil
+            return true
+        } catch {
+            notice = error.localizedDescription
+            return false
+        }
+    }
+    func stopHosting() {
+        stopServer()
+        relay?.stop()
+        relay = nil
+    }
+    @Published var server: Process?
+    @Published var serverInfo: LANServer?
+    @Published var serverState = LANServer.State.starting
+    @Published var serverVisible = false
+    @Published var serverPhase = LANServer.Phase.preparing
+    @Published var serverAsked = false
+    private var reopen: (Session, LANServer)?
+    /// GT7 keeps a room's race until the room closes, so changing it opens a new one.
+    func reopenServer(_ config: Session, _ info: LANServer) {
+        guard server != nil else { return }
+        reopen = (config, info)
+        stopServer()
+    }
+    func ask(_ request: LANServer.Request) {
+        guard let info = serverInfo, !serverAsked else { return }
+        serverAsked = true
+        Task { @MainActor in
+            do { try await info.send(request); notice = nil } catch { notice = error.localizedDescription }
+            serverAsked = false
+        }
+    }
+
+    /// Runs GT7 as a hidden host, so people on this Mac can race in the room as well.
+    func startServer(_ config: Session, _ info: LANServer) {
+        guard server == nil, task == nil else { return }
+        do {
+            if let error = config.inputError { throw LaunchError(error) }
+            guard LANServer.valid(info.room), info.race.valid else { throw LaunchError("Check the room name and race settings.") }
+            try config.checkRenderer()
+            try info.prepare(from: config.playerData)
+            var environment = config.environment
+            environment["ARMGT_USER_NAME"] = "Server"
+            environment["ARMGT_PROGRESS_FILE"] = nil
+            let proc = try launch(config, config.arguments(for: info), environment, log: info.log)
+            proc.terminationHandler = { process in
+                let status = process.terminationStatus
+                Task { @MainActor in
+                    let asked = self.serverStopping
+                    self.server = nil
+                    self.serverInfo = nil
+                    self.serverStopping = false
+                    let next = self.reopen
+                    self.reopen = nil
+                    if asked, !self.quitting, let next { return self.startServer(next.0, next.1) }
+                    if !asked { self.notice = "The server closed (\(status)). Check server/session.log in the data folder." }
+                    self.finishQuitting()
+                }
+            }
+            try proc.run()
+            server = proc
+            serverInfo = info
+            serverState = .starting
+            serverVisible = false
+            serverPhase = .preparing
+            notice = nil
+            Task { @MainActor in
+                while server === proc {
+                    serverState = info.state
+                    serverVisible = info.visible
+                    serverPhase = info.phase
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+        } catch { notice = error.localizedDescription }
+    }
+    private var serverStopping = false
+    func stopServer() {
+        guard let server, server.isRunning, !serverStopping else { return }
+        serverStopping = true
+        kill(server.processIdentifier, SIGINT)
+    }
+    func showServer(_ visible: Bool) {
+        do { try serverInfo?.show(visible) } catch { notice = error.localizedDescription }
+    }
+    private func finishQuitting() {
+        if quitting && task == nil && server == nil { NSApp.reply(toApplicationShouldTerminate: true) }
+    }
+    private func launch(_ config: Session, _ arguments: [String], _ environment: [String: String], log: URL) throws -> Process {
+        guard let python = Session.python3,
+              let script = Bundle.main.url(forResource: "launch_gt7_armgt", withExtension: "py") else {
+            throw LaunchError("Install Python 3.10+ (brew install python) and check the launcher’s support files.")
+        }
+        let work = config.data.appendingPathComponent("tmp")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data().write(to: log, options: .atomic)
+        let output = try FileHandle(forWritingTo: log)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: python)
+        proc.arguments = ["-E", "-s", "-B", "-u", script.path] + arguments
+        proc.environment = environment
+        proc.currentDirectoryURL = config.data
+        proc.standardOutput = output
+        proc.standardError = output
+        proc.standardInput = FileHandle.nullDevice
+        return proc
+    }
+
+    /// Builds a stage. A current one is only read, and stays beside the new one.
+    func buildStage(_ config: Session, tools: GameTools, done: @escaping (String) -> Void) {
+        guard task == nil else { return }
+        do {
+            let info = Bundle.main.infoDictionary
+            guard let version = info?["CFBundleShortVersionString"] as? String, let build = info?["CFBundleVersion"] as? String else { return }
+            let lock = try Session.lockSession()
+            try FileManager.default.createDirectory(at: config.data, withIntermediateDirectories: true)
+            let log = config.data.appendingPathComponent("stage.log")
+            try Data().write(to: log, options: .atomic)
+            let output = try FileHandle(forWritingTo: log)
+            let first = config.stage.isEmpty
+            let home = config.data.deletingLastPathComponent().appendingPathComponent("stages/aot-stage")
+            if first { try FileManager.default.createDirectory(at: home.deletingLastPathComponent(), withIntermediateDirectories: true) }
+            let folder = StageBuild.folder(beside: first ? home.path : config.stage, version: version)
+            let proc = Process(), pipe = Pipe()
+            proc.executableURL = URL(fileURLWithPath: tools.python)
+            proc.arguments = StageBuild.arguments(tools, stage: config.stage, game: config.game, folder: folder, build: build)
+            proc.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("ARMGT_") && !$0.key.hasPrefix("PYTHON") }
+            proc.currentDirectoryURL = config.data
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = pipe
+            proc.standardError = output
+            try proc.run()
+            task = proc
+            stageBuild = StageBuild()
+            notice = nil
+            Task { @MainActor in
+                do {
+                    for try await line in pipe.fileHandleForReading.bytes.lines {
+                        self.stageBuild?.read(line)
+                        try? output.write(contentsOf: Data((line + "\n").utf8))
+                    }
+                } catch { if proc.isRunning { kill(proc.processIdentifier, SIGINT) } }
+                await Task.detached { proc.waitUntilExit() }.value
+                try? lock.close()
+                try? output.close()
+                if proc.terminationStatus == 0 {
+                    done(folder.path)
+                    self.notice = "Your new stage is ready and selected. The first start takes longer than usual." + (first ? "" : " The old one is still in \(URL(fileURLWithPath: config.stage).lastPathComponent), in case you need it.")
+                } else if self.stopping {
+                    self.notice = first ? "Stage build cancelled." : "Stage rebuild cancelled. Your current stage is unchanged."
+                } else {
+                    self.notice = (first ? "The stage wasn’t built. " : "The stage wasn’t rebuilt, and your current one is unchanged. ") + (self.stageBuild?.failure ?? "Check stage.log in the data folder.")
+                }
+                self.stageBuild = nil
+                self.task = nil
+                self.stopping = false
+                self.finishQuitting()
+            }
+        } catch { notice = error.localizedDescription }
+    }
 
     func prepare(_ config: Session) {
         guard task == nil, config.renderer == .main else { return }
@@ -79,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 self.preparation = nil
                 self.task = nil
                 self.stopping = false
-                if self.quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+                self.finishQuitting()
             }
         } catch { notice = error.localizedDescription }
     }
@@ -89,8 +260,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         installing?.cancel()
-        guard task != nil else { return .terminateNow }
+        guard task != nil || server != nil else { return .terminateNow }
         quitting = true
+        stopServer()
         stop()
         return .terminateLater
     }
@@ -109,20 +281,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
             _ = try config.players.profiles(in: config.data)
             try config.checkRenderer()
-            let fm = FileManager.default
-            guard let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: Session.executable),
-                  let script = Bundle.main.url(forResource: "launch_gt7_armgt", withExtension: "py") else {
-                throw LaunchError("Install Python 3.10+ (brew install python) and check the launcher’s support files.")
-            }
-            let work = config.data.appendingPathComponent("tmp")
-            try fm.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let log = config.data.appendingPathComponent("session.log")
-            try Data().write(to: log, options: .atomic)
-            let output = try FileHandle(forWritingTo: log)
-            defer { try? output.close() }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = ["-E", "-s", "-B", "-u", script.path] + config.arguments
             var environment = config.environment
             if config.players.mode == .controller || config.players.mode == .swapped {
                 let pads = GCController.controllers().filter { $0.extendedGamepad != nil }
@@ -130,11 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                     environment["ARMGT_P1_MODEL"] = pads[config.players.mode == .swapped ? 1 : 0].productCategory
                 }
             }
-            proc.environment = environment
-            proc.currentDirectoryURL = config.data
-            proc.standardOutput = output
-            proc.standardError = output
-            proc.standardInput = FileHandle.nullDevice
+            let proc = try launch(config, config.arguments, environment, log: config.data.appendingPathComponent("session.log"))
             proc.terminationHandler = { process in
                 let status = process.terminationStatus
                 Task { @MainActor in
@@ -144,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                     else { self.notice = "Session ended (\(status)). Check session.log and renderer.log in the data folder." }
                     let finished = self.stopping || status == 0
                     self.stopping = false
-                    if self.quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+                    if self.quitting { self.finishQuitting() }
                     else if finished && autoPrepare && config.renderer == .main { self.prepare(config) }
                 }
             }
@@ -166,6 +320,11 @@ struct Launcher: View {
     @AppStorage("modules") var modules = ""
     @State private var players = LocalPlayers()
     @State private var lan = PrivateLAN()
+    @State private var lanMode = LANMode.off
+    @State private var checkingLAN = false
+    @AppStorage("announceRoom") private var announceRoom = true
+    @State private var roomID = UUID().uuidString
+    @AppStorage("sharedMemoryGB") private var sharedMemory = SharedMemory.standard
     @State private var profiles: [UUID?: DriverProfile] = [:]
     @State private var switching = false
     @State private var labels: [UUID?: String] = [:]
@@ -177,6 +336,8 @@ struct Launcher: View {
     @AppStorage("dataRoot") var dataRoot = ""
     @AppStorage("hud") var hud = true
     @AppStorage("autoRuntimeUpdates") var autoRuntimeUpdates = true
+    @AppStorage("fasterGameCode") var fasterGameCode = false
+    @State var codeProgress: Int?
     @AppStorage("autoPrepareShaders") var autoPrepare = true
     @State private var confirmPreparation = false
     @AppStorage("waitForShaders") var waitForShaders = false
@@ -188,10 +349,11 @@ struct Launcher: View {
     @AppStorage("trustedPaths") var trustedPaths = Data()
     @State private var showTrust = false
     enum Page: String, CaseIterable {
-        case overview = "Overview", files = "Game files", graphics = "Graphics", storage = "Storage"
+        case overview = "Overview", lan = "LAN Battle", files = "Game files", graphics = "Graphics", storage = "Storage"
         var symbol: String {
             switch self {
             case .overview: "square.grid.2x2"
+            case .lan: "person.2.wave.2"
             case .files: "folder"
             case .graphics: "display"
             case .storage: "internaldrive"
@@ -234,19 +396,32 @@ struct Launcher: View {
         let size = resolution.size(screenPixels: screenPixels)
         return GraphicsOptions(width: size.width, height: size.height, upscaler: upscaler, frameGeneration: frameGeneration)
     }
+    var hasGameCodeTools: Bool { Bundle.main.url(forResource: "fuse_stage", withExtension: "py", subdirectory: "cpu") != nil }
     var hasRuntimeUpdate: Bool { Bundle.main.url(forResource: "runtime", withExtension: "a") != nil }
+    /// Without a server, this Mac's game is the host itself.
+    private var playerLAN: PrivateLAN {
+        var value = lan
+        value.host = lanMode == .host && app.server == nil
+        return value
+    }
     var config: Session {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
-                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, players: players,
-                lan: renderer == .main && players.mode == .solo ? lan : PrivateLAN(), waitForShaders: waitForShaders)
+                data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, joinFunctions: fasterGameCode, players: players,
+                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, tools: GameTools.bundled)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
-    var busy: Bool { app.task != nil || clearing || job != nil }
+    var busy: Bool { app.task != nil || clearing || job != nil || checkingLAN }
     var status: String {
+        if checkingLAN { return "Connecting to LAN Battle…" }
         if app.preparation != nil { return app.stopping ? "Cancelling…" : "Preparing shaders…" }
-        if app.task != nil { return app.stopping ? "Stopping…" : "Session active" }
+        if let build = app.stageBuild { return app.stopping ? "Cancelling…" : "Building stage… \(build.permille / 10)%" }
+        if app.task != nil {
+            if app.stopping { return "Stopping…" }
+            if let codeProgress { return "Preparing faster game code… \(codeProgress)%" }
+            return "Session active"
+        }
         if clearing { return "Clearing shader cache…" }
         if let job { return job.phase }
         if validation != nil { return validation == "Checking your folders…" ? "Checking setup…" : "Setup needed" }
@@ -263,9 +438,27 @@ struct Launcher: View {
         if confirmed {
             trustedPaths = selection
             Session.clearQuarantine(config.daemon)
+            Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Helpers/armgt-fuse")
+            Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Resources/cpu")
         }
-        app.play(config, autoPrepare: autoPrepare)
-        if app.task != nil { lan = PrivateLAN() }
+        guard config.lan.enabled else { return app.play(config, autoPrepare: autoPrepare) }
+        // Without its relay the game would start with LAN Battle missing. Say so instead.
+        guard let endpoint = config.lan.endpoint else {
+            app.notice = lanMode == .host ? "Open your room first, or turn LAN Battle off." :
+                "Choose a room on the LAN Battle page first, or turn LAN Battle off."
+            return
+        }
+        guard app.server == nil || app.serverState == .open else {
+            app.notice = "Your server is still opening its room. Press Play when it says Room open."
+            return
+        }
+        checkingLAN = true
+        Task {
+            let found = await LANRelay.reachable(endpoint)
+            checkingLAN = false
+            if found { app.play(config, autoPrepare: autoPrepare) }
+            else { app.notice = "Couldn’t reach the host. Check that they’re still hosting, that you’re on the same network or VPN, and that armGT is allowed under System Settings → Privacy & Security → Local Network." }
+        }
     }
     func select(_ label: String, _ path: Binding<String>, file: Bool = false, importGame: Bool = false) {
         let panel = NSOpenPanel()
@@ -441,6 +634,7 @@ struct Launcher: View {
                         }
                         switch page {
                         case .overview: overview
+                        case .lan: lanPage
                         case .files: files
                         case .graphics: graphics
                         case .storage: storage
@@ -532,6 +726,7 @@ struct Launcher: View {
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in validationID += 1; refreshID += 1 }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in validationID += 1; refreshID += 1 }
         .sheet(isPresented: $showGuide) { guide }
+        .onChange(of: announcement, initial: true) { _, room in app.relay?.announce(room) }
     }
 
     private var switchUserButton: some View {
@@ -617,6 +812,13 @@ struct Launcher: View {
         HStack(spacing: 8) {
             Circle().fill(busy || validation == nil ? Color.mint : Color.orange).frame(width: 7, height: 7)
             Text(status).font(.system(size: 12, weight: .medium))
+                .task(id: app.task != nil) {
+                    codeProgress = nil
+                    while app.task != nil, !Task.isCancelled {
+                        codeProgress = (try? String(contentsOf: config.progressFile, encoding: .utf8)).flatMap { Int($0) }
+                        try? await Task.sleep(for: .seconds(1))
+                    }
+                }
             Spacer()
             Button("Open Data", systemImage: "folder") { revealData() }.buttonStyle(.borderless).foregroundStyle(.secondary)
             if app.task == nil {
@@ -624,7 +826,7 @@ struct Launcher: View {
                     .buttonStyle(.borderedProminent).tint(Color(red: 0.08, green: 0.39, blue: 0.96))
                     .keyboardShortcut(.defaultAction).disabled(validation != nil || busy)
             } else {
-                Button(app.preparation == nil ? "Stop" : "Cancel", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
+                Button(app.preparation == nil && app.stageBuild == nil ? "Stop" : "Cancel", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
             }
         }.padding(.horizontal, 20).frame(height: 52)
     }
@@ -737,7 +939,7 @@ struct Launcher: View {
         }
     }
 
-    private var driverPanel: some View {
+    @ViewBuilder private var driverPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Local accounts").font(.headline)
@@ -787,31 +989,54 @@ struct Launcher: View {
             if renderer == .main {
                 Button("Players and controllers", systemImage: "gamecontroller", action: showUsers)
                     .buttonStyle(.borderless).disabled(driver != savedDriver)
-                if players.mode == .solo {
-                    DisclosureGroup("Private LAN Battle · Experimental") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Use a trusted LAN or private VPN. Two games joined a room on one Mac. Racing across Macs is unverified.")
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Toggle("Enable for this session", isOn: $lan.enabled)
-                            if lan.enabled {
-                                HStack {
-                                    SecureField("Private relay invite", text: $lan.invite)
-                                    Stepper("Player \(lan.slot)", value: $lan.slot, in: 1...16)
-                                }
-                                Toggle("I’ll create the room", isOn: $lan.host)
-                                Text(lan.endpoint == nil ? "Paste the ARMGT_LAN line from your relay." :
-                                     "Use a different player number on each Mac. Open Multiplayer → LAN Battle.")
-                                Text(lan.host
-                                     ? "Choose Create Room and use a name like armGT1. At Preparing Room, open the crown menu and choose Allow Track Entry."
-                                     : "Choose Search Session to find your friend’s room.")
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }.font(.callout).padding(.top, 6)
-                    }
-                }
             }
         }.panel().disabled(busy || driverFolder != config.data)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LAN Battle").font(.headline)
+                Spacer()
+                Button(app.relay == nil ? "Host or join" : "Manage") { page = .lan }.buttonStyle(.borderless)
+            }
+            Text(app.relay == nil ? "Race friends on your network, without PSN." :
+                 app.server == nil ? "Hosting from your own game." :
+                 app.serverState == .open ? "Your room is open: \(app.serverPhase.label.lowercased())." : app.serverState.label)
+                .font(.callout).foregroundStyle(.secondary)
+        }.panel()
+    }
+    @ViewBuilder var lanPage: some View {
+        if renderer == .main && players.mode == .solo {
+            LANPage(mode: Binding(get: { lanMode }, set: { next in
+                        guard next != lanMode else { return }
+                        app.stopHosting()
+                        lanMode = next
+                        lan = PrivateLAN(enabled: next != .off)
+                    }), invite: $lan.invite,
+                    problem: validation != nil ? "Finish setting up your game files first." :
+                        trustedPaths != selection ? "Press Play once first to confirm your game files." : nil,
+                    busy: busy, serverFolder: root.appendingPathComponent("server"),
+                    openServer: openServer, play: { play() })
+        } else {
+            heading("LAN Battle", "Race friends on your network, without PSN.")
+            VStack(alignment: .leading, spacing: 10) {
+                Text(renderer == .main ? "LAN Battle needs one player per Mac. Turn off split screen first." : "LAN Battle needs the shadGT renderer.").font(.callout)
+                if renderer != .main { Button("Use shadGT") { renderer = .main }.disabled(busy) }
+            }.panel()
+        }
+    }
+    /// What other Macs on the network see, or nil while the room is hidden.
+    private var announcement: LANRoom? {
+        guard announceRoom, let invite = app.relay?.invite else { return nil }
+        let endpoint = String(invite.dropFirst("ARMGT_LAN=".count))
+        guard let info = app.serverInfo else { return LANRoom(id: roomID, host: savedDriver.name, invite: endpoint) }
+        return LANRoom(id: roomID, host: savedDriver.name, room: info.room, track: info.race.track, laps: info.race.laps,
+                       open: app.serverState == .open, invite: endpoint)
+    }
+    /// The server takes the host's seat. This Mac's game joins like any other.
+    private func openServer(_ info: LANServer) {
+        var session = config
+        session.lan = lan
+        session.lan.host = true
+        if app.server == nil { app.startServer(session, info) } else { app.reopenServer(session, info) }
     }
     var rendererPicker: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -827,29 +1052,45 @@ struct Launcher: View {
     @ViewBuilder var files: some View {
         heading("Game files", "Choose the files for your copy of CUSA24769 v1.71. They stay where they are.")
         VStack(alignment: .leading, spacing: 14) {
-            row("gamecontroller", "Game folder", "Choose a folder or drop it here", $game, importGame: true)
+            row("gamecontroller", "Game folder", "Choose a folder or drop it here", $game, importGame: true).disabled(busy)
             Divider()
-            row("cpu", "Native stage", "The folder containing armgt-game and runtime/", $stage)
+            row("cpu", "Native stage", "The folder containing armgt-game and runtime/", $stage).disabled(busy)
+            if GameTools.bundled != nil {
+                StageRow(stage: stage, build: app.stageBuild, stopping: app.stopping, ready: !busy && app.server == nil && Session.folder(game),
+                         start: buildStage, cancel: app.stop)
+            }
             Divider()
             if hasRuntimeUpdate {
-                Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates)
+                Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates).disabled(busy)
                 Text("Uses the runtime included with this launcher. Keeps the previous library as a backup and leaves the compiled game untouched. Requires Xcode command line tools and FreeType.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
+                if hasGameCodeTools {
+                    Toggle("Faster game code", isOn: $fasterGameCode).disabled(busy || !autoRuntimeUpdates)
+                    Text("Optional. Lowers how much CPU the game needs in races. The next Play takes a few minutes, once, to build it from your own game files. The original code stays in the stage, and turning this off restores it on the next Play. Needs about 2.5 GB free next to the stage.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Divider()
+                }
             }
-            row("display", "\(renderer.rawValue) renderer", "armGT Renderer.app or armgt-daemon", renderer == .main ? $mainPath : $directPath, file: true)
-        }.panel().disabled(busy)
+            row("display", "\(renderer.rawValue) renderer", "armGT Renderer.app or armgt-daemon", renderer == .main ? $mainPath : $directPath, file: true).disabled(busy)
+        }.panel()
         Label("Drop an extracted game folder, its param.sfo or your .pkg here.", systemImage: "square.and.arrow.down")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         packagePanel
         VStack(alignment: .leading, spacing: 14) {
             Text("Optional files").font(.headline)
-            row("hammer", "Compiler checkout", "Trusted armGT source folder for on-demand compilation", $checkout, optional: true)
+            row("hammer", "Compiler checkout", GameTools.bundled == nil ? "Trusted armGT source folder for on-demand compilation" : "Not needed. For developers testing their own compiler", $checkout, optional: true)
             Divider()
             row("textformat", "Fonts", "Use the stage’s fallback fonts", $fonts, optional: true)
             Divider()
             row("shippingbox", "System modules", "No system folder required", $modules, optional: true)
         }.panel().disabled(busy)
+    }
+    private func buildStage() {
+        guard !busy, let tools = GameTools.bundled else { return }
+        Session.clearQuarantine(tools.compiler.resolvingSymlinksInPath().path)
+        Session.clearQuarantine(tools.resources.appendingPathComponent("cpu").path)
+        app.buildStage(config, tools: tools) { stage = $0; validationID += 1 }
     }
     var packagePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1000,9 +1241,8 @@ struct Launcher: View {
         VStack(alignment: .leading, spacing: 16) {
             heading("Set up armGT", "Use your own game files. No full PS4 system folder is needed.")
             Text("1. In Game files, choose the extracted game folder containing sce_sys/param.sfo. To install from your own .pkg, choose PkgTool.Core (LibOrbisPkg) under Install from package, then Install Game and Apply Update.")
-            Text("2. Select your matching native stage. If you need one, follow the README and run this from your armGT source checkout with prepared ELF files:")
-            Text("bash macos/prepare-stage.sh \"/path/to/Game/elf\"").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            Text("Choose local/native-cpu-tools/aot-stage when the build finishes. For on-demand compilation, set Compiler checkout to that trusted source folder.")
+            Text("2. Choose Build Stage under Game files, or select a stage you already have. It needs Xcode command line tools and FreeType, which you can install in Terminal:")
+            Text("xcode-select --install\nbrew install freetype").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             Text("3. Pick shadGT or Direct in Graphics. Release builds include both renderers. Only use stages and renderers you trust.")
             HStack { Spacer(); Button("Done") { showGuide = false }.keyboardShortcut(.defaultAction) }
         }.padding(26).frame(width: 490)
@@ -1393,5 +1633,51 @@ private struct SwitchUser: View {
                 }
             }.padding(24).frame(width: 380)
         }
+    }
+}
+
+/// Builds the first native stage, or a newer one, under Game files.
+struct StageRow: View {
+    let stage: String
+    let build: StageBuild?
+    let stopping, ready: Bool
+    let start, cancel: () -> Void
+    @State private var confirm = false
+
+    var body: some View {
+        Group {
+            if let build {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(build.phase).fontWeight(.medium)
+                        Spacer()
+                        Button("Cancel", action: cancel).disabled(stopping)
+                    }
+                    ProgressView(value: build.fraction)
+                    Text(build.remaining() ?? "You can keep using your Mac. It may feel slower.")
+                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                }
+            } else if stage.isEmpty || Session.executable(stage + "/armgt-game") {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(stage.isEmpty ? "Build Stage…" : "Rebuild Stage…") { confirm = true }.disabled(!ready)
+                }
+                .confirmationDialog(stage.isEmpty ? "Build your native stage?" : "Rebuild your native stage?", isPresented: $confirm) {
+                    Button(stage.isEmpty ? "Build" : "Rebuild", action: start)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(stage.isEmpty
+                         ? "armGT translates your own game files and saves the result in its data folder. It takes 10 to 40 minutes, depending on your Mac, and needs about 5 GB of free space."
+                         : "armGT translates your own game files again and saves the result next to your current stage. It takes 10 to 40 minutes, depending on your Mac, and needs about 5 GB of free space. Your current stage, saves and shaders stay as they are.")
+                }
+            }
+        }.padding(.leading, 36)
+    }
+    private var detail: String {
+        if stage.isEmpty { return "Your game’s code, translated for Mac. Choose your game folder, then build it here. It needs the decrypted ELF files in the game’s elf folder." }
+        return StageBuild.version(of: stage) < StageBuild.codeVersion
+            ? "This stage was built by an older armGT. Rebuild it to get every fix in this version. It’s optional if your game runs well."
+            : "This stage has the current game code. You only need to rebuild it if something is wrong with it."
     }
 }

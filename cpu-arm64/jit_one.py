@@ -22,6 +22,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+if (HERE / "lib").is_dir():  # inside the launcher
+    sys.path.insert(1, str(HERE / "lib"))
 
 from aot_vectors import lower_vector  # noqa: E402
 from capstone import (  # noqa: E402

@@ -1,5 +1,20 @@
 # armGT releases
 
+## 0.3.13 · December 22, 2026
+
+- **LAN Battle has its own page.** Choose the circuit, laps, damage, tire wear, fuel use and time of day, name the room, then **Open Room**. No Terminal or Python needed. It runs in the background without a window, picture or sound, so the host’s Mac can race too. Start and end races from the page, and set a memory limit for the room and your game together. Racing between two Macs is still untested.
+- **Join rooms on your network with one click.** Open rooms appear under **LAN Battle → Join**, without an invite. Turn off **Show on this network** to require one. Every Mac needs this version.
+- **Split screen is about twice as fast.** The game draws each view into a corner of a larger image and reads the whole image back. The renderer copied it through the CPU three times per frame, and now keeps it on the GPU.
+- **Faster game code** is a new option under **Game files**. GT7's own code can use about 30% less CPU in races. The next Play builds it once from your own files. Turning it off restores the original code.
+- **shadGT runs on macOS 14.** It no longer requires the macOS version it was built on. Direct still needs macOS 27.2.
+- **Build your stage in the app.** **Game files → Build Stage…** translates your own game files without Terminal scripts or a source checkout. **Rebuild Stage…** makes a new one when a fix is in the game code, which an app update can’t replace, and keeps the old one. It needs Xcode command line tools and FreeType. The app now includes open Noto Sans fonts for this, so the download is larger.
+- armGT compiles missing game code on demand without a source checkout.
+- Vector and x87 code now keeps guest memory accesses in order, as integer code already did. Before, one GT7 thread could see another's "ready" signal before its data. This needs a **rebuilt stage**.
+- Stages built with `prepare-stage.sh` no longer freeze on the way into a race when they use their own runtime. The script now applies a compute queue fix that only release builds had.
+- The stage compiler no longer depends on a separate library, which XProtect reported as `failed on rPathCmd`.
+- Fixed a crash in LAN Battle when GT7 catches one of its own errors, for example when a car joins during practice.
+- Crash logs include the guest registers and nearby stack.
+
 ## 0.3.12 · December 22, 2026
 
 - shadGT races run faster. macOS was running part of the renderer’s main thread on efficiency cores, so it now asks for performance cores. The renderer also does less work per draw, and the published build is optimized with a profile recorded during a race.

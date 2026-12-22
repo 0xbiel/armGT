@@ -32,7 +32,9 @@ int main() {
     auto* ch = armgt::text_input();
     unlink(file);
     ARMGT_CHECK(room_name::allowed("armGT 17") && room_name::allowed("RACE"));
-    ARMGT_CHECK(!room_name::allowed("Race 1234") && !room_name::allowed("unknown"));
+    ARMGT_CHECK(room_name::allowed("Sunday Cup #2") && room_name::allowed("Tom's Room!") && room_name::allowed("123456789012345"));
+    ARMGT_CHECK(!room_name::allowed("1234567890123456") && !room_name::allowed(" Race") && !room_name::allowed("Race "));
+    ARMGT_CHECK(!room_name::allowed("a%s") && !room_name::allowed("a\"b") && !room_name::allowed("<b>") && !room_name::allowed("Caf\xc3\xa9"));
     ARMGT_CHECK(!room_name::allowed("") && !room_name::allowed("Race\n"));
     char regions[52]{};
     ThreadState drivers{};

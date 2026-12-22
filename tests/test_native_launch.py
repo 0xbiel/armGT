@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import launch_gt7_armgt as launcher
 import cache_files as package_app
 from armgt_renderer_app import RendererGuest, _launch_environment
+import armgt_server
 from armgt_memory import MIB, MacMemory, MemoryGuard, MemoryLimit
 
 
@@ -326,6 +327,121 @@ class NativeLaunchTests(unittest.TestCase):
             self.assertEqual(self.run_launcher(lambda: None, "--preflight"), 0)
         self.assertFalse(self.commands)
         self.assertFalse((self.root / "save").exists())
+
+    def test_server_is_hidden_silent_and_separate(self):
+        control = self.root / "control"
+        with self.assertRaises(SystemExit):
+            self.run_launcher(lambda: None, "--server", str(control))
+        with patch.dict(os.environ, ARMGT_LAN="127.0.0.1:7891:" + "ab" * 16):
+            with self.assertRaises(SystemExit):
+                self.run_launcher(lambda: None, "--server", str(control), "--fullscreen")
+            seen = []
+            def at_guest(env):
+                seen.append(armgt_server.processes(self.root))
+                self.assertEqual((control / "view").read_text(), "1\n")
+            self.assertEqual(self.run_launcher(lambda: None, "--server", str(control), at_guest=at_guest), 0)
+        renderer, guest = self.environments
+        self.assertEqual(seen, [[12300]])
+        self.assertEqual(renderer["ARMGT_SERVER_VIEW_FILE"], str((control / "view").resolve()))
+        self.assertEqual((guest["ARMGT_AUDIO"], guest["ARMGT_GUEST_UI_ROLE"]), ("0", "0"))
+        self.assertFalse((self.root / armgt_server.RECORD).exists())
+        self.assertEqual(armgt_server.processes(self.root), [])
+
+    def test_game_can_start_next_to_a_server(self):
+        (self.root / armgt_server.RECORD).write_text("[7]")
+        self.assertEqual(armgt_server.processes(self.root), [])  # Left over from a crash.
+        with armgt_server.Server(self.root / "control", self.root) as server:
+            server.record([12300, 12301])
+            self.assertEqual(armgt_server.processes(self.root), [12300, 12301])
+            with self.assertRaisesRegex(RuntimeError, "server is running"):
+                armgt_server.Server(self.root / "control", self.root).__enter__()
+            with patch("armgt_runtime_update.update_on_play") as update, \
+                    patch.object(launcher, "MemoryGuard"), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.run_launcher(lambda: None, "--update-runtime"), 0)
+            update.assert_not_called()
+            self.assertIn("updates wait", output.getvalue())
+            with patch.object(armgt_server.subprocess, "run") as run:
+                server.poll()
+                (self.root / "control/view").write_text("2")
+                server.next = 0
+                server.poll()
+            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["-B", "-B", "-b", "-b"])
+        listing = "    7 /x/armgt-game\n    8 /x/armgt-daemon\n"
+        with patch.object(launcher.subprocess, "check_output", return_value=listing):
+            self.assertEqual(launcher.active_gt7_processes("armgt-game", [7]), ["8 /x/armgt-daemon"])
+
+    def test_server_opens_its_room_or_asks_for_help(self):
+        for name in ("armGT1", "Sunday Cup #2", "Tom's Room!", "x" * 15):
+            self.assertEqual(armgt_server.room_name(name), name)
+        for name in ("", " Race", "Race ", "x" * 16, "a%s", "Café", "Race\n"):
+            with self.assertRaises(ValueError):
+                armgt_server.room_name(name)
+        folder, keyboard = self.root / "control", self.root / "keyboard"
+        keyboard.write_bytes(bytes(4096))
+        with armgt_server.Server(folder, self.root) as server:
+            log = self.root / "renderer.log"
+            log.write_text("cut\n" + "[armgt-frame-cpu] 0 0 0 0 0 0 0 0 0 1692 0\n" * 9 + "cut")
+            opener = armgt_server.RoomOpener(server, "Race 1", log, folder / "pad", keyboard)
+            self.assertEqual(opener.draws(), 1692)
+            with keyboard.open("r+b") as channel:
+                channel.seek(4)
+                channel.write(struct.pack("<I", 3))
+            opener.type("Race 1")
+            data = keyboard.read_bytes()
+            self.assertEqual(struct.unpack_from("<II", data, 4), (3, 3))
+            self.assertEqual(data[1050:1064].decode("utf-16-le"), "Race 1\0")
+            with patch.object(opener, "open", side_effect=TimeoutError), patch.object(opener.stopped, "wait") as wait:
+                def by_hand(seconds):
+                    if seconds == 0.5:
+                        self.assertEqual((folder / "state").read_text(), "help\n")
+                        self.assertEqual(server.view_file.read_text(), "0\n")
+                        (folder / "room").write_text("practice")
+                    return False
+                wait.side_effect = by_hand
+                opener.run()
+            self.assertEqual((folder / "state").read_text(), "open\n")
+            self.assertEqual(server.view_file.read_text(), "2\n")
+
+    def test_shared_limit_is_a_setting(self):
+        with patch.object(armgt_server, "processes", return_value=[7]), \
+                patch.object(launcher, "MemoryGuard") as guard:
+            self.assertEqual(self.run_launcher(lambda: None, "--shared-memory-limit-mib", "11444"), 0)
+            self.assertEqual(guard.return_value.shared_limit, 11444 * MIB)
+            guard.reset_mock()
+            self.assertEqual(self.run_launcher(lambda: None, "--shared-memory-limit-mib", "0"), 0)
+            guard.assert_not_called()
+
+    def test_server_and_game_share_13_gb(self):
+        used = {7: 4000, 8: 3000, 9: 3000}
+        system = Mock()
+        system.pressure.return_value = 1
+        system.swap.return_value = system.compilers.return_value = 0
+        system.footprint.side_effect = lambda pid: used.get(pid, 0) * MIB
+        with patch("armgt_memory.MacMemory", return_value=system), contextlib.redirect_stderr(io.StringIO()):
+            for limit in (10490, None):
+                used[8] = 3000
+                guard = MemoryGuard(limit, footprint_only=True)
+                guard.server = lambda: [7]
+                guard.check(8, 9)
+                used[8] = 5300
+                guard.check(8, 9)  # 12300 MiB, above the limit for a game alone.
+                used[8] = 5400
+                with self.assertRaisesRegex(MemoryLimit, "combined footprint"):
+                    guard.check(8, 9)
+                guard.server, guard.next_scan = list, 0  # The server stopped.
+                guard.check(8, 9)
+                used[8] = 7600
+                if limit:
+                    with self.assertRaisesRegex(MemoryLimit, "combined footprint"):
+                        guard.check(8, 9)
+                else:
+                    guard.check(8, 9)
+        with patch.object(launcher, "MemoryGuard") as guard, \
+                patch.object(armgt_server, "processes", return_value=[7]):
+            self.assertEqual(self.run_launcher(lambda: None), 0)
+            self.assertIsNone(guard.call_args.args[0])
+            self.assertEqual(guard.return_value.server(), [7])
 
     def test_unavailable_disk_measurement_stops_renderer_warmup(self):
         with patch.object(launcher.shutil, "disk_usage", side_effect=[Mock(free=900 * MIB), OSError("test")]):

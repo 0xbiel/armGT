@@ -3,13 +3,17 @@
 #include "aot_direct_output.hpp"
 #include "aot_target_index.hpp"
 #include "aot_biquad.hpp"
+#include <mach-o/getsect.h>
+#include <mach-o/loader.h>
 #include "aot_livery.hpp"
 #include "aot_local_shop.hpp"
 #include "aot_race_options.hpp"
 #include "aot_room_name.hpp"
 #include "aot_lan.hpp"
+#include "aot_server.hpp"
 #include "native_direct_memory.hpp"
 #include "aot_memory_access.hpp"
+#include "aot_unwind.hpp"
 #include <mach/mach_time.h>
 #include "native_sync.hpp"
 #include "aot_threads.hpp"
@@ -183,6 +187,8 @@ struct BatchEntry {
     int operation;
 };
 static_assert(sizeof(BatchEntry) == 32);
+
+namespace armgt::aot { void (*ActiveTarget(Address pc))(ThreadState*); }
 
 struct Runtime {
     const AotImageDesc& image;
@@ -811,6 +817,28 @@ struct Runtime {
         return targets.replace(pc, replacement);
     }
 
+    static constexpr unsigned kL1Bits = 14;
+
+    // Fused functions call each other natively. Leave room for services and signal handlers.
+    static Address HostStackLimit() {
+        const auto self = pthread_self();
+        const auto top = reinterpret_cast<Address>(pthread_get_stackaddr_np(self));
+        return top - pthread_get_stacksize_np(self) + (160 << 10);
+    }
+
+    // Run the target of a fused function's indirect call. Imports, wrapped or missing targets
+    // are left for run(): pc still names them when the caller gives up and returns.
+    static void Step(ThreadState* state) {
+        const Address pc = state->pc;
+        auto& slot = static_cast<FastTarget*>(state->host.dispatch_cache)[(pc * 0x9E3779B97F4A7C15ull) >> (64 - kL1Bits)];
+        if (slot.pc != pc) [[unlikely]] {
+            const TargetFn fn = armgt::aot::ActiveTarget(pc);
+            if (!fn) return;
+            slot = {pc, fn};
+        }
+        [[clang::musttail]] return slot.fn(state);
+    }
+
     bool run(AotThread& thread) {
         AotThread* prev_thread = t_current_thread;
         t_current_thread = &thread;
@@ -823,8 +851,9 @@ struct Runtime {
         // Per-thread direct-mapped target cache. A miss falls back to the global table
         // (tens of MB, DRAM-resident), so size it for hot loops spanning many blocks
         // (256 KB per thread) and spread nearby addresses with a multiplicative hash.
-        constexpr unsigned kL1Bits = 14;
         static thread_local std::array<FastTarget, size_t{1} << kL1Bits> l1_cache{};
+        state.host.dispatch_cache = l1_cache.data();
+        state.host.stack_limit = HostStackLimit();
         // Import call sites (OS services) always missed l1_cache and paid a global table probe
         // plus an unordered_map lookup per call. import_map never changes after construction,
         // and an entry is cached only after the compiled-target table missed for that pc.
@@ -899,6 +928,10 @@ namespace {
 Runtime* g_active_runtime = nullptr;
 }  // namespace
 
+void (*ActiveTarget(Address pc))(ThreadState*) {
+    return g_active_runtime->lookup_fast_target(pc);
+}
+
 DirectMemory* active_direct_memory() {
     return g_active_runtime ? &g_active_runtime->memory : nullptr;
 }
@@ -969,7 +1002,61 @@ uint64_t current_guest_sp() {
     return t_current_thread ? t_current_thread->cpu.gpr[SP] : 0;
 }
 
+void write_guest_state(int fd) {
+    if (!t_current_thread) return;
+    const auto& cpu = t_current_thread->cpu;
+    static constexpr const char* names[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    char line[160];
+    const auto put = [&](int n) { if (n > 0) (void)::write(fd, line, std::min<size_t>(size_t(n), sizeof(line) - 1)); };
+    for (int i = 0; i < 16; i += 4) {
+        put(std::snprintf(line, sizeof(line), "[armgt-crash] %s=%#llx %s=%#llx %s=%#llx %s=%#llx\n",
+                          names[i], (unsigned long long)cpu.gpr[i], names[i + 1], (unsigned long long)cpu.gpr[i + 1],
+                          names[i + 2], (unsigned long long)cpu.gpr[i + 2], names[i + 3], (unsigned long long)cpu.gpr[i + 3]));
+    }
+    // Below RSP are the registers that the last calls saved. They show whether a wrong value was
+    // already wrong on the stack. The stack itself may be unreadable, so let the kernel copy it.
+    for (int first = -16; first < 24; first += 4) {
+        uint64_t words[4]{};
+        mach_vm_size_t copied = 0;
+        const auto at = cpu.gpr[SP] + int64_t(first) * 8;
+        if (mach_vm_read_overwrite(mach_task_self(), at, sizeof(words), reinterpret_cast<mach_vm_address_t>(words), &copied)) continue;
+        put(std::snprintf(line, sizeof(line), "[armgt-crash] rsp%+d: %#llx %#llx %#llx %#llx\n", first * 8,
+                          (unsigned long long)words[0], (unsigned long long)words[1],
+                          (unsigned long long)words[2], (unsigned long long)words[3]));
+    }
+}
+
 }  // namespace armgt::aot
+
+// Hot guest functions joined back into single native functions (fuse_stage.py). The library's
+// table names each guest address where one can be entered. In such a stage the original entries
+// only return to the dispatcher, so starting without the library would loop forever.
+static bool LoadFusedFunctions(Runtime& runtime) {
+    std::error_code ec;
+    if (!std::filesystem::exists(runtime.stage_dir / "runtime/fused.txt", ec)) return true;
+    struct Row { Address pc; Runtime::TargetFn function; };
+    const auto path = runtime.stage_dir / "runtime/libarmgt_fused.dylib";
+    void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    const void* anchor = handle ? ::dlsym(handle, "armgt_fused_anchor") : nullptr;
+    auto* step = handle ? static_cast<Runtime::TargetFn*>(::dlsym(handle, "armgt_fused_step")) : nullptr;
+    Dl_info info{};
+    unsigned long bytes = 0;
+    const Row* rows = anchor && ::dladdr(anchor, &info) ? reinterpret_cast<const Row*>(::getsectiondata(
+        static_cast<const mach_header_64*>(info.dli_fbase), "__DATA", "__armgt_fused", &bytes)) : nullptr;
+    if (!rows || !step) {
+        std::fprintf(stderr, "[armgt-fused] Cannot load this stage's joined functions: %s\n"
+                             "[armgt-fused] Run cpu-arm64/fuse_stage.py again, or undo it with --undo.\n",
+                     handle ? "no function table" : ::dlerror());
+        return false;
+    }
+    *step = &Runtime::Step;
+    size_t installed = 0;
+    for (size_t i = 0; i < bytes / sizeof(Row); ++i)
+        installed += runtime.override_fast_target(rows[i].pc, rows[i].function) != nullptr;
+    std::fprintf(stderr, "[armgt-fused] %zu entry points installed\n", installed);
+    return true;
+}
 
 extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
     if (argc != 1 || !desc)
@@ -995,6 +1082,8 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
     runtime.stage_dir = stage_path;
     runtime.preload_jit_cache();
     armgt::aot::g_active_runtime = &runtime;
+    armgt::aot::unwind::locate({desc->images, desc->image_count}, {desc->segments, desc->segment_count});
+    armgt::aot::register_nid_service("RpQJJVKTiFM", armgt::aot::unwind::moduleInfo);
     // On Apple Silicon macOS, XNU reserves 0x0fc0000000..0x7000000000 as an immutable
     // GPU carveout guard, which blocks PS4's hardcoded 0x1000000000 virtual-arena base
     // and GT7's 0x3000000000 CPU+GPU streamed PRT texture aperture (prot=0x12).
@@ -1081,6 +1170,7 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
             }
         }
     }
+    if (!LoadFusedFunctions(runtime)) return 1;
     if (!std::getenv("ARMGT_DISABLE_LIVERY_SIMD") && !runtime.coverage.file) {
         namespace liv = armgt::aot::livery;
         static Runtime::TargetFn original, finish;
@@ -1195,6 +1285,51 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                     if (names::local(*s)) s->pc = base + names::complete;
                     else filter(s);
                 });
+            }
+            // Nobody watches a server. Its launcher controls the room instead.
+            namespace server = armgt::aot::server;
+            if (const char* folder = std::getenv("ARMGT_SERVER_DIR"); folder && *folder && server::compatible(base)) {
+                static server::Control control{folder, base};
+                static Runtime::TargetFn role, permit;
+                static std::unordered_map<Address, Runtime::TargetFn> parts;
+                role = runtime.override_fast_target(base + server::roleWrapper, [](ThreadState* s) {
+                    control.seen("open");
+                    role(s);
+                });
+                permit = runtime.override_fast_target(base + server::permitWrapper, [](ThreadState* s) {
+                    control.seen("practice");
+                    permit(s);
+                });
+                for (Address part = server::firstPart; part <= server::lastPart; part += 0x10) {
+                    if (const auto original = runtime.lookup_fast_target(base + part)) parts.emplace(base + part, original);
+                }
+                for (const auto& [part, original] : parts) {
+                    runtime.override_fast_target(part, [](ThreadState* s) {
+                        const auto original = parts.find(s->pc)->second;
+                        const auto* arguments = reinterpret_cast<const Address*>(s->gpr[SI]);
+                        if (armgt::aot::accessible(arguments, sizeof(Address), VM_PROT_READ)) {
+                            const ThreadState saved = *s;
+                            control.part(*arguments);
+                            *s = saved;
+                        }
+                        original(s);
+                    });
+                }
+                // The USB steering wheel thread is idle on a server. Its own stack may be small.
+                static const Address stack = [] {
+                    constexpr size_t size = 4 << 20;
+                    void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    return memory == MAP_FAILED ? Address{0} : reinterpret_cast<Address>(memory) + size;
+                }();
+                if (stack) server::poll = [] {
+                    if (!control.opened() || !t_current_thread) return;
+                    auto& state = t_current_thread->cpu;
+                    const ThreadState saved = state;
+                    state.gpr[SP] = stack;
+                    control.run();
+                    state = saved;
+                };
+                control.watch();
             }
             option = runtime.override_fast_target(base + race::lanOption, [](ThreadState* s) {
                 if (!race::readLan(*s, base)) option(s);

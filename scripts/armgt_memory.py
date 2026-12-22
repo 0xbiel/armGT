@@ -83,9 +83,14 @@ class MacMemory:
         return self.sysctl(b"vm.swapusage", _Swap()).used
 
 
+SHARED_LIMIT_MIB = 12397  # 13 decimal GB for a LAN Battle server and a game together.
+
+
 class MemoryGuard:
     def __init__(self, limit_mib, swap_growth_mib=None, *, loading_marker=None, footprint_only=False):
-        self.limit = limit_mib * MIB
+        # Without a limit of its own, a game is only limited while a server runs next to it.
+        self.alone_limit = limit_mib * MIB if limit_mib else float("inf")
+        self.limit = self.alone_limit
         self.swap_limit = swap_growth_mib * MIB if swap_growth_mib is not None else None
         self.min_swap = None
         self.peak = 0
@@ -98,6 +103,10 @@ class MemoryGuard:
         self.last_pressure = None
         self.warning_started = None
         self.system = MacMemory()
+        # Process IDs of a LAN Battle server next to this game. Both share one limit.
+        self.server = lambda: []
+        self.server_bytes = 0
+        self.shared_limit = SHARED_LIMIT_MIB * MIB
 
     def check(self, renderer=None, game=None):
         now = time.monotonic()
@@ -107,12 +116,23 @@ class MemoryGuard:
             if now >= self.next_scan:
                 self.compiler_bytes = self.system.compilers()
                 self.next_scan = now + (0.05 if self.footprint_only else 0.2)
+                self.server_bytes = 0
+                for pid in self.server():
+                    try:
+                        self.server_bytes += self.system.footprint(pid)
+                    except OSError as error:
+                        # The server may stop at any time. That never ends the game.
+                        if error.errno != errno.ESRCH:
+                            raise
             daemon_bytes = self.system.footprint(renderer) if renderer else 0
             game_bytes = self.system.footprint(game) if game else 0
             launcher_bytes = self.system.footprint(os.getpid())
         except OSError as error:
             raise MemoryLimit(f"memory monitoring unavailable ({error})") from error
-        total = daemon_bytes + game_bytes + launcher_bytes + self.compiler_bytes
+        total = daemon_bytes + game_bytes + launcher_bytes + self.compiler_bytes + self.server_bytes
+        self.limit = self.alone_limit
+        if self.server_bytes:
+            self.limit = self.shared_limit
         self.peak = max(self.peak, total)
         self.min_swap = swap if self.min_swap is None else min(swap, self.min_swap)
         growth = swap - self.min_swap
@@ -138,7 +158,7 @@ class MemoryGuard:
             print(f"[armgt-memory] t={time.monotonic_ns()} MiB total={total/MIB:.1f} "
                   f"limit={self.limit/MIB:.0f} peak={self.peak/MIB:.1f} renderer={daemon_bytes/MIB:.1f} "
                   f"game={game_bytes/MIB:.1f} launcher={launcher_bytes/MIB:.1f} "
-                  f"compilers={self.compiler_bytes/MIB:.1f} pressure={pressure} "
+                  f"compilers={self.compiler_bytes/MIB:.1f} server={self.server_bytes/MIB:.1f} pressure={pressure} "
                   f"swap={swap/MIB:.1f} growth={growth/MIB:.1f}", file=sys.stderr, flush=True)
             self.next_log = now + 2
             self.last_total = total

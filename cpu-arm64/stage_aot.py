@@ -28,7 +28,10 @@ from capstone import (
 from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_EFLAGS, X86_REG_RIP
 from elf_image import RELOC, Image
 from guest_memory import retail_memory_pools
-from runtime_build import build_runtime_dylib
+
+# Written to runtime/armgt-code.txt. Raise it when a fix needs players to build a new stage, together
+# with StageBuild.codeVersion in macos/StageBuild.swift. 2: ordered vector and x87 memory accesses.
+CODE_VERSION = 2
 
 
 def relative_jump_table(instructions, find_base=None):
@@ -548,11 +551,18 @@ def import_row(key, address):
     return f"{{{address},{json.dumps(str(key))},KernelFunction::{function},SyncOp::{sync},ThreadOp::{thread},{str(encoded).lower()}}}"
 
 
-def link_runtime(include_dir, object_list, output, jobs=None):
-    """Build libarmgt_runtime.dylib and link the thin guest Mach-O executable against it."""
+def link_runtime(include_dir, object_list, output, jobs=None, runtime=None):
+    """Build libarmgt_runtime.dylib and link the thin guest Mach-O executable against it.
+
+    runtime(path) supplies the library instead of compiling it, which needs the whole source tree.
+    """
     include_dir = Path(include_dir)
     dylib_path = include_dir / "libarmgt_runtime.dylib"
-    build_runtime_dylib(include_dir, dylib_path, jobs)
+    if runtime:
+        runtime(dylib_path)
+    else:
+        from runtime_build import build_runtime_dylib
+        build_runtime_dylib(include_dir, dylib_path, jobs)
     clang = subprocess.check_output(["xcrun", "--find", "clang++"], text=True).strip()
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     here = Path(__file__).resolve().parent
@@ -579,12 +589,17 @@ def address_batches(entries, address):
             yield page[first:first + 256]
 
 
+REPORT = None  # report(phase, count, total), for rebuild_stage.py
+
+
 def build_progress(phase, total, results):
     """Report completed batches without logging input paths or game data."""
     print(f"[armGT stage] {phase} (0/{total})", flush=True)
     for count, result in enumerate(results, 1):
         if count % 250 == 0 or count == total:
             print(f"[armGT stage] {phase} ({count}/{total})", flush=True)
+        if REPORT:
+            REPORT(phase, count, total)
         yield result
 
 
@@ -599,7 +614,8 @@ def cached_object(cache, inputs, emit):
     return obj, False
 
 
-def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object_cache, all_functions=False):
+def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object_cache, all_functions=False, runtime=None,
+          keep_objects=True):
     if object_cache is not None:
         object_cache = object_cache.resolve()
         object_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -750,7 +766,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 results = build_progress(f"Native objects for module {image.modid}", len(batches),
                                          pool.map(compile_batch, batches))
-                for batch, (obj, cached, addresses) in zip(batches, results, strict=True):
+                for batch, (obj, cached, addresses) in zip(batches, results):
                     code_objects.append((image.base + batch[0], obj))
                     lifted_objects.append(obj)
                     targets.extend(addresses)
@@ -809,7 +825,7 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
         reused_vectors = 0
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             results = build_progress("Vector objects", len(vector_batches), pool.map(compile_vectors, vector_batches))
-            for batch, (obj, cached) in zip(vector_batches, results, strict=True):
+            for batch, (obj, cached) in zip(vector_batches, results):
                 code_objects.append((batch[0][0], obj))
                 reused_vectors += cached
         if object_cache is not None and vector_batches:
@@ -874,25 +890,27 @@ def stage(elf_dir, destination, compiler, extra, instruction_limit, jobs, object
             )
         )
         # Keep the link inputs so relink_aot.py can rebuild the runtime alone.
-        runtime = package / "runtime"
-        runtime.mkdir()
-        (runtime / "armgt-abi.txt").write_text("1\n")
-        (runtime / "aot_image.inc").write_bytes((work / "aot_image.inc").read_bytes())
+        runtime_dir = package / "runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / "armgt-abi.txt").write_text("1\n")
+        (runtime_dir / "armgt-code.txt").write_text(f"{CODE_VERSION}\n")
+        (runtime_dir / "aot_image.inc").write_bytes((work / "aot_image.inc").read_bytes())
         # The game directory (/app0) holds sce_sys beside the decrypted ELF directory.
         app0 = elf_dir.resolve().parent
         if (app0 / "sce_sys").is_dir():
-            (runtime / "app0.txt").write_text(f"{app0}\n")
+            (runtime_dir / "app0.txt").write_text(f"{app0}\n")
         kept = []
-        for index, obj in enumerate(objects):
+        for index, obj in enumerate(objects if keep_objects else ()):
             obj = Path(obj)
             if obj.is_relative_to(work):  # temporary objects (dispatch table, uncached code)
-                copy = runtime / f"{index}-{obj.name}"
+                copy = runtime_dir / f"{index}-{obj.name}"
                 copy.write_bytes(obj.read_bytes())
                 obj = copy.relative_to(package)
             kept.append(obj)
-        (runtime / "objects.txt").write_text("".join(f"{obj}\n" for obj in kept))
+        if keep_objects:
+            (runtime_dir / "objects.txt").write_text("".join(f"{obj}\n" for obj in kept))
         print("[armGT stage] Linking runtime and executable", flush=True)
-        link_runtime(runtime, object_list, package / "armgt-game", jobs)
+        link_runtime(runtime_dir, object_list, package / "armgt-game", jobs, runtime)
         os.rename(package, destination)
     print(f"Staged {len(targets)} native entry points in {destination}")
 

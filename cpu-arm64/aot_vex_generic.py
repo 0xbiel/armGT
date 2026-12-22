@@ -384,7 +384,7 @@ def _lower(insn, op, ops):
         if (g := _gpr(insn, ops[0])) is not None:
             return lines + [f"s->gpr[{g}] = uint64_t(value);"]
         if ops[0].type == X86_OP_MEM and (addr := memory_address(insn, ops[0])):
-            return lines + [f"std::memcpy(reinterpret_cast<void*>({addr}), &value, {size});"]
+            return lines + [f"guest_store({addr}, &value, {size});"]
         return None
 
     if op in ("vpinsrb", "vpinsrw", "vpinsrd", "vpinsrq") and len(ops) == 4:
@@ -397,7 +397,7 @@ def _lower(insn, op, ops):
         if (g := _gpr(insn, ops[2])) is not None:
             lines.append(f"{ctype} value = {ctype}(s->gpr[{g}]);")
         elif ops[2].type == X86_OP_MEM and (addr := memory_address(insn, ops[2])):
-            lines += [f"{ctype} value;", f"std::memcpy(&value, reinterpret_cast<const void*>({addr}), {size});"]
+            lines += [f"{ctype} value;", f"guest_load(&value, {addr}, {size});"]
         else:
             return None
         return lines + ["V256 r = x;", f"r.{kind}[{imm & (16 // size - 1)}] = value;"] + _dest(insn, ops[0], 16)
@@ -530,7 +530,7 @@ def _lower(insn, op, ops):
             return None
         offset = 8 if op.startswith("vmovh") else 0
         return _source(insn, ops[1], "x", 16) + ["V256 r = x;", "std::memset(r.u8 + 16, 0, 16);",
-                                                 f"std::memcpy(r.u8 + {offset}, reinterpret_cast<const void*>({addr}), 8);"] + \
+                                                 f"guest_load(r.u8 + {offset}, {addr}, 8);"] + \
             _dest(insn, ops[0], 16)
 
     if op in ("vmovlpd", "vmovhpd", "vmovhps") and len(ops) == 2 and ops[0].type == X86_OP_MEM:
@@ -538,7 +538,7 @@ def _lower(insn, op, ops):
         addr = memory_address(insn, ops[0])
         if not addr or _reg(insn, ops[1], 16) is None:
             return None
-        return _source(insn, ops[1], "x", 16) + [f"std::memcpy(reinterpret_cast<void*>({addr}), x.u8 + {offset}, 8);"]
+        return _source(insn, ops[1], "x", 16) + [f"guest_store({addr}, x.u8 + {offset}, 8);"]
 
     if op == "vmovhlps" and len(ops) == 3:
         if _reg(insn, ops[2], 16) is None:
@@ -556,7 +556,7 @@ def _lower(insn, op, ops):
             return _source(insn, ops[1], "m", width) + [
                 "V256 r{};", f"Address base = {addr};",
                 f"for (unsigned k = 0; k < {width // size}; ++k) if (m.{kind}[k] >> {size * 8 - 1})"
-                f" std::memcpy(&r.{kind}[k], reinterpret_cast<const void*>(base + k * {size}), {size});"] + \
+                f" guest_load(&r.{kind}[k], base + k * {size}, {size});"] + \
                 _dest(insn, ops[0], width)
         if ops[0].type == X86_OP_MEM:  # Store: unselected elements are left untouched.
             width = ops[2].size
@@ -566,7 +566,7 @@ def _lower(insn, op, ops):
             return _source(insn, ops[1], "m", width) + _source(insn, ops[2], "x", width) + [
                 f"Address base = {addr};",
                 f"for (unsigned k = 0; k < {width // size}; ++k) if (m.{kind}[k] >> {size * 8 - 1})"
-                f" std::memcpy(reinterpret_cast<void*>(base + k * {size}), &x.{kind}[k], {size});"]
+                f" guest_store(base + k * {size}, &x.{kind}[k], {size});"]
         return None
 
     if op in ("vmovntdq", "vmovntps", "vmovntpd") and len(ops) == 2 and ops[0].type == X86_OP_MEM:
@@ -697,7 +697,7 @@ def _bmi(insn, op, ops):
         if (g := _gpr(insn, operand)) is not None:
             values.append(f"{ctype} v{index} = {ctype}(s->gpr[{g}]);")
         elif operand.type == X86_OP_MEM and (addr := memory_address(insn, operand)):
-            values += [f"{ctype} v{index};", f"std::memcpy(&v{index}, reinterpret_cast<const void*>({addr}), {size});"]
+            values += [f"{ctype} v{index};", f"guest_load(&v{index}, {addr}, {size});"]
         else:
             return None
     sign = f"(result >> {size * 8 - 1}) & 1"
@@ -727,7 +727,7 @@ def _crc32(insn, ops):
             return None
         value = [f"{ctype} value = {ctype}(s->gpr[{g}]);"]
     elif src.type == X86_OP_MEM and (addr := memory_address(insn, src)):
-        value = [f"{ctype} value;", f"std::memcpy(&value, reinterpret_cast<const void*>({addr}), {size});"]
+        value = [f"{ctype} value;", f"guest_load(&value, {addr}, {size});"]
     else:
         return None
     builtin = {1: "__builtin_arm_crc32cb", 2: "__builtin_arm_crc32ch", 4: "__builtin_arm_crc32cw",

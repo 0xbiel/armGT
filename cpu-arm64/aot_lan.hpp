@@ -195,6 +195,7 @@ struct Network {
     Clock::time_point renew{}, expires{};
     std::map<int, Socket> sockets;
     std::map<int, std::map<int, Event>> polls;
+    bool automatic = false;  // take any free seat but the host's
     // The guest indexes its 1024-bit fd_set before calling select().
     // Keep virtual sockets in a bounded, reusable part of that namespace.
     static constexpr int first = 512, limit = 544;
@@ -232,7 +233,7 @@ struct Network {
         colon = spec.find(':');
         uint16_t port{};
         if (colon == spec.npos || !parse(spec.substr(0, colon), port) || port < 1024 ||
-            !parse(number, hello.source) || !hello.source || hello.source > 16 ||
+            !(automatic = !std::strcmp(number, "auto")) && (!parse(number, hello.source) || !hello.source || hello.source > 16) ||
             inet_pton(AF_INET, host.c_str(), &relay.sin_addr) != 1 ||
             !privateHost(ntohl(relay.sin_addr.s_addr))) return false;
         spec.remove_prefix(colon + 1);
@@ -245,6 +246,34 @@ struct Network {
         relay.sin_family = AF_INET;
         relay.sin_port = htons(port);
         return true;
+    }
+
+    // Ask which seats are taken and choose the first free one. Two games can still pick the same
+    // seat. The relay ignores the second, which then asks again.
+    bool chooseSeat() {
+        Header probe = hello;
+        std::memcpy(probe.magic, "AGP1", 4);
+        probe.source = 0;
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+        hello.source = 16;
+        renew = Clock::time_point::max();  // open the socket without registering
+        pump();
+        renew = {};
+        if (fd < 0) return false;
+        ::send(fd, &probe, sizeof(probe), 0);
+        pollfd answer{fd, POLLIN, 0};
+        if (::poll(&answer, 1, 250) <= 0) return false;
+        uint8_t bytes[sizeof(Header) + 3];
+        if (::recv(fd, bytes, sizeof(bytes), 0) != ssize_t(sizeof(Header) + 2) || std::memcmp(bytes, &probe, sizeof(Header))) return false;
+        const unsigned taken = bytes[sizeof(Header)] << 8 | bytes[sizeof(Header) + 1];
+        for (uint8_t seat = 2; seat <= 16; ++seat) {
+            if (!(taken >> (seat - 1) & 1)) {
+                hello.source = seat;
+                return true;
+            }
+        }
+        return false;
     }
 
     // A listener must register before a peer can connect, even if GT7
@@ -730,7 +759,13 @@ inline void install() {
     if (!net.configure()) return;
     // Without a confirmed slot the game can enter LAN Battle before it
     // has initialized a LAN manager. Keep the offline services in that case.
-    for (int i=0; i<3 && !net.enabled; ++i) {
+    // macOS can hold back the first packets while it asks for local network access.
+    const auto patience = Clock::now() + std::chrono::seconds(8);
+    for (int i=0; !net.enabled && (i<3 || Clock::now()<patience); ++i) {
+        if (net.automatic && !net.chooseSeat()) {
+            ::poll(nullptr,0,100);
+            continue;
+        }
         net.renew={};
         if (!net.pump() && net.fd>=0) {
             pollfd relay{net.fd,POLLIN,0};

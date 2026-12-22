@@ -1,6 +1,6 @@
 ![armGT — Apple Silicon / Metal](docs/armgt-banner.svg)
 
-<p align="center"><a href="https://github.com/0xbiel/armGT/releases/latest"><b>Download for Mac</b></a> · <a href="#screenshots">Screenshots</a> · <a href="#install">Install</a> · <a href="#prepare-a-native-stage-once">Prepare a stage</a> · <a href="CONTRIBUTIONS.md">Contribute</a> · <a href="CHANGELOG.md">What's new</a></p>
+<p align="center"><a href="https://github.com/0xbiel/armGT/releases/latest"><b>Download for Mac</b></a> · <a href="#screenshots">Screenshots</a> · <a href="#install">Install</a> · <a href="#build-your-native-stage">Prepare a stage</a> · <a href="CONTRIBUTIONS.md">Contribute</a> · <a href="CHANGELOG.md">What's new</a></p>
 
 Run your own copy of Gran Turismo 7 (PS4, **CUSA24769 v1.71**) on an Apple Silicon Mac. The native arm64 game process and Metal renderer run without Wine or Rosetta.
 
@@ -28,12 +28,12 @@ Select a screenshot to open it at 1920 × 1080. The Suzuka recording includes th
 
 ## First launch
 
-Choose **shadGT** for gameplay. The download does not include game files, a native stage, firmware, fonts, keys or package tools.
+Choose **shadGT** for gameplay. The download does not include game files, a native stage, firmware, PS4 fonts, keys or package tools.
 
 | Choose | What to select |
 | --- | --- |
 | Game folder | Your **extracted game**, the parent of `sce_sys/param.sfo`, with the rest of the game data. Not a ZIP or just the `elf` folder. To start from a `.pkg`, see [Install from your own package](#install-from-your-own-package). |
-| Native stage | A matching folder containing `armgt-game`, `image-*.bin` and `runtime/libarmgt_runtime.dylib`. [Make one below](#prepare-a-native-stage-once) if needed. |
+| Native stage | A matching folder containing `armgt-game`, `image-*.bin` and `runtime/libarmgt_runtime.dylib`. [Make one below](#build-your-native-stage) if needed. |
 | shadGT renderer | Selected automatically in the release. For a source build, choose `build/main/daemon/armGT Renderer.app`. |
 
 In **Game files**, drop the extracted game folder or its `sce_sys/param.sfo` file to import it in place. The original files stay where they are. Switch renderers in **Overview** or **Graphics**.
@@ -46,7 +46,7 @@ With armGT 0.3.4 or newer, keep **Game files → Update runtime on Play** on. Wh
 
 Updates need macOS 14.4+, Xcode command line tools, Homebrew FreeType, and a writable stage. If the stage is incompatible or linking fails, the launcher keeps the old runtime. Check the `[armGT runtime]` line in `session.log`. To roll back, turn off automatic updates, close the game, and restore `runtime/libarmgt_runtime.dylib.previous` as `runtime/libarmgt_runtime.dylib`.
 
-**Do I need a PS4 system folder?** No full firmware folder or separate PS4 fonts are required for this setup. The stage builder generates fallback font data locally. Optional fonts and system modules can be selected under **Game files → Optional files**. They are **not** the game’s own `sce_module/*.prx`, which you need when building a stage. armGT itself includes no package tool or keys.
+**Do I need a PS4 system folder?** No full firmware folder or separate PS4 fonts are required for this setup. armGT includes open Noto Sans fonts as a fallback. Optional fonts and system modules can be selected under **Game files → Optional files**. They are **not** the game’s own `sce_module/*.prx`, which you need when building a stage. armGT itself includes no package tool or keys.
 
 ### Install from your own package
 
@@ -77,9 +77,9 @@ Already have a renderer? From the repository root run `bash macos/build.sh --lau
 
 To package just the launcher and its matching source, run `bash macos/package.sh`. It creates `build/armGT-launcher.zip` and `build/armGT-launcher-source.zip` from a fixed file list. Neither ZIP includes a renderer, game, native stage, fonts, firmware, keys, saves or caches.
 
-## Prepare a native stage once
+## Build your native stage
 
-**Skip this if you have a matching stage.** Start in the repository root. Supply your own prepared, decrypted ELF files from the tested game version:
+**Skip this if you have a matching stage.** The stage is your game’s own code, translated for Mac on your Mac. Supply your own prepared, decrypted ELF files from the tested game version. armGT can’t decrypt them:
 
 ```text
 Game/
@@ -90,12 +90,33 @@ Game/
   …other game files
 ```
 
+1. Install Xcode command line tools with `xcode-select --install` and FreeType with `brew install freetype`.
+2. In armGT, open **Game files** and choose your game folder.
+3. Choose **Build Stage…** under **Native stage**. It takes 10 to 40 minutes and about 5 GB of free space. The result goes into the armGT data folder and is selected for you.
+
+The first start takes longer than usual, because armGT compiles some missing code while the game runs.
+
+### Build a stage from source
+
+Developers can use a source checkout instead. Start in the repository root:
+
 ```sh
 brew install meson ninja llvm freetype
 bash macos/prepare-stage.sh "/path/to/Game/elf"
 ```
 
-The helper downloads pinned CPU dependencies, builds the compiler and stages the game under `local/native-cpu-tools/aot-stage`. This is a long build. Use LLVM 22 or 23, allow space for temporary objects, and keep the checkout and stage private. Pass a **new absolute directory** as the second argument to stage elsewhere. Existing stages are never overwritten. For on-demand compilation select this repository’s root under **Compiler checkout** in the app. [CPU details and manual setup](cpu-arm64/README.md).
+The helper downloads pinned CPU dependencies, builds the compiler and stages the game under `local/native-cpu-tools/aot-stage`. This is a long build. Use LLVM 22 or 23, allow space for temporary objects, and keep the checkout and stage private. Pass a **new absolute directory** as the second argument to stage elsewhere. Existing stages are never overwritten. armGT 0.3.13 and later compile missing code on demand by themselves. [CPU details and manual setup](cpu-arm64/README.md).
+
+### Rebuild your stage after an update
+
+Updating the app can’t change the game code that was compiled into your stage. When the [release notes](CHANGELOG.md) say a fix needs a rebuilt stage, as in 0.3.13:
+
+1. Open **Game files** and choose **Rebuild Stage…** under **Native stage**. armGT translates your own game files again. It takes 10 to 40 minutes and about 5 GB of free space next to the stage.
+2. When it’s done, armGT selects the new stage. Press **Play**. The first start takes longer than usual.
+
+This needs Xcode command line tools and Homebrew FreeType, as runtime updates do, but no source checkout. Your old stage, saves and shaders stay as they are. Once the new stage works, you can delete the old one. **Cancel** removes the unfinished stage. If it fails, see `stage.log` in the data folder.
+
+With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.13` and `prepare-stage.sh` with a new folder as its second argument.
 
 **If XProtect blocks compilation**, stop and keep macOS security protections enabled. Do not run any partial output. Save the alert and the matching XProtect event from Console. In a bug report, include the macOS version and build, armGT revision, LLVM version, last build phase, timestamp and the name of the blocked process or file if shown. Redact personal paths and leave out game files. A clean scan from another tool cannot establish that the alert is a false positive.
 
@@ -140,9 +161,12 @@ The keyboard needs the updated launcher, shadGT renderer and runtime. It skips p
 
 ## LAN Battle · Experimental
 
-In armGT 0.3.9 or later, select **shadGT** and one local player. Open **Overview → Local accounts → Private LAN Battle** to enable it for one session. Follow the [relay setup guide](server/LAN.md) on a trusted LAN or private VPN, then open **Multiplayer → LAN Battle** in GT7.
+In armGT 0.3.13 or later, open **LAN Battle** in the sidebar.
 
-If the host sees **Preparing Room**, open the crown menu and choose **Allow Track Entry**. Two games on one Mac reached the same room and the guest saw **Entry accepted**. The host roster can still show blank names and 0/16. Host driving and racing together on separate Macs remain unverified.
+- **Host.** Choose the race, name the room and select **Open Room**. A second, hidden copy of GT7 runs the room on your Mac using about 4 GB of memory, so you can race too. Start and end races from the same page.
+- **Join.** Rooms on your network appear by themselves. Select **Join**, then in GT7 open **Multiplayer → LAN Battle → Search Session**. You can also paste an invite.
+
+Every Mac needs the same version. Use a trusted home network or private VPN. While **Show on this network** is on, anyone there can join. Racing between two separate Macs is still untested. [Full guide and known limitations](server/LAN.md)
 
 ## Play and troubleshoot
 

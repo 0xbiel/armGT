@@ -56,6 +56,12 @@ if [[ -z ${ARMGT_SHADGT_DIR:-} ]]; then
   export ARMGT_SHADGT_DIR="$base/shadgt-runtime"
   checkout "$ARMGT_SHADGT_DIR" https://github.com/RyGT-Team/shadGT.git 2d5be8edf813216463a31ba090d28856133939af
   git -C "$ARMGT_SHADGT_DIR" submodule update --init -- externals/fmt externals/imgui externals/magic_enum
+  # Without this, GT7's compute queues resume at a stale offset after a scene change and the
+  # game freezes on its way into a race.
+  ring="$PWD/cpu-arm64/shadgt-compute-ring.patch"
+  if ! git -C "$ARMGT_SHADGT_DIR" apply --reverse --check "$ring" 2>/dev/null; then
+    git -C "$ARMGT_SHADGT_DIR" apply "$ring"
+  fi
 fi
 [[ -f $ARMGT_SHADGT_DIR/src/core/libraries/gnmdriver/gnmdriver.cpp ]] || fail 'ARMGT_SHADGT_DIR must point to a compatible source checkout.'
 rellume="$base/rellume-armgt"
@@ -68,27 +74,25 @@ if [[ ! -f $rellume/.git/armgt-patched ]]; then
   shasum -a 256 "${patches[@]}" > "$rellume/.git/armgt-patched"
 fi
 shasum -a 256 -c "$rellume/.git/armgt-patched"
-lift="$base/lift-$llvm"
-meson setup "$lift" "$rellume" --buildtype=release
-meson compile -C "$lift" -j "$jobs" rellume
+# Link the lifter into the compiler. A separate library next to it is one more unsigned file for
+# macOS to scan, and XProtect reports that it cannot resolve its @rpath.
+lift="$base/lift-static-$llvm"
+[[ -f $lift/build.ninja ]] || meson setup "$lift" "$rellume" --buildtype=release --default-library=static
+ninja -C "$lift" -j "$jobs" src/librellume.a subprojects/{fadec/libfadec,frvdec/libfrvdec,farmdec/libfarmdec}.a
 cmake -S . -B local/native-cpu-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DARMGT_CPU_ONLY=ON -DLLVM_DIR="$(llvm-config --cmakedir)" \
-  -DRELLUME_INCLUDE_DIR="$rellume/include" -DRELLUME_LIBRARY="$lift/src/librellume.dylib"
-cmake --build local/native-cpu-build --target armgt-recompile --parallel "$jobs"
+  -DRELLUME_INCLUDE_DIR="$rellume/include" -DRELLUME_LIBRARY="$lift/src/librellume.a;$lift/subprojects/fadec/libfadec.a;$lift/subprojects/frvdec/libfrvdec.a;$lift/subprojects/farmdec/libfarmdec.a"
+cmake --build local/native-cpu-build --target armgt-recompile armgt-fuse --parallel "$jobs"
 python3 -m venv "$base/venv"
 "$base/venv/bin/python" -m pip install -r cpu-arm64/requirements.txt
 # Build the runtime's fallback fonts from shadGT's local inputs, never from PS4 firmware.
-fonts="$PWD/local/generated_fonts/imgui_fonts"
-mkdir -p "$fonts"
-xcrun clang++ -O2 "$ARMGT_SHADGT_DIR/externals/imgui/misc/fonts/binary_to_compressed_c.cpp" -o "$base/font-embed"
-for f in NotoSans-Regular.ttf NotoSansArabic-Regular.ttf NotoSansCJK-Regular.ttc NotoSansSymbols2-Regular.ttf NotoSansThai-Regular.ttf ProggyVector-Regular.ttf; do
-  name=$(echo "$f" | tr '[:upper:]-' '[:lower:]_')
-  "$base/font-embed" -nostatic "$ARMGT_SHADGT_DIR/src/imgui/renderer/fonts/$f" "imgui_font_${name%.*}" > "$fonts/$name.g.cpp.tmp"
-  mv "$fonts/$name.g.cpp.tmp" "$fonts/$name.g.cpp"
-done
+bash macos/build-fonts.sh local/generated_fonts/imgui_fonts
 printf '[armGT stage] macOS %s (%s), LLVM %s, %s workers, %s UTC\n' \
   "$(sw_vers -productVersion)" "$(sw_vers -buildVersion)" "$llvm" "$jobs" "$(date -u '+%Y-%m-%d %H:%M:%S')"
 "$base/venv/bin/python" -u cpu-arm64/stage_aot.py "$elf" "$stage" \
   --compiler "$PWD/local/native-cpu-build/cpu-arm64/armgt-recompile" --all-functions --jobs "$jobs" \
   --entry eboot.bin+0x33499a0
+# Join the hottest functions back together. The stage already works without this.
+"$base/venv/bin/python" -u cpu-arm64/fuse_stage.py "$stage" "$elf" --jobs "$jobs" \
+  --compiler "$PWD/local/native-cpu-build/cpu-arm64/armgt-fuse" || echo 'Continuing without joined functions.'
 echo "Choose this Native stage in armGT: $stage"

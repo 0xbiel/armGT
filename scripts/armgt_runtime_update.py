@@ -5,6 +5,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -26,6 +27,19 @@ def version(library):
     if not match:
         raise ValueError('unrecognized runtime version')
     return tuple(map(int, match.groups()))
+
+
+def link(archive, font, target, candidate):
+    """Link and check the runtime. target is (ABI, build >> 8, build & 255)."""
+    subprocess.run(['/usr/bin/xcrun', 'clang++', '-arch', 'arm64', '-dynamiclib',
+                    '-install_name', INSTALL_NAME, '-current_version', '.'.join(map(str, target)),
+                    '-Xlinker', '-force_load', '-Xlinker', archive, font, '-lz', '-framework', 'AudioToolbox',
+                    '-framework', 'CoreAudio', '-L/opt/homebrew/lib', '-lfreetype', '-o', candidate],
+                   check=True, timeout=90)
+    subprocess.run(['/usr/bin/codesign', '--verify', '--strict', candidate], check=True, timeout=30)
+    if (version(candidate) != target or output('/usr/bin/lipo', '-archs', candidate).strip() != 'arm64'
+            or '_armgt_aot_main' not in output('/usr/bin/nm', '-gjU', candidate).splitlines()):
+        raise ValueError('runtime validation failed')
 
 
 def update(stage, archive, build):
@@ -69,15 +83,7 @@ def update(stage, archive, build):
     original = current.stat()
     with tempfile.TemporaryDirectory(prefix='.armgt-update-', dir=runtime) as work:
         candidate = Path(work) / NAME
-        subprocess.run(['/usr/bin/xcrun', 'clang++', '-arch', 'arm64', '-dynamiclib',
-                        '-install_name', INSTALL_NAME, '-current_version', '.'.join(map(str, target)),
-                        '-Xlinker', '-force_load', '-Xlinker', archive, font, '-lz', '-framework', 'AudioToolbox',
-                        '-framework', 'CoreAudio', '-L/opt/homebrew/lib', '-lfreetype', '-o', candidate],
-                       check=True, timeout=90)
-        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', candidate], check=True, timeout=30)
-        if (version(candidate) != target or output('/usr/bin/lipo', '-archs', candidate).strip() != 'arm64'
-                or '_armgt_aot_main' not in output('/usr/bin/nm', '-gjU', candidate).splitlines()):
-            raise ValueError('runtime validation failed')
+        link(archive, font, target, candidate)
         saved = Path(work) / 'previous'
         shutil.copy2(current, saved)
         if current.is_symlink() or not os.path.samestat(original, current.stat()):
@@ -102,3 +108,42 @@ def update_on_play(stage):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
         result = f'Keeping installed runtime: {exc}'
     print(f'[armGT runtime] {result}', flush=True)
+
+
+def join_functions(stage, elf, enabled, progress=None):
+    """Follow the player's choice: join the stage's busiest functions, or restore the original.
+
+    The joined code is built here, on this Mac, from the player's own game files.
+    """
+    contents = Path(__file__).resolve().parents[1]
+    tools = contents / 'Resources/cpu'
+    marker = stage / 'runtime/fused.txt'
+    if not enabled and not marker.exists():
+        return
+    try:
+        if not (tools / 'fuse_stage.py').is_file():
+            raise ValueError('this launcher has no joining tools')
+        sys.path[:0] = [str(tools), str(tools / 'lib')]
+        import fuse_stage
+        if not enabled:
+            fuse_stage.undo(stage)
+            result = 'Restored the original game code.'
+        elif fuse_stage.current(stage):
+            result = 'Already done.'
+        else:
+            failed = stage / fuse_stage.FAILED
+            if failed.is_file() and failed.read_text().split('\n')[0] == str(fuse_stage.VERSION):
+                result = f'Skipped: it failed before. Delete {failed.name} to try again.'
+            else:
+                try:
+                    count = fuse_stage.fuse(stage, elf, contents / 'Helpers/armgt-fuse',
+                                            tools / 'hot-functions-1.71.inc', fuse_stage.worker_count(), progress)
+                    result = f'Joined {count} functions.'
+                except Exception as exc:
+                    # Do not spend a minute failing the same way on every launch.
+                    failed.write_text(f'{fuse_stage.VERSION}\n{exc}\n')
+                    raise
+    except Exception as exc:
+        # Before the final swap nothing in the stage has changed, so it still plays.
+        result = f'Keeping the current game code: {exc}'
+    print(f'[armGT game code] {result}', flush=True)

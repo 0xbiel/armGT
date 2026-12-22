@@ -58,6 +58,21 @@ arch -arm64 local/native-cpu-tools/venv/bin/python tests/test_vex_difftest.py lo
 
 Rosetta deviates from the hardware in a few places. The test checks those cases against exact arithmetic instead: FPREM1 with large exponent gaps, FYL2XP1 with tiny arguments, the tag word of FNSTENV, the rounding of FLDPI-style constants, and the flags of PTEST/VTEST.
 
+## Joined functions
+
+The stage compiles a guest function as many small native functions: one per run of ordinary instructions and one per vector instruction Rellume does not lift. They pass registers through `ThreadState`, so most of a hot loop is loads and stores. `fuse_stage.py` joins the pieces of the functions in `hot-functions-1.71.inc`:
+
+```bash
+python cpu-arm64/fuse_stage.py /path/to/stage /path/to/Game/elf --compiler /path/to/armgt-fuse
+python cpu-arm64/fuse_stage.py /path/to/stage --undo
+```
+
+`fuse.cpp` builds one LLVM function from the same lifted pieces and C++ lowerings, keeps registers in local variables, and saves only what changed when control leaves. Guest memory accesses keep their order and barriers. Joined functions call each other natively. If a callee does not come back to its return address, or the host stack runs low, control returns to `Runtime::run`. Functions the runtime replaces itself are left alone.
+
+The original entry points become a single `ret`, so every caller reaches the joined code through the dispatcher. The original executable stays in the stage as `armgt-game.unfused`.
+
+`tests/test_fused.py` runs each joined function and its separate pieces from the same random registers and memory and compares the results. Run it after changing `fuse.cpp`, `guest_lift.hpp` or a lowering.
+
 ## PS4 services
 
 Imports resolve to native services in `aot_startup.cpp` (kernel memory, threads, synchronization, libc string functions, sysmodule) and to the services registered by name in `aot_service*.cpp` (files, time, user service, app content, NetCtl, random). `gen_service_nids.py` regenerates `aot_service_nids.inc`, which maps import NIDs to those names. It hashes each name and, with `--reference`, adds the NIDs that a shadPS4-style HLE source tree binds to the same function (for example `open` for `posix_open`). `--lookup` names NIDs, optionally from a symbol list given with `--names`.

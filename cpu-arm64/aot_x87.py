@@ -102,10 +102,10 @@ def _memory_form(escape, reg):
             2: ["x87_store_float(a, x87_st(s, 0), x87_rounding(s));"],
             3: ["x87_store_float(a, x87_st(s, 0), x87_rounding(s));", POP],
             4: ["x87_load_environment(s, a);"],
-            5: ["std::memcpy(&s->x87.control, reinterpret_cast<const void*>(a), 2);",
+            5: ["guest_load(&s->x87.control, a, 2);",
                 "s->x87.control = x87_canonical_control(s->x87.control);"],
             6: ["x87_store_environment(s, a);"],
-            7: ["std::memcpy(reinterpret_cast<void*>(a), &s->x87.control, 2);"],
+            7: ["guest_store(a, &s->x87.control, 2);"],
         },
         0xDB: {
             0: ["x87_push(s, x87_load_int<int32_t>(a));"],
@@ -123,7 +123,7 @@ def _memory_form(escape, reg):
             4: ["x87_restore(s, a);"],
             6: ["x87_save(s, a);"],
             7: ["uint16_t status = x87_status_word(s);",
-                "std::memcpy(reinterpret_cast<void*>(a), &status, 2);"],
+                "guest_store(a, &status, 2);"],
         },
         0xDF: {
             0: ["x87_push(s, x87_load_int<int16_t>(a));"],

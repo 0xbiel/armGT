@@ -378,19 +378,19 @@ static inline void x87_binary(ThreadState* s, int op, int dst, X87Register other
 
 static inline X87Register x87_load80(Address address) {
     X87Register r{};
-    std::memcpy(&r.mantissa, reinterpret_cast<const void*>(address), 8);
-    std::memcpy(&r.sign_exponent, reinterpret_cast<const void*>(address + 8), 2);
+    guest_load(&r.mantissa, address, 8);
+    guest_load(&r.sign_exponent, address + 8, 2);
     return r;
 }
 
 static inline void x87_store80(Address address, X87Register r) {
-    std::memcpy(reinterpret_cast<void*>(address), &r.mantissa, 8);
-    std::memcpy(reinterpret_cast<void*>(address + 8), &r.sign_exponent, 2);
+    guest_store(address, &r.mantissa, 8);
+    guest_store(address + 8, &r.sign_exponent, 2);
 }
 
 static inline X87Register x87_load_float(Address address) {
     float value;
-    std::memcpy(&value, reinterpret_cast<const void*>(address), 4);
+    guest_load(&value, address, 4);
     uint32_t bits = std::bit_cast<uint32_t>(value);
     if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x7fffff)) {
         // Keep the NaN payload; float-to-double conversion on arm64 would also quiet it.
@@ -402,14 +402,14 @@ static inline X87Register x87_load_float(Address address) {
 
 static inline X87Register x87_load_double(Address address) {
     double value;
-    std::memcpy(&value, reinterpret_cast<const void*>(address), 8);
+    guest_load(&value, address, 8);
     return x87_from_double(value);
 }
 
 template <class I>
 static inline X87Register x87_load_int(Address address) {
     I value;
-    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(I));
+    guest_load(&value, address, sizeof(I));
     return x87_from_int(value);
 }
 
@@ -423,18 +423,18 @@ static inline void x87_store_float(Address address, X87Register r, unsigned mode
     } else {
         value = static_cast<float>(x87_round_ieee(r, mode, 24, -149, 127, 0x1.fffffep127));  // exact in float
     }
-    std::memcpy(reinterpret_cast<void*>(address), &value, 4);
+    guest_store(address, &value, 4);
 }
 
 static inline void x87_store_double(Address address, X87Register r, unsigned mode = 0) {
     double value = x87_to_double(r, mode);
-    std::memcpy(reinterpret_cast<void*>(address), &value, 8);
+    guest_store(address, &value, 8);
 }
 
 template <class I>
 static inline void x87_store_int(Address address, X87Register r, unsigned mode) {
     I value = static_cast<I>(x87_to_int(r, mode, sizeof(I) * 8));
-    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(I));
+    guest_store(address, &value, sizeof(I));
 }
 
 static inline uint16_t x87_status_word(const ThreadState* s) {
@@ -458,13 +458,13 @@ static inline uint16_t x87_tag_word(const ThreadState* s) {
 // 32-bit protected-mode environment image (28 bytes), as written in 64-bit mode without REX.W.
 static inline void x87_store_environment(ThreadState* s, Address address) {
     uint32_t image[7] = {s->x87.control, x87_status_word(s), x87_tag_word(s), 0, 0, 0, 0};
-    std::memcpy(reinterpret_cast<void*>(address), image, sizeof(image));
+    guest_store(address, image, sizeof(image));
     s->x87.control |= 0x3f;  // FNSTENV masks all exceptions
 }
 
 static inline void x87_load_environment(ThreadState* s, Address address) {
     uint32_t image[7];
-    std::memcpy(image, reinterpret_cast<const void*>(address), sizeof(image));
+    guest_load(image, address, sizeof(image));
     s->x87.control = x87_canonical_control(uint16_t(image[0]));
     s->x87.status = uint16_t(image[1]) & ~0x3800;
     s->x87.top = (image[1] >> 11) & 7;

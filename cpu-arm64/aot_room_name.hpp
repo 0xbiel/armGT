@@ -5,23 +5,16 @@
 #include <string_view>
 
 namespace armgt::aot::room_name {
-// Closed vocabulary for private races. Never accept arbitrary user text on
-// behalf of a remote service. Only a matching local Room Name submission
-// can use this in-process dictionary, and only once.
+// GT7 checks a new room's name with an online service that a private network doesn't have. The
+// host's own room name is accepted here instead: only what was just typed on this Mac, only for
+// the Room Name prompt and only once. Session.swift and armgt_server.py use the same rule.
 inline bool allowed(std::string_view text) {
-    if (text.empty() || text.size()>15) return false;
-    char lower[16]{};
-    for (size_t i=0;i<text.size();++i) {
-        char c=text[i];
-        lower[i] = c>='A' && c<='Z' ? c+32 : c;
+    if (text.empty() || text.size()>15 || text.front()==' ' || text.back()==' ') return false;
+    for (const char c : text) {
+        const bool plain=(c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9');
+        if (!plain && std::string_view(" -_.,!?'&()#+:").find(c)==text.npos) return false;
     }
-    std::string_view label(lower,text.size());
-    const auto last=label.find_last_not_of("0123456789");
-    if (last == label.npos || label.size()-last-1 > 3) return false;
-    label=label.substr(0,last+1);
-    if (last+1<text.size() && label.ends_with(' ')) label.remove_suffix(1);
-    return label=="armgt" || label=="race" || label=="practice" || label=="friends" ||
-           label=="room" || label=="test" || label=="grand prix";
+    return true;
 }
 inline std::mutex mutex;
 inline std::array<char,16> pending{};

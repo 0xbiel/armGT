@@ -17,7 +17,8 @@ import time
 from contextlib import contextmanager, ExitStack
 from pathlib import Path, PureWindowsPath
 
-from armgt_memory import MIB, MemoryGuard, MemoryLimit
+from armgt_memory import MIB, SHARED_LIMIT_MIB, MemoryGuard, MemoryLimit
+import armgt_server
 
 ARMGT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TOOL = "notproton-preview-41069"
@@ -114,7 +115,7 @@ def bundled_runner(tool: str) -> Path:
     return runner
 
 
-def active_gt7_processes(daemon_name: str) -> list[str]:
+def active_gt7_processes(daemon_name: str, ignored=()) -> list[str]:
     listing = subprocess.check_output(["/bin/ps", "-ww", "-axo", "pid=,comm="], text=True)
     names = {daemon_name.casefold(), "armgt-daemon", GAME.casefold()}
     active = []
@@ -123,7 +124,7 @@ def active_gt7_processes(daemon_name: str) -> list[str]:
         if len(fields) != 2:
             continue
         pid, command = fields
-        if PureWindowsPath(command).name.casefold() in names:
+        if PureWindowsPath(command).name.casefold() in names and int(pid) not in ignored:
             active.append(f"{pid} {command}")
     return active
 
@@ -579,6 +580,14 @@ def race_profile_key(profile: str, game: Path, renderer: Path, width: int, heigh
 def main() -> int:
     parser = argparse.ArgumentParser(description="Launch a statically recompiled arm64 GT7 stage", allow_abbrev=False)
     parser.add_argument("--guest-cpu", choices=("native",), default="native")
+    parser.add_argument("--join-functions", choices=("on", "off"),
+                        help="Join the stage's busiest game functions before launch, or restore the original code")
+    parser.add_argument("--server", type=Path, metavar="FOLDER",
+                        help="Run a LAN Battle server without a window, picture or sound. The folder "
+                             "holds its controls. A normal session can run next to it")
+    parser.add_argument("--server-room", metavar="NAME", help="Open a room with this name, without anyone at the controls")
+    parser.add_argument("--shared-memory-limit-mib", type=int, default=SHARED_LIMIT_MIB, metavar="MIB",
+                        help="Stop the game if it and a server next to it use more than this together (0 = no limit)")
     parser.add_argument("--update-runtime", action="store_true", help="Apply the bundled runtime to a compatible stage before launch")
     parser.add_argument("--stage", type=Path, default=ARMGT_ROOT / "local/native-cpu-tools/aot-stage")
     parser.add_argument("--preflight", action="store_true",
@@ -678,6 +687,23 @@ def main() -> int:
         parser.error("--min-free-space-mib must be positive")
     if args.live_input_only and (not args.live_input or not (args.daemon_bin or args.daemon_app)):
         parser.error("--live-input-only requires --live-input and a native renderer")
+    if args.server:
+        if not (args.daemon_bin or args.daemon_app) or not os.environ.get("ARMGT_LAN"):
+            parser.error("--server requires a native renderer and a private relay in ARMGT_LAN")
+        if args.live_input:
+            parser.error("--server has its own --live-input")
+        args.live_input, args.live_input_only = args.server / "pad", True  # Never read the player's controller.
+        try:
+            if args.server_room:
+                armgt_server.room_name(args.server_room)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.fullscreen:
+            parser.error("--server has no window for --fullscreen")
+    elif args.server_room:
+        parser.error("--server-room requires --server")
+    if args.shared_memory_limit_mib < 0:
+        parser.error("--shared-memory-limit-mib must not be negative")
     if args.startup_timeout <= 0:
         parser.error("--startup-timeout must be positive")
     if args.duration < 0 or args.duration == float("inf"):
@@ -693,6 +719,8 @@ def main() -> int:
         if sys.platform != "darwin" or app.suffix != ".app" or not (app / "Contents/Info.plist").is_file():
             parser.error(f"expected a macOS armgt-daemon-app bundle: {app}")
         args.daemon_bin = app / "Contents/MacOS/armgt-daemon"
+        if args.server:
+            args.daemon_app = None  # Launch Services would add a Dock icon and take the focus.
     daemon_bin = args.daemon_bin.resolve() if args.daemon_bin else None
     if daemon_bin and (not daemon_bin.is_file() or not os.access(daemon_bin, os.X_OK)):
         parser.error(f"armgt daemon is not executable: {daemon_bin}")
@@ -712,17 +740,30 @@ def main() -> int:
     elif args.race_profile or args.race_phase_file:
         parser.error("--race-profile and --race-phase-file require --race-prewarm")
     LAUNCH_LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (LAUNCH_LOCK_DIR / "launch.lock").open("a") as lock:
+    with (LAUNCH_LOCK_DIR / "launch.lock").open("a") as lock, ExitStack() as cleanup:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            parser.error("another armGT launcher is running")
-        if active_gt7_processes(binary.name):
+            parser.error("start the server before the game" if args.server else "another armGT launcher is running")
+        # This lock also protects the stage. A server only needs it while it starts.
+        server = None
+        if args.server:
+            try:
+                server = cleanup.enter_context(armgt_server.Server(args.server, LAUNCH_LOCK_DIR))
+            except RuntimeError as error:
+                parser.error(str(error))
+        server_pids = [] if server else armgt_server.processes(LAUNCH_LOCK_DIR)
+        if active_gt7_processes(binary.name, server_pids):
             parser.error("previous GT7 session is still running")
         guard = None
         if args.memory_limit_mib:
             guard = MemoryGuard(args.memory_limit_mib, args.max_swap_growth_mib,
                                 loading_marker=args.loading_marker, footprint_only=args.memory_limit_only)
+        elif server_pids and args.shared_memory_limit_mib:
+            guard = MemoryGuard(None, footprint_only=True)
+        if guard and not server:
+            guard.server = lambda: armgt_server.processes(LAUNCH_LOCK_DIR)
+            guard.shared_limit = args.shared_memory_limit_mib * MIB or float("inf")
         if args.preflight:
             try:
                 check_native_limits(guard, args.min_free_space_mib)
@@ -745,9 +786,21 @@ def main() -> int:
         stop_deadline = None
         try:
             check_native_limits(guard, args.min_free_space_mib)
+            if server_pids and (args.update_runtime or args.join_functions):
+                print("A server is using these game files; updates wait until it stops", flush=True)
+                args.update_runtime = args.join_functions = None
             if args.update_runtime:
                 from armgt_runtime_update import update_on_play
                 update_on_play(binary.parent)
+            if args.join_functions:
+                from armgt_runtime_update import join_functions
+                note = Path(os.environ["ARMGT_PROGRESS_FILE"]) if os.environ.get("ARMGT_PROGRESS_FILE") else None
+                try:
+                    join_functions(binary.parent, app0 / "elf", args.join_functions == "on",
+                                   (lambda done: note.write_text(str(done))) if note else None)
+                finally:
+                    if note:
+                        note.unlink(missing_ok=True)
             two_players = os.environ.get("ARMGT_LOCAL_PADS") in ("independent", "mirror")
             debug_off = os.environ.get("ARMGT_DEBUG_SETTINGS") == "0"
             if two_players or debug_off:
@@ -857,6 +910,8 @@ def main() -> int:
                         daemon_env.setdefault("ARMGT_TEX_CACHE_MB", texture_limit)
                     daemon_env["ARMGT_NATIVE_DIRECT_FD"] = str(direct_fd)
                     daemon_env["MTL_HUD_ENABLED"] = "1" if args.metal_hud else "0"
+                    if server:
+                        server.environment(env, daemon_env)
                     daemon_cmd = [
                         str(daemon_bin),
                         "--backend", "metal",
@@ -903,6 +958,8 @@ def main() -> int:
                             daemon_cmd, env=daemon_env, pass_fds=inherited,
                             stdout=daemon_log_f, stderr=subprocess.STDOUT
                         )
+                    if server:
+                        server.record([daemon_proc.pid])
                     while time.monotonic() < deadline:
                         if daemon_proc.poll() is not None:
                             raise RuntimeError(f"armgt-daemon exited early ({daemon_proc.returncode}); see {daemon_log_path}")
@@ -927,6 +984,12 @@ def main() -> int:
                         ["/usr/bin/arch", "-arm64", str(binary)],
                         env=env, pass_fds=inherited
                     )
+                if server:
+                    server.record([daemon_proc.pid, game_proc.pid])
+                    if args.server_room:
+                        server.opener = armgt_server.RoomOpener(server, args.server_room, daemon_log_path,
+                                                                server.folder / "pad", keyboard)
+                        server.opener.start()
                 start_t = time.monotonic()
                 poll_interval = 0.05 if guard or args.min_free_space_mib else 0.1
                 if args.memory_limit_only:
@@ -939,6 +1002,12 @@ def main() -> int:
                             return native_exit_code(g_rc, renderer_rc, app0, game_dir)
                         check_native_limits(guard, args.min_free_space_mib,
                                             daemon_proc.pid if daemon_proc else None, game_proc.pid)
+                        if server:
+                            server.poll()
+                            if lock and time.monotonic() - start_t >= 10:
+                                # The game has loaded its files. Let the player start theirs.
+                                fcntl.flock(lock, fcntl.LOCK_UN)
+                                lock = None
                         if args.duration > 0 and (time.monotonic() - start_t) >= args.duration:
                             print(f"Stopped native startup after {args.duration:g} seconds", file=sys.stderr)
                             return 124

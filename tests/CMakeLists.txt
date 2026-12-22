@@ -504,6 +504,21 @@ if(TARGET armgt_metal_backend)
 
 endif()
 
+add_executable(test_aot_unwind test_aot_unwind.cpp)
+target_include_directories(test_aot_unwind PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+target_compile_options(test_aot_unwind PRIVATE -UNDEBUG)
+add_test(NAME aot_unwind COMMAND test_aot_unwind)
+
+add_executable(test_aot_server test_aot_server.cpp)
+target_include_directories(test_aot_server PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64" "${PROJECT_SOURCE_DIR}/protocol/include")
+target_compile_options(test_aot_server PRIVATE -UNDEBUG)
+add_test(NAME aot_server COMMAND test_aot_server)
+
+add_executable(test_server_view test_server_view.cpp)
+target_include_directories(test_server_view PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
+target_compile_options(test_server_view PRIVATE -UNDEBUG)
+add_test(NAME server_view COMMAND test_server_view)
+
 add_executable(test_native_sync test_native_sync.cpp "${PROJECT_SOURCE_DIR}/cpu-arm64/native_sync.cpp")
 target_include_directories(test_native_sync PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
 add_test(NAME native_sync COMMAND test_native_sync)

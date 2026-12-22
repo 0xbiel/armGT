@@ -90,5 +90,69 @@ class RuntimeUpdate(unittest.TestCase):
         self.run_tool.assert_not_called()
 
 
+class JoinFunctions(unittest.TestCase):
+    """The player's choice to join game functions. The joining itself is stubbed."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='test stage ')
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.stage = root / 'stage'
+        (self.stage / 'runtime').mkdir(parents=True)
+        (self.stage / 'armgt-game').write_bytes(b'joined')
+        tools = root / 'armGT.app/Contents/Resources/cpu'
+        tools.mkdir(parents=True)
+        (tools / 'fuse_stage.py').write_text('')
+        here = patch.object(updater, '__file__', str(tools.parent / 'armgt_runtime_update.py'))
+        here.start()
+        self.addCleanup(here.stop)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cpu-arm64'))
+        import fuse_stage
+        self.tool = fuse_stage
+        self.fuse = patch.object(fuse_stage, 'fuse', return_value=3).start()
+        self.addCleanup(patch.stopall)
+
+    def joined(self, version):
+        (self.stage / self.tool.MARKER).write_text(f'{version}\n')
+        (self.stage / self.tool.LIBRARY).write_bytes(b'library')
+        (self.stage / 'armgt-game.unfused').write_bytes(b'original')
+
+    def test_off_leaves_an_ordinary_stage_alone(self):
+        updater.join_functions(self.stage, self.stage, False)
+        self.assertEqual((self.stage / 'armgt-game').read_bytes(), b'joined')
+        self.fuse.assert_not_called()
+
+    def test_off_restores_the_original(self):
+        self.joined(self.tool.VERSION)
+        updater.join_functions(self.stage, self.stage, False)
+        self.assertEqual((self.stage / 'armgt-game').read_bytes(), b'original')
+        self.assertEqual(sorted(p.name for p in self.stage.rglob('*') if p.is_file()), ['armgt-game'])
+
+    def test_joins_once_per_version(self):
+        updater.join_functions(self.stage, self.stage, True)
+        self.fuse.assert_called_once()
+        self.joined(self.tool.VERSION)
+        updater.join_functions(self.stage, self.stage, True)
+        self.fuse.assert_called_once()
+        self.joined(self.tool.VERSION - 1)
+        updater.join_functions(self.stage, self.stage, True)
+        self.assertEqual(self.fuse.call_count, 2)
+
+    def test_failure_is_not_repeated_until_the_tool_changes(self):
+        self.fuse.side_effect = RuntimeError('no compiler')
+        updater.join_functions(self.stage, self.stage, True)
+        updater.join_functions(self.stage, self.stage, True)
+        self.assertEqual(self.fuse.call_count, 1)
+        with patch.object(self.tool, 'VERSION', self.tool.VERSION + 1):
+            updater.join_functions(self.stage, self.stage, True)
+        self.assertEqual(self.fuse.call_count, 2)
+        self.assertEqual((self.stage / 'armgt-game').read_bytes(), b'joined')
+
+    def test_stopping_is_not_a_failure(self):
+        self.fuse.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            updater.join_functions(self.stage, self.stage, True)
+        self.assertFalse((self.stage / self.tool.FAILED).exists())
+
+
 if __name__ == '__main__':
     unittest.main()

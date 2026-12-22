@@ -30,7 +30,8 @@ MetalCompileProfile& CompileProfile() noexcept;
 inline bool TraceShaderWork() noexcept {
     static const bool trace = [] {
         const auto* option = std::getenv("ARMGT_RACE_LIBRARY_TRACE");
-        return option && !std::strcmp(option, "1");
+        const auto* any = std::getenv("ARMGT_TRACE_SHADER_WORK");  // outside race preparation, too
+        return (option && !std::strcmp(option, "1")) || (any && !std::strcmp(any, "1"));
     }();
     return trace;
 }

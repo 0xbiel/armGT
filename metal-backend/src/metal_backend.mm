@@ -11,6 +11,7 @@
 #include "armgt/guest_memory_map.hpp"
 #include "armgt/native_memory_backing.hpp"
 #include "armgt/uniform_bytes.hpp"
+#include "server_view.h"
 #include "metal_color_seed_word.h"
 #include "metal_host_pad.h"
 #include "armgt/metal_backend.hpp"
@@ -241,6 +242,10 @@
 
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     (void)sender;
+    if (armgt::is_server()) {
+        armgt::server_view_file().hide();
+        return NO;
+    }
     [self requestShutdown];
     return NO;
 }
@@ -1613,6 +1618,7 @@ struct FrameCpuTrace {
     }
 
     void Sample(const PerfTelemetry& perf) {
+        if (server_view() == ServerView::noPicture) return;  // A server can run for days.
         const auto thread = pthread_self();
         const auto cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         const auto process = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
@@ -5950,7 +5956,30 @@ struct DirectMetalBackend::Impl {
                                std::size_t bytes, bool discard_contents = false);
     NativeRasterFrame::Color* PrepareColorAttachment(NativeRasterFrame& frame, const MetalColorSurface& surface,
                                                       bool discard_contents = false, std::uint32_t preserved_rows = 0,
-                                                      bool initialize_on_load = false);
+                                                      bool initialize_on_load = false,
+                                                     bool reload_guest = false);
+    // A split-screen view draws into one corner of an image that shaders later read whole. The
+    // game describes only the corner, so remember the size each image was read at and give the
+    // next attachment all of it. Otherwise every read goes through guest memory.
+    struct SampledExtent {
+        MetalColorSurface surface;  // width and height as read
+        std::uint32_t reads = 0;
+        std::uint64_t last_read = 0;
+    };
+    std::vector<SampledExtent> sampled_extents;
+    id<MTLTexture> area_clear = nil;
+    void NoteSampledExtent(const NativeRasterFrame& frame, const MetalGuestTexture& image);
+    void TraceSampledExtent(const char* what, const MetalColorSurface& from, const MetalColorSurface& to) {
+        if (!trace_color_seeds || sampled_extent_traces >= 64) return;
+        ++sampled_extent_traces;
+        std::fprintf(stderr, "[armgt-sampled-extent] frame=%llu %s addr=%#llx %ux%u -> %ux%u pitch=%u storage=%u enc=%u\n",
+                     static_cast<unsigned long long>(frames_presented.load(std::memory_order_relaxed)), what,
+                     static_cast<unsigned long long>(from.address), from.width, from.height, to.width, to.height,
+                     from.pitch, from.guest_storage_pixels, static_cast<unsigned>(from.encoding));
+    }
+    std::uint32_t sampled_extent_traces = 0;
+    enum class SampledGrowth { None, Ready, Reload };
+    SampledGrowth GrowToSampledExtent(NativeRasterFrame& frame, MetalColorSurface& surface);
     bool SeedCpuColorSlices(NativeRasterFrame& frame, NativeRasterFrame::Color& color, MetalColorSlices slices);
     std::optional<MetalDepthContents> FindCpuHtileClears(NativeRasterFrame& frame,
         const MetalGuestDepthSurface& surface, std::uint64_t backing_bytes, MetalDepthSlices slices,
@@ -7346,7 +7375,9 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
 
         if (config.create_window) {
             [NSApplication sharedApplication];
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            const bool server = is_server();
+            [NSApp setActivationPolicy:server ? NSApplicationActivationPolicyAccessory
+                                             : NSApplicationActivationPolicyRegular];
 
             // Apply the Gran Turismo 7 application icon to armgt-daemon in the Dock & Cmd+Tab.
             NSImage* appIcon = nil;
@@ -7456,11 +7487,11 @@ bool DirectMetalBackend::Initialize(const MetalBackendConfig& config, GuestMemor
             [impl_->window makeFirstResponder:impl_->view];
             if (benchmark_window) {
                 [impl_->window orderFrontRegardless];
-            } else {
+            } else if (!server) {
                 [impl_->window makeKeyAndOrderFront:nil];
                 [NSApp activateIgnoringOtherApps:YES];
             }
-            impl_->pending_fullscreen = config.fullscreen;
+            impl_->pending_fullscreen = config.fullscreen && !server;
 
             if (@available(macOS 11.3, *)) {
                 GCController.shouldMonitorBackgroundEvents = YES;
@@ -7558,6 +7589,13 @@ void DirectMetalBackend::PumpEventsOnce() {
         if (impl_->pending_fullscreen && impl_->window) {
             impl_->pending_fullscreen = false;
             [impl_->window toggleFullScreen:nil];
+        }
+        if (is_server() && impl_->window) {
+            const bool show = server_view() == ServerView::shown;
+            if (show != impl_->window.isVisible && !impl_->window.isMiniaturized) {
+                if (show) [impl_->window orderFrontRegardless];
+                else [impl_->window orderOut:nil];
+            }
         }
         const bool compiling = impl_->shader_compilations_active.load(std::memory_order_relaxed) != 0;
         if (compiling != impl_->show_shader_compilation) {
@@ -9334,9 +9372,96 @@ id<MTLTexture> DirectMetalBackend::Impl::ReinterpretComputeColor(
     return texture;
 }
 
+void DirectMetalBackend::Impl::NoteSampledExtent(const NativeRasterFrame& frame, const MetalGuestTexture& image) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("ARMGT_SAMPLED_EXTENT");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    if (!enabled || image.mips.size() != 1 || image.layers != 1) return;
+    const auto& mip = image.mips.front();
+    const auto note = [&](const MetalColorSurface& color) {
+        auto whole = color;
+        whole.width = std::max(color.width, mip.width);
+        whole.height = std::max(color.height, mip.height);
+        // The game may give the target storage for its own rows only.
+        whole.guest_storage_pixels = std::max(color.guest_storage_pixels,
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(mip.guest_slice_bytes / color.BytesPerPixel(), UINT32_MAX)));
+        if ((whole.width == color.width && whole.height == color.height) || whole.width > whole.pitch ||
+            color.IsMultisampled() || color.slices != MetalColorSlices{} || IsScanoutColor(color) ||
+            !color.guest_storage_pixels || std::uint64_t{whole.pitch} * whole.height > whole.guest_storage_pixels ||
+            !IntersectMetalColorBacking(color, whole) ||
+            !ResolveMetalColorSampleSlices(whole, image)) {
+            TraceSampledExtent("not a larger view", color, whole);
+            return false;
+        }
+        TraceSampledExtent("read whole", color, whole);
+        const auto now = frames_presented.load(std::memory_order_relaxed);
+        auto known = std::ranges::find_if(sampled_extents, [&](const auto& e) { return SameColorBackingLayout(e.surface, whole); });
+        if (known == sampled_extents.end()) {
+            if (sampled_extents.size() >= 16) {
+                sampled_extents.erase(std::ranges::min_element(sampled_extents, {}, &SampledExtent::last_read));
+            }
+            sampled_extents.push_back({whole, 1, now});
+            return true;
+        }
+        known->surface.width = std::max(known->surface.width, whole.width);
+        known->surface.height = std::max(known->surface.height, whole.height);
+        known->surface.guest_storage_pixels = std::max(known->surface.guest_storage_pixels, whole.guest_storage_pixels);
+        ++known->reads;
+        known->last_read = now;
+        return true;
+    };
+    for (const auto& color : frame.colors) {
+        if (color.contents.Any() && color.Overlaps(image.address, image.GuestReadBytes()) && note(color.surface)) return;
+    }
+    if (const auto* retained = FindRetainedFloatColor(image.address, image.GuestReadBytes())) note(retained->attachment.surface);
+}
+
+DirectMetalBackend::Impl::SampledGrowth DirectMetalBackend::Impl::GrowToSampledExtent(
+    NativeRasterFrame& frame, MetalColorSurface& surface) {
+    if (sampled_extents.empty() || surface.IsMultisampled() || surface.slices != MetalColorSlices{}) return SampledGrowth::None;
+    const auto known = std::ranges::find_if(sampled_extents, [&](const auto& e) {
+        return e.reads >= 2 && SameColorBackingLayout(e.surface, surface) && IntersectMetalColorBacking(e.surface, surface);
+    });
+    if (known == sampled_extents.end()) return SampledGrowth::None;
+    auto whole = surface;
+    whole.width = std::max(surface.width, known->surface.width);
+    whole.height = std::max(surface.height, known->surface.height);
+    whole.guest_storage_pixels = std::max(surface.guest_storage_pixels, known->surface.guest_storage_pixels);
+    if (whole.width == surface.width && whole.height == surface.height) return SampledGrowth::None;
+    const auto bytes = whole.GuestBackingBytes().value_or(0);
+    if (!bytes || !memory_map->IsValidMapping(whole.address, bytes)) return SampledGrowth::None;
+    const auto complete = [&](const NativeRasterFrame::Color& color) {
+        return SameColorBackingLayout(color.surface, whole) && color.surface.width >= whole.width &&
+               color.surface.height >= whole.height && color.contents.HasSlice(0) && !color.partial.Any() &&
+               !color.lost_local_gpu_backing;
+    };
+    if (std::ranges::any_of(frame.colors, complete)) {
+        surface = whole;
+        return SampledGrowth::Ready;
+    }
+    const bool in_frame = std::ranges::any_of(frame.colors, [&](const auto& color) { return color.Overlaps(whole.address, bytes); });
+    if (const auto* retained = FindRetainedFloatColor(whole.address, bytes);
+        !in_frame && retained && retained->Available() && complete(retained->attachment)) {
+        surface = whole;
+        return SampledGrowth::Ready;
+    }
+    // Only part of the image is on the GPU. Bring guest memory up to date once and load it all.
+    const std::array reads{GuestMemoryRange{whole.address, bytes}};
+    if (!MaterializeRasterSampleBacking(frame, reads, DepthReadback::ColorAlias) ||
+        memory_map->IsSubresourceGpuWritten(whole.address, bytes)) {
+        known->reads = 0;  // not possible here: keep the size the game describes
+        TraceSampledExtent("still GPU-owned", surface, whole);
+        return SampledGrowth::None;
+    }
+    TraceSampledExtent("load whole", surface, whole);
+    surface = whole;
+    return SampledGrowth::Reload;
+}
+
 NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
     NativeRasterFrame& frame, const MetalColorSurface& surface, bool discard_contents, std::uint32_t preserved_rows,
-    bool initialize_on_load) {
+    bool initialize_on_load, bool reload_guest) {
     const auto layers = surface.slices.End();
     auto backing = surface;
     backing.slices = {0, layers};
@@ -9453,9 +9578,9 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
             ArchiveReboundDepths(backing.address, guest_bytes);
         }
     }
-    const bool depth_alias = (padded || loads_guest_color) && (has_pending_depth_after ||
+    const bool depth_alias = reload_guest || ((padded || loads_guest_color) && (has_pending_depth_after ||
         (!discard_contents && !has_covering_retained_color && existing == frame.colors.end() &&
-         OverlapsRetainedDepth(backing.address, guest_bytes)));
+         OverlapsRetainedDepth(backing.address, guest_bytes))));
     if (existing != frame.colors.end() && !depth_alias) {
         frame.TrackTarget(existing->submission);
         return &*existing;
@@ -11044,7 +11169,10 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
             }
         }
         const auto rows = area.OverwriteRows(surface.width, surface.height, overwrite_rows[slot]);
-        const bool discard_slot = rows == 0;
+        auto backing = surface;
+        const auto growth = GrowToSampledExtent(frame, backing);
+        // Pixels outside this draw's own area belong to the image too.
+        const bool discard_slot = rows == 0 && growth == SampledGrowth::None;
         static const bool merge_color_clear = [] {
             const char* value = std::getenv("ARMGT_METAL_MERGE_COLOR_CLEAR");
             return value && std::strcmp(value, "1") == 0;
@@ -11058,8 +11186,9 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
             surface.slices == MetalColorSlices{0, 1} && !surface.IsMultisampled() &&
             surface.encoding == MetalColorEncoding::Rg11b10Float &&
             std::none_of(colors.begin() + 1, colors.end(), [](const auto& c) { return bool(c); });
-        auto* attachment = PrepareColorAttachment(frame, surface, discard_slot, rows.value_or(0),
-                                                  initialize_on_load);
+        auto* attachment = growth == SampledGrowth::None
+            ? PrepareColorAttachment(frame, surface, discard_slot, rows.value_or(0), initialize_on_load)
+            : PrepareColorAttachment(frame, backing, false, 0, false, growth == SampledGrowth::Reload);
         const MetalColorSlices slices{surface.slices.first, layers};
         if (!attachment || (!discard_slot && !SeedCpuColorSlices(frame, *attachment, slices))) return std::nullopt;
         if (!target.render_width || surface.width < target.render_width) target.render_width = surface.width;
@@ -12395,8 +12524,38 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
 
     if (!PreserveComputeWriteAttachments(address, size, true)) return false;
     auto& frame = BeginRasterFrame();
-    auto* attachment = PrepareColorAttachment(frame, clear->surface, true);
+    auto backing = clear->surface;
+    const auto growth = GrowToSampledExtent(frame, backing);
+    auto* attachment = growth == SampledGrowth::None
+        ? PrepareColorAttachment(frame, clear->surface, true)
+        : PrepareColorAttachment(frame, backing, false, 0, false, growth == SampledGrowth::Reload);
     if (!attachment) return false;
+    // In a larger image, clear only the area this target describes. A render pass cannot do that:
+    // its clear covers whole tiles, or the whole texture. Clear a small texture and copy it in.
+    id<MTLTexture> clear_target = attachment->texture;
+    if (growth != SampledGrowth::None) {
+        const auto format = attachment->texture.pixelFormat;
+        if (!area_clear || area_clear.pixelFormat != format || area_clear.width != clear->surface.width ||
+            area_clear.height != clear->surface.height) {
+            auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:clear->surface.width
+                                                                           height:clear->surface.height mipmapped:NO];
+            desc.storageMode = MTLStorageModePrivate;
+            desc.usage = MTLTextureUsageRenderTarget;
+            area_clear = [device newTextureWithDescriptor:desc];
+        }
+        if (!area_clear) {
+            last_error = "Could not allocate a Metal area clear";
+            return false;
+        }
+        clear_target = area_clear;
+    }
+    const auto copy_cleared_area = [&](id<MTLCommandBuffer> commands) {
+        if (growth == SampledGrowth::None) return true;
+        if (CopyColorSlice(commands, clear_target, 0, attachment->texture, 0,
+                           {clear->surface.width, clear->surface.height})) return true;
+        last_error = "Could not copy a Metal area clear";
+        return false;
+    };
     if (known_cmask) {
         if (!EnsureComputeCommittedBeforeRaster()) return false;
         EncodeGfxWaitForAce(frame.commands);
@@ -12404,7 +12563,7 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
         if (cmask_uma) {
             auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             auto* target = pass.colorAttachments[0];
-            target.texture = attachment->texture;
+            target.texture = clear_target;
             target.loadAction = MTLLoadActionClear;
             target.storeAction = MTLStoreActionStore;
             target.clearColor = MTLClearColorMake(clear->rgb[0], clear->rgb[1], clear->rgb[2], clear->alpha);
@@ -12416,6 +12575,7 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
             }
             encoder.label = @"Eliminate guest color fast-clear";
             [encoder endEncoding];
+            if (!copy_cleared_area(frame.commands)) return false;
             id<MTLBlitCommandEncoder> blit = [frame.commands blitCommandEncoder];
             if (!blit) {
                 last_error = "Could not encode Metal CMASK expansion fill";
@@ -12450,7 +12610,7 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
     }
     auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     auto* target = pass.colorAttachments[0];
-    target.texture = attachment->texture;
+    target.texture = clear_target;
     target.loadAction = MTLLoadActionClear;
     target.storeAction = MTLStoreActionStore;
     target.clearColor = MTLClearColorMake(clear->rgb[0], clear->rgb[1], clear->rgb[2], clear->alpha);
@@ -12462,6 +12622,7 @@ bool DirectMetalBackend::Impl::MaterializeColorFastClear(const MetalGraphicsStat
     }
     encoder.label = @"Eliminate guest color fast-clear";
     [encoder endEncoding];
+    if (!copy_cleared_area(commands)) return false;
     if (clear->surface.IsMultisampled()) attachment->multisample_clear_word = state.color.clear_words[0];
     RecordColorWrite(frame, attachment->texture, clear->surface.slices);
 
@@ -16798,6 +16959,7 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
                     }
                     std::fprintf(stderr, " retained=%d\n", retained_color != nullptr);
                 }
+                NoteSampledExtent(frame, *image);
                 if (!MaterializeRasterSampleBacking(frame, *image)) {
                     char detail[192];
                     std::snprintf(detail, sizeof(detail), " (sampled=%#llx bytes=%llu format=%u layout=%u)",
@@ -19239,6 +19401,13 @@ bool DirectMetalBackend::Impl::DrainGraphicsOps(QueueDeadline deadline) {
                 return true;
             }
             auto& batch = std::get<MetalGraphicsDrawBatch>(pm4);
+            if (server_view() != ServerView::shown) {
+                perf.draws += batch.draws.size();
+                graphics_decoder.RecycleDrawBatch(std::move(batch));
+                pending_graphics_ops.pop_front();
+                did_work = true;
+                continue;
+            }
             if (trace_live_perf) {
                 static const MetalGraphicsDrawBatch* s_last_batch = nullptr;
                 static std::uint64_t s_last_seq = 0, s_last_epoch = 0, s_last_dispatch = 0;
@@ -19370,7 +19539,17 @@ bool DirectMetalBackend::Impl::DrainGraphicsOps(QueueDeadline deadline) {
                     use_compacted ? std::span<const MetalGuestDraw>{compacted}
                                   : draws.first(non_zero_count);
                 if (!std::holds_alternative<RejectedRasterFrame>(pending_raster) &&
-                    !EncodeGraphicsSubmission(to_encode)) RejectAfterEncodeFailure();
+                    !EncodeGraphicsSubmission(to_encode)) {
+                    if (is_server()) {
+                        // Images that GT7 drew while hidden never existed. Leave out the draws that
+                        // need them, so showing the window gives an imperfect picture, not a frozen one.
+                        for (const auto& draw : to_encode) {
+                            if (auto* frame = std::get_if<NativeRasterFrame>(&pending_raster)) frame->EndActiveRenderPass();
+                            if (std::holds_alternative<RejectedRasterFrame>(pending_raster)) break;
+                            (void)EncodeGraphicsSubmission({&draw, 1});
+                        }
+                    } else RejectAfterEncodeFailure();
+                }
             }
             did_work |= consumed != 0;
             batch.first += consumed;
@@ -24508,6 +24687,8 @@ bool DirectMetalBackend::Impl::DownloadComputeBackingImpl(std::uint64_t address,
     }
     const auto remaining = memory_map->GpuWrittenRanges(begin, end - begin);
     if (remaining.empty()) return true;
+    // A hidden server skipped the draws that would have written this. Memory is all there is.
+    if (is_server()) return true;
     const auto missing = remaining.front().address;
     const auto* retained = FindRetainedFloatColor(missing, 1);
     const auto* color = retained ? &retained->attachment : nullptr;
@@ -27571,6 +27752,7 @@ bool DirectMetalBackend::Impl::ExecuteGuestCompute(const MetalGuestComputeDispat
                                                    const char* source_label, AscComputeStaging* staging,
                                                    bool release_follows, GuestMemoryRange* blocked_on_fence,
                                                    bool* retry_input, bool final_attempt) {
+    if (server_view() == ServerView::noPicture) return true;
     if (!memory_map) {
         last_error = "Guest compute dispatch has no guest memory map";
         return false;
@@ -33268,7 +33450,9 @@ bool DirectMetalBackend::Impl::EncodeAndCommitPresent(id<MTLCommandBuffer> comma
         }
     }
 
-    if (view && view.metalLayer) {
+    if (server_view() != ServerView::shown) {
+        // Nobody sees this frame. Finish it without waiting for a drawable.
+    } else if (view && view.metalLayer) {
         // Avoid blocking the render thread inside -[CAMetalLayer nextDrawable] (usleep) when 2+
         // drawables are already queued ahead of this frame in the 3-drawable swapchain.
         const int queued_drawables = in_flight_drawables->load(std::memory_order_acquire) +

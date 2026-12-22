@@ -435,6 +435,7 @@ void GpuFaultSignalHandler(int sig, siginfo_t* info, void* uctx) {
                               static_cast<unsigned long long>(current_guest_pc()),
                               static_cast<unsigned long long>(current_guest_sp()));
         if (n > 0) (void)::write(2, buf, static_cast<size_t>(n));
+        write_guest_state(2);
         void* frames[24];
         int nframes = ::backtrace(frames, 24);
         ::backtrace_symbols_fd(frames, nframes, 2);

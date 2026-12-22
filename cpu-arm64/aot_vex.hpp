@@ -36,7 +36,7 @@ static inline V256 vex_reg(const ThreadState* s, int r) {
 
 static inline V256 vex_load(Address address, unsigned bytes) {
     V256 v{};
-    std::memcpy(v.u8, reinterpret_cast<const void*>(address), bytes);
+    guest_load(v.u8, address, bytes);
     return v;
 }
 
@@ -51,7 +51,7 @@ static inline void vex_set(ThreadState* s, int r, const V256& v, unsigned width)
 }
 
 static inline void vex_store(Address address, const V256& v, unsigned bytes) {
-    std::memcpy(reinterpret_cast<void*>(address), v.u8, bytes);
+    guest_store(address, v.u8, bytes);
 }
 
 template <class To, class From>

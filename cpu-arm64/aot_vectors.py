@@ -36,7 +36,7 @@ def read_xmm(insn, operand, name, memory_bytes):
         return [f"Lane128 {name} = s->xmm[{reg}];"]
     if operand.type == X86_OP_MEM and operand.size == memory_bytes and (addr := memory_address(insn, operand)):
         return [f"Lane128 {name}{{}};",
-                f"std::memcpy(&{name}, reinterpret_cast<void*>({addr}), {memory_bytes});"]
+                f"guest_load(&{name}, {addr}, {memory_bytes});"]
     return None
 
 
@@ -112,9 +112,8 @@ def lower_vector(insn):
         lines.append("uint64_t value{};")
         for load, operand in ((True,src), (False,dst)):
             if operand.type == X86_OP_MEM and operand.size == width and (addr := memory_address(insn,operand)):
-                mem = f"reinterpret_cast<void*>({addr})"
-                args = f"&value,{mem}" if load else f"{mem},&value"
-                lines.append(f"std::memcpy({args},{width});")
+                lines.append(f"guest_load(&value, {addr}, {width});" if load else
+                             f"guest_store({addr}, &value, {width});")
             elif operand.type == X86_OP_REG:
                 name = insn.reg_name(operand.reg)
                 if name in GPR_WIDTHS and operand.size == width:
@@ -146,7 +145,7 @@ def lower_vector(insn):
         if src.type == X86_OP_REG and (src_reg := GPR_WIDTHS.get(insn.reg_name(src.reg))) is not None:
             lines.append(f"auto value = static_cast<{integer}>(s->gpr[{src_reg}]);")
         elif src.type == X86_OP_MEM and (addr := memory_address(insn, src)):
-            lines += [f"{integer} value;", f"std::memcpy(&value, reinterpret_cast<void*>({addr}), sizeof(value));"]
+            lines += [f"{integer} value;", f"guest_load(&value, {addr}, sizeof(value));"]
         else:
             return None
         fp_type, lane = INT_TO_FP[op]
@@ -233,7 +232,7 @@ def lower_vector(insn):
             return None
         if (reg := register_index(insn, src, 16)) is None:
             return None
-        lines.append(f"std::memcpy(reinterpret_cast<void*>({addr}), &s->xmm[{reg}], 8);")
+        lines.append(f"guest_store({addr}, &s->xmm[{reg}], 8);")
     elif op in ("vmovlps", "vmovlhps", "vshufps", "vshufpd", "vinsertps"):
         dst, left, right = operands[:3]
         width = dst.size
@@ -256,7 +255,7 @@ def lower_vector(insn):
             if right_reg is None and (right.type != X86_OP_MEM or not (addr := memory_address(insn, right)) or right.size != width):
                 return None
             if right_reg is None:
-                lines += ["Vector256 source;", f"std::memcpy(&source, reinterpret_cast<void*>({addr}), 32);",
+                lines += ["Vector256 source;", f"guest_load(&source, {addr}, 32);",
                           "Lane128 b = source.low;", "Lane128 b_high = source.high;"]
             else:
                 lines += [f"Lane128 b = s->xmm[{right_reg}];", f"Lane128 b_high = s->ymm_high[{right_reg}];"]
@@ -337,7 +336,7 @@ def lower_vector(insn):
                 lines.append(f"auto addr = {addr};")
                 if op in ("vmovaps","vmovapd","vmovdqa"):
                     lines.append(f"if (addr % {width}) std::abort();")
-                lines.append(f"std::memcpy(&{name}, reinterpret_cast<void*>(addr), {expected});")
+                lines.append(f"guest_load(&{name}, addr, {expected});")
             else:
                 return None
         if op in LOGICAL:
@@ -465,7 +464,7 @@ def lower_vector(insn):
             lines.append(f"auto addr = {addr};")
             if op in ("vmovaps","vmovapd","vmovdqa"):
                 lines.append(f"if (addr % {width}) std::abort();")
-            lines.append(f"std::memcpy(reinterpret_cast<void*>(addr), &result, {width});")
+            lines.append(f"guest_store(addr, &result, {width});")
         else:
             return None
     else:

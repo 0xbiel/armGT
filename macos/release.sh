@@ -26,27 +26,41 @@ mkdir -p "$helpers"
 ditto "$main" "$helpers/armGT-main.app"
 ditto "$direct" "$helpers/armGT-direct.app"
 
-# Replace Homebrew's SPIRV-Tools with private copies inside each renderer.
+# Replace Homebrew's SPIRV-Tools with private copies inside a renderer that loads them. shadGT
+# contains them already when ARMGT_SPIRV_ROOT had static libraries, which it needs for macOS 14.
 bundle_spirv() {
   local app=$1 exe="$1/Contents/MacOS/armgt-daemon" fw="$1/Contents/Frameworks" lib
-  mkdir -p "$fw"
-  for lib in libSPIRV-Tools libSPIRV-Tools-opt; do
-    cp "$(readlink -f "$spirv/lib/$lib.dylib")" "$fw/$lib.dylib"
-    chmod 644 "$fw/$lib.dylib"
-    install_name_tool -id "@rpath/$lib.dylib" "$fw/$lib.dylib"
-    while read -r dep _; do
-      case $dep in */$lib.dylib) install_name_tool -change "$dep" "@rpath/$lib.dylib" "$exe";; esac
-    done < <(otool -L "$exe" | tail -n +2)
-  done
-  install_name_tool -add_rpath @loader_path "$fw/libSPIRV-Tools-opt.dylib"
-  otool -l "$exe" | grep -q '@executable_path/../Frameworks' || install_name_tool -add_rpath @executable_path/../Frameworks "$exe"
-  if otool -L "$exe" "$fw"/*.dylib | grep -q /opt/homebrew; then echo "Homebrew path left in $app" >&2; exit 1; fi
-  codesign --force --sign - --timestamp=none "$fw"/*.dylib
+  if otool -L "$exe" | grep -q 'libSPIRV-Tools'; then
+    mkdir -p "$fw"
+    for lib in libSPIRV-Tools libSPIRV-Tools-opt; do
+      cp "$(readlink -f "$spirv/lib/$lib.dylib")" "$fw/$lib.dylib"
+      chmod 644 "$fw/$lib.dylib"
+      install_name_tool -id "@rpath/$lib.dylib" "$fw/$lib.dylib"
+      while read -r dep _; do
+        case $dep in */$lib.dylib) install_name_tool -change "$dep" "@rpath/$lib.dylib" "$exe";; esac
+      done < <(otool -L "$exe" | tail -n +2)
+    done
+    install_name_tool -add_rpath @loader_path "$fw/libSPIRV-Tools-opt.dylib"
+    otool -l "$exe" | grep -q '@executable_path/../Frameworks' || install_name_tool -add_rpath @executable_path/../Frameworks "$exe"
+    codesign --force --sign - --timestamp=none "$fw"/*.dylib
+  fi
+  if find "$app" -type f \( -name armgt-daemon -o -name '*.dylib' \) -exec otool -L {} + | grep -q '^[[:space:]]*/opt/homebrew'; then
+    echo "Homebrew path left in $app" >&2; exit 1
+  fi
   codesign --force --sign - --timestamp=none "$app"
   codesign --verify --strict "$app"
 }
+# The player download promises macOS 14 for everything except Direct.
+needs_macos_14() {
+  local file needs
+  while IFS= read -r file; do
+    needs=$(otool -l "$file" 2>/dev/null | awk '/minos/{print $2; exit}')
+    [[ -z $needs || $(printf '%s\n14.4\n' "$needs" | sort -V | tail -1) == 14.4 ]] || { echo "$file needs macOS $needs" >&2; exit 1; }
+  done < <(find "$1" -type f \( -perm -100 -o -name '*.dylib' \) -not -path '*/armGT-direct.app/*')
+}
 bundle_spirv "$helpers/armGT-main.app"
 bundle_spirv "$helpers/armGT-direct.app"
+needs_macos_14 "$app"
 cp "$spirv/LICENSE" "$app/Contents/Resources/SPIRV-Tools-LICENSE.txt"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"

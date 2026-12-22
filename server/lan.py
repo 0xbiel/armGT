@@ -8,6 +8,7 @@ import time
 
 HEADER = struct.Struct("!4s16sBBHH")
 MAGIC = b"AGL1"
+PROBE = b"AGP1"  # asks which seats are taken, without taking one
 MAX_BYTES = HEADER.size + 1400
 LEASE = 15
 NETWORKS = tuple(map(ipaddress.IPv4Network, (
@@ -24,6 +25,14 @@ class Room:
     def __init__(self, code):
         self.code = code
         self.members = {}
+
+    def probe(self, packet, endpoint, now):
+        if len(packet) != HEADER.size or packet[:4] != PROBE or not private(endpoint[0]):
+            return None
+        if not secrets.compare_digest(packet[4:20], self.code):
+            return None
+        taken = sum(1 << slot - 1 for slot, m in self.members.items() if now - m[1] < LEASE)
+        return packet + taken.to_bytes(2, "big")
 
     def route(self, packet, endpoint, now):
         if not HEADER.size <= len(packet) <= MAX_BYTES or not private(endpoint[0]):
@@ -68,6 +77,9 @@ class DatagramRelay(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, packet, endpoint):
+        if answer := self.room.probe(packet, endpoint, time.monotonic()):
+            self.transport.sendto(answer, endpoint)
+            return
         for recipient in self.room.route(packet, endpoint, time.monotonic()):
             self.transport.sendto(packet, recipient)
 

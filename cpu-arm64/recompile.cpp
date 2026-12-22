@@ -1,3 +1,4 @@
+#include "guest_lift.hpp"
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/BinaryFormat/ELF.h>
@@ -29,20 +30,6 @@
 #endif
 
 namespace {
-struct Text {
-    uint64_t address;
-    llvm::ArrayRef<uint8_t> bytes;
-};
-
-size_t ReadCode(size_t pc, uint8_t* output, size_t requested, void* opaque) {
-    const auto& text = *static_cast<const Text*>(opaque);
-    if (pc < text.address || pc - text.address >= text.bytes.size()) return 0;
-    const size_t offset = pc - text.address;
-    const auto count = std::min(requested, text.bytes.size() - offset);
-    std::memcpy(output, text.bytes.data() + offset, count);
-    return count;
-}
-
 // Make every lifted exit that leaves for a constant guest address tail-call that address's
 // native function instead of returning to Runtime::run. Rellume stores the next pc into the
 // first ThreadState field and returns; the store stays, so a target that ends up without
@@ -121,80 +108,10 @@ void ChainExits(llvm::Module& module, const std::vector<std::pair<uint64_t, llvm
     }
 }
 
-// Rellume ThreadState offset of RSP (rip 0, rax 8, rcx 16, rdx 24, rbx 32, rsp 40).
-constexpr uint64_t kRspStateOffset = 40;
-
-// Values that are the running thread's current RSP plus constant offsets: a load of the
-// RSP state slot, then only constant GEPs/adds/subs/ands, int<->ptr casts, and phis/selects
-// whose every input is such a value. Computed as a greatest fixed point so loop phis work.
-llvm::DenseSet<llvm::Value*> OwnStackValues(llvm::Function& fn) {
-    using namespace llvm;
-    if (fn.arg_size() != 1) return {};
-    Argument* state = fn.getArg(0);
-    auto is_rsp_slot = [&](Value* ptr) {
-        ptr = ptr->stripPointerCasts();
-        auto* gep = dyn_cast<GetElementPtrInst>(ptr);
-        if (!gep || gep->getPointerOperand() != state || gep->getNumIndices() != 1) return false;
-        auto* c = dyn_cast<ConstantInt>(gep->getOperand(1));
-        return c && gep->getSourceElementType()->isIntegerTy(8) && c->getZExtValue() == kRspStateOffset;
-    };
-    DenseSet<Value*> set;
-    std::vector<Instruction*> candidates;
-    for (auto& block : fn) {
-        for (auto& inst : block) {
-            bool candidate = false;
-            if (auto* load = dyn_cast<LoadInst>(&inst)) {
-                candidate = load->getPointerAddressSpace() == 1 && load->getType()->isIntegerTy(64) &&
-                            is_rsp_slot(load->getPointerOperand());
-            } else if (auto* gep = dyn_cast<GetElementPtrInst>(&inst)) {
-                candidate = gep->getPointerAddressSpace() == 0 && gep->hasAllConstantIndices();
-            } else if (auto* bin = dyn_cast<BinaryOperator>(&inst)) {
-                const auto op = bin->getOpcode();
-                candidate = bin->getType()->isIntegerTy(64) &&
-                            (op == Instruction::Add || op == Instruction::Sub || op == Instruction::And) &&
-                            (isa<ConstantInt>(bin->getOperand(1)) ||
-                             (op != Instruction::Sub && isa<ConstantInt>(bin->getOperand(0))));
-            } else if (isa<IntToPtrInst>(&inst) || isa<PtrToIntInst>(&inst) || isa<PHINode>(&inst) ||
-                       isa<SelectInst>(&inst)) {
-                candidate = inst.getType()->isIntegerTy(64) || inst.getType()->isPointerTy();
-            }
-            if (candidate) {
-                set.insert(&inst);
-                candidates.push_back(&inst);
-            }
-        }
-    }
-    auto holds = [&](Instruction* inst) {
-        if (isa<LoadInst>(inst)) return true;
-        if (auto* gep = dyn_cast<GetElementPtrInst>(inst)) return set.contains(gep->getPointerOperand());
-        if (auto* bin = dyn_cast<BinaryOperator>(inst)) {
-            Value* other = isa<ConstantInt>(bin->getOperand(1)) ? bin->getOperand(0) : bin->getOperand(1);
-            return set.contains(other);
-        }
-        if (isa<IntToPtrInst>(inst) || isa<PtrToIntInst>(inst)) return set.contains(inst->getOperand(0));
-        if (auto* phi = dyn_cast<PHINode>(inst)) {
-            return llvm::all_of(phi->incoming_values(), [&](Value* v) { return set.contains(v); });
-        }
-        if (auto* sel = dyn_cast<SelectInst>(inst)) {
-            return set.contains(sel->getTrueValue()) && set.contains(sel->getFalseValue());
-        }
-        return false;
-    };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (auto* inst : candidates) {
-            if (set.contains(inst) && !holds(inst)) {
-                set.erase(inst);
-                changed = true;
-            }
-        }
-    }
-    return set;
-}
-
 using namespace llvm;
 Error Compile(StringRef input, char* output, ArrayRef<char*> requested, uint64_t base, bool cfg,
-              bool chain, const std::set<uint64_t>& no_chain, bool private_stack_stores) {
+              bool chain, const std::set<uint64_t>& no_chain, bool private_stack_stores,
+              std::pair<uint64_t, uint64_t> within, const char* cpu) {
     uint64_t stat_stores = 0, stat_stack_stores = 0, stat_loads = 0;
     auto file = MemoryBuffer::getFile(input);
     if (!file) return errorCodeToError(file.getError());
@@ -216,7 +133,13 @@ Error Compile(StringRef input, char* output, ArrayRef<char*> requested, uint64_t
             return createStringError("invalid executable ELF segment");
         if (base > UINT64_MAX - ph.p_vaddr - ph.p_filesz)
             return createStringError("image base overflows executable range");
-        segments.push_back({base + ph.p_vaddr, *bytes});
+        Text text{base + ph.p_vaddr, *bytes};
+        if (within.second) {
+            const uint64_t low = std::max(within.first, text.address), high = std::min(within.second, text.address + text.bytes.size());
+            if (low >= high) continue;
+            text = {low, text.bytes.slice(low - text.address, high - low)};
+        }
+        segments.push_back(text);
     }
 
     std::set<uint64_t> entries;
@@ -265,34 +188,7 @@ Error Compile(StringRef input, char* output, ArrayRef<char*> requested, uint64_t
         // non-stack stores (still fenced, so they order these too) or locked instructions;
         // loads keep their acquire fences, so polling a stack flag stays ordered.
         auto& lifted_fn = *llvm::unwrap<llvm::Function>(compiled);
-        llvm::DenseSet<llvm::Value*> own_stack;
-        if (private_stack_stores) own_stack = OwnStackValues(lifted_fn);
-        for (auto& block : lifted_fn) {
-            for (auto& inst : llvm::make_early_inc_range(block)) {
-                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-                    load && !load->getPointerAddressSpace() && !load->isAtomic()) {
-                    ++stat_loads;
-                    load->setVolatile(true);
-                    // Byte accesses are always naturally aligned, even in packed guest data.
-                    if (load->getType()->isIntegerTy(8))
-                        load->setAtomic(llvm::AtomicOrdering::Acquire);
-                    else
-                        llvm::IRBuilder<>(load->getNextNode()).CreateFence(llvm::AtomicOrdering::Acquire);
-                } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-                           store && !store->getPointerAddressSpace() && !store->isAtomic()) {
-                    ++stat_stores;
-                    store->setVolatile(true);
-                    if (own_stack.contains(store->getPointerOperand())) {
-                        ++stat_stack_stores;
-                        continue;
-                    }
-                    if (store->getValueOperand()->getType()->isIntegerTy(8))
-                        store->setAtomic(llvm::AtomicOrdering::Release);
-                    else
-                        llvm::IRBuilder<>(store).CreateFence(llvm::AtomicOrdering::Release);
-                }
-            }
-        }
+        OrderGuestMemory(lifted_fn, private_stack_stores, stat_loads, stat_stores, stat_stack_stores);
         char symbol[48];
         auto length = snprintf(symbol, sizeof(symbol), "armgt_guest_%llx", address);
         LLVMSetValueName2(compiled, symbol, size_t(length));
@@ -318,7 +214,7 @@ Error Compile(StringRef input, char* output, ArrayRef<char*> requested, uint64_t
         return error;
     }
     std::unique_ptr<LLVMOpaqueTargetMachine, decltype(&LLVMDisposeTargetMachine)> machine(
-        LLVMCreateTargetMachine(target, triple.c_str(), "generic", "", LLVMCodeGenLevelAggressive,
+        LLVMCreateTargetMachine(target, triple.c_str(), cpu, "", LLVMCodeGenLevelAggressive,
                                 LLVMRelocPIC, LLVMCodeModelDefault), LLVMDisposeTargetMachine);
     if (!machine) return createStringError("cannot create arm64 target machine");
     LLVMSetTarget(module.get(), triple.c_str());
@@ -343,7 +239,11 @@ Error Compile(StringRef input, char* output, ArrayRef<char*> requested, uint64_t
 }
 }
 
-int main(int argc, char** argv) {
+// The launcher ships one tool that is both armgt-fuse and armgt-recompile (macos/build-fuse.sh).
+#ifndef ARMGT_RECOMPILE_MAIN
+#define ARMGT_RECOMPILE_MAIN main
+#endif
+int ARMGT_RECOMPILE_MAIN(int argc, char** argv) {
     if (argc == 2 && llvm::StringRef(argv[1]) == "--codegen-libraries") {
         for (const void* symbol : {reinterpret_cast<const void*>(&LLVMContextCreate),
                                    reinterpret_cast<const void*>(&ll_func_lift)}) {
@@ -374,9 +274,24 @@ int main(int argc, char** argv) {
     std::set<uint64_t> no_chain;
     bool chain = cfg;
     bool private_stack_stores = false;
+    // --within LOW,HIGH (absolute) stops decoding outside a range, and --cpu NAME picks the arm64
+    // code generator. tests/test_fused.py uses both to build a comparable reference.
+    std::pair<uint64_t, uint64_t> within{};
+    const char* cpu = "generic";
     while (first < argc && (llvm::StringRef(argv[first]).starts_with("--no-chain") ||
+                            llvm::StringRef(argv[first]) == "--within" || llvm::StringRef(argv[first]) == "--cpu" ||
                             llvm::StringRef(argv[first]) == "--private-stack-stores")) {
         const llvm::StringRef flag(argv[first++]);
+        if (flag == "--cpu" && first < argc) {
+            cpu = argv[first++];
+            continue;
+        }
+        if (flag == "--within" && first < argc) {
+            const auto [low, high] = llvm::StringRef(argv[first++]).split(',');
+            if (!low.getAsInteger(0, within.first) && !high.getAsInteger(0, within.second)) continue;
+            std::fprintf(stderr, "--within requires LOW,HIGH\n");
+            return 2;
+        }
         if (flag == "--private-stack-stores") {
             private_stack_stores = true;
             continue;
@@ -401,8 +316,9 @@ int main(int argc, char** argv) {
         }
     }
     if (auto err = Compile(argv[1], argv[2], {argv + first, size_t(argc - first)}, base, cfg, chain, no_chain,
-                           private_stack_stores)) {
+                           private_stack_stores, within, cpu)) {
         llvm::logAllUnhandledErrors(std::move(err), llvm::errs(), "armgt-recompile: ");
         return 1;
     }
+    return 0;  // Not always called main, see above.
 }

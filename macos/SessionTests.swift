@@ -1,5 +1,6 @@
 // Build with Session.swift and ShaderCache.swift. Optional integration arguments: build-root, game, stage, checkout.
 import Foundation
+import Network
 
 @main
 struct SessionTests {
@@ -65,6 +66,13 @@ struct SessionTests {
     }
 
     static func main() async throws {
+        // server/test_relay.py and test_runtime_lan.py drive the relay as a separate process.
+        if CommandLine.arguments.dropFirst().first == "--relay" {
+            let relay = LANRelay()
+            print(try await relay.start(on: "127.0.0.1", port: 0))
+            fflush(stdout)
+            while true { try await Task.sleep(for: .seconds(3600)) }
+        }
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("armGT test \(UUID().uuidString)")
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -114,19 +122,45 @@ struct SessionTests {
         precondition(!fm.fileExists(atPath: driverSession.data.appendingPathComponent("saves").path))
         var network = driverSession
         let invite = "10.1.2.3:7891:" + String(repeating: "a7", count: 16)
-        network.lan = PrivateLAN(enabled: true, invite: "ARMGT_LAN=" + invite, slot: 2)
+        network.lan = PrivateLAN(enabled: true, invite: "ARMGT_LAN=" + invite)
         precondition(network.environment["ARMGT_LAN"] == invite)
-        precondition(network.environment["ARMGT_LAN_SLOT"] == "2")
+        precondition(network.environment["ARMGT_LAN_SLOT"] == "auto")
         precondition(network.environment["ARMGT_LAN_HOST"] == nil)
         network.lan.host = true
-        precondition(network.environment["ARMGT_LAN_HOST"] == "1")
+        precondition(network.environment["ARMGT_LAN_HOST"] == "1" && network.environment["ARMGT_LAN_SLOT"] == "1")
         network.lan.enabled = false
         precondition(network.environment["ARMGT_LAN_HOST"] == nil)
         precondition(network.environment["ARMGT_LAN"] == nil)
         network.lan.enabled = true
-        network.lan.slot = 17
-        precondition(network.environment["ARMGT_LAN"] == nil)
-        network.lan.slot = 1
+        let relay = LANRelay()
+        network.lan.invite = try await relay.start(on: "127.0.0.1", port: 0)
+        precondition(network.lan.endpoint != nil && relay.players == 0)
+        let there = await LANRelay.reachable(network.lan.endpoint!)
+        precondition(there && relay.players == 0)
+        relay.stop()
+        if let network = LANRelay.addresses().first {  // the host's own game connects over loopback
+            _ = try await relay.start(on: network.ip, port: 0)
+            precondition(relay.invite.contains(network.ip) && relay.localInvite.contains("=127.0.0.1:"))
+            // The firewall may hold the network address back until the player allows this app.
+            let answered = await LANRelay.reachable(String(relay.localInvite.dropFirst("ARMGT_LAN=".count)))
+            precondition(answered)
+            relay.stop()
+        }
+        do { _ = try await relay.start(on: "8.8.8.8"); preconditionFailure("public address") } catch {}
+        let code = String(repeating: "ab", count: 16)
+        let announced = LANRoom(id: "x", host: "Driver", room: "Race 1", track: "spa", laps: 3, open: false, invite: "192.168.1.5:7891:" + code)
+        precondition(LANRoom(id: "x", record: announced.record) == announced)
+        precondition(announced.title == "Race 1" && announced.detail == "Driver · Circuit de Spa-Francorchamps, Full Course · 3 laps")
+        precondition(LANRoom(id: "x", host: "Driver", invite: "").title == "Driver’s room")
+        // Rooms come from other Macs. Public, loopback and broken addresses never reach the list.
+        for bad in ["8.8.8.8:7891:" + code, "127.0.0.1:7891:" + code, "192.168.1.5:80:" + code, "192.168.1.5:7891:ab", ""] {
+            precondition(LANRoom(id: "x", record: LANRoom(id: "x", invite: bad).record) == nil)
+        }
+        let odd = LANRoom(id: "x", record: NWTXTRecord(["v": "1", "invite": announced.invite, "room": "A\nB\u{202e}", "laps": "x"]))
+        precondition(odd?.room == "AB" && odd?.laps == 0 && odd?.open == true)
+        precondition(LANRoom(id: "x", record: NWTXTRecord(["v": "2", "invite": announced.invite])) == nil)
+        precondition(LANRelay.addresses().allSatisfy { !$0.ip.hasPrefix("127.") })
+        network.lan.invite = invite
         for bad in ["8.8.8.8", "192.168", "10..1.2.3", "172.32.0.1", "100.128.0.1"] {
             network.lan.invite = invite.replacingOccurrences(of: "10.1.2.3", with: bad)
             precondition(network.environment["ARMGT_LAN"] == nil)
@@ -440,6 +474,13 @@ struct SessionTests {
             precondition(!updating.arguments.contains("--update-runtime"))
             updating.updateRuntime = true
             precondition(updating.arguments.contains("--update-runtime"))
+            precondition(updating.arguments[updating.arguments.firstIndex(of: "--join-functions")! + 1] == "off")
+            precondition(updating.environment["ARMGT_PROGRESS_FILE"] == nil)
+            updating.joinFunctions = true
+            let join = updating.arguments.firstIndex(of: "--join-functions")!
+            precondition(updating.arguments[join + 1] == "on")
+            precondition(updating.environment["ARMGT_PROGRESS_FILE"] == updating.progressFile.path)
+            precondition(!config.arguments.contains("--join-functions"))
             var strict = config
             strict.waitForShaders = true
             precondition(strict.arguments.contains("--no-async-shaders") == (mode == .main))
@@ -453,6 +494,54 @@ struct SessionTests {
                 precondition(strict.environment["ARMGT_LEARN_PIPELINES"] == "1")
                 precondition(strict.arguments.contains("--user-dir"))
             }
+            precondition(config.arguments.contains("--shared-memory-limit-mib") && config.arguments.contains("12397"))
+            let server = LANServer(room: "Race 1", folder: tmp.appendingPathComponent("server"))
+            let hosted = config.arguments(for: server)
+            precondition(hosted.contains("--server") && hosted.contains("Race 1") && !hosted.contains("--fullscreen"))
+            precondition(!hosted.contains(config.playerData.appendingPathComponent("saves").path))
+            precondition(server.state == .starting && !server.visible)
+            precondition(Track.all.count == 123 && Set(Track.all.map(\.id)).count == 123 && Track.all.allSatisfy { !$0.title.isEmpty })
+            precondition(Track.name("suzuka_east") == "Suzuka Circuit, East Course" && Track.name("tsukuba") == "Tsukuba Circuit")
+            // Rebuilding a stage
+            do {
+                let place = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? fm.removeItem(at: place) }
+                let old = place.appendingPathComponent("stages/aot-stage"), tools = GameTools(resources: URL(fileURLWithPath: "/App/Contents/Resources"),
+                    compiler: URL(fileURLWithPath: "/App/Contents/Helpers/armgt-recompile"), python: "/usr/bin/python3")
+                try fm.createDirectory(at: old.appendingPathComponent("runtime"), withIntermediateDirectories: true)
+                precondition(StageBuild.version(of: old.path) == 1 && StageBuild.version(of: "/nowhere") == 1)
+                try Data("2\n".utf8).write(to: old.appendingPathComponent("runtime/armgt-code.txt"))
+                precondition(StageBuild.version(of: old.path) == 2)
+                let first = StageBuild.folder(beside: old.path, version: "0.3.13")
+                precondition(first.lastPathComponent == "aot-stage-0.3.13" && first.deletingLastPathComponent().lastPathComponent == "stages")
+                try fm.createDirectory(at: first, withIntermediateDirectories: true)
+                let second = StageBuild.folder(beside: first.path, version: "0.3.13")
+                precondition(second.lastPathComponent == "aot-stage-0.3.13 2")
+                try fm.createDirectory(at: second, withIntermediateDirectories: true)
+                precondition(StageBuild.folder(beside: second.path, version: "0.3.14").lastPathComponent == "aot-stage-0.3.14")
+                let args = StageBuild.arguments(tools, stage: old.path, game: "/Game", folder: first, build: "18")
+                precondition(args.prefix(4) == ["-E", "-s", "-B", "-u"] && args.contains("/Game/elf") && args.suffix(4) == ["--build", "18", "--old", old.path])
+                precondition(!StageBuild.arguments(tools, stage: "", game: "/Game", folder: first, build: "18").contains("--old"))
+                var build = StageBuild(now: 100)
+                build.read("PROGRESS 500 Translating the game’s code…"); build.read("PROGRESS 400 Late"); build.read("[armGT stage] noise"); build.read("PROGRESS x y")
+                precondition(build.permille == 500 && build.phase == "Late" && build.failure == nil && build.remaining(now: 700) == "About 10 minutes left")
+                build.read("ERROR Not enough space"); precondition(build.failure == "Not enough space")
+                precondition(StageBuild(now: 0).remaining(now: 60) == nil)
+            }
+            print("Stage rebuild checks passed")
+            precondition(LANServer.typed("  Café’s <Cup> — très long name") == "Cafe's Cup  tre" && LANServer.typed("%\n") == "")
+            var race = RaceSetup(track: "spa", laps: 12, damage: .none, tireWear: 3, fuel: 0, hour: 9)
+            precondition(race.valid && RaceSetup().valid)
+            for line in [#"Track CourseLabel "spa""#, "Track Hour 9", "Race RaceLimitLaps 12", "Race EnableDamage false",
+                         "Race ConsumeTire 3.0", "Race ConsumeFuel 0.0"] { precondition(race.lines.contains(line + "\n")) }
+            race.track = "nowhere"; precondition(!race.valid)
+            race.track = "spa"; race.laps = 0; precondition(!race.valid)
+            precondition(LANServer.Phase(step: 140) == .preparing && LANServer.Phase(step: 141) == .practice &&
+                         LANServer.Phase(step: 173) == .starting && LANServer.Phase(step: 182) == .racing)
+            for room in ["armGT1", "Sunday Cup #2", "Tom's Room!", String(repeating: "x", count: 15)] { precondition(LANServer.valid(room)) }
+            for room in ["", " Race", "Race ", "a%s", "Café", "armGT1\n", String(repeating: "x", count: 16)] { precondition(!LANServer.valid(room)) }
+            precondition(SharedMemory.choices(physical: 19_327_352_832) == [11, 12, 13, 14, 15, 16, 0])
+            precondition(SharedMemory.choices(physical: 8_589_934_592) == [11, 12, 13, 0] && SharedMemory.mib(0) == 0)
             let values = config.arguments
             precondition(values.contains("--async-shaders") && !values.contains("--no-async-shaders"))
             for flag in ["--stage-cache-mib", "--min-free-space-mib", "--memory-limit-mib", "--memory-limit-only"] {
@@ -466,6 +555,10 @@ struct SessionTests {
             precondition(!values.contains("--fonts-dir") && !values.contains("--sys-modules-dir"))
             precondition(config.environment["ARMGT_JIT_CACHE_DIR"]?.hasPrefix(config.data.path + "/jit/") == true)
             precondition(config.environment["ARMGT_JIT_PYTHON"] == "/usr/bin/false")
+            var bundled = config
+            bundled.tools = GameTools(resources: URL(fileURLWithPath: "/App/Contents/Resources"), compiler: URL(fileURLWithPath: "/App/Contents/Helpers/armgt-recompile"), python: "/usr/bin/python3")
+            precondition(bundled.environment["ARMGT_JIT_SCRIPT"] == "/App/Contents/Resources/cpu/jit_one.py" && bundled.environment["PYTHONDONTWRITEBYTECODE"] == "1")
+            precondition(bundled.environment["ARMGT_RECOMPILER"] == "/App/Contents/Helpers/armgt-recompile" && bundled.environment["ARMGT_JIT_PYTHON"] == "/usr/bin/python3")
             precondition(config.environment["ARMGT_METAL_COMPILE_THREADS"] == "6")
             precondition(config.environment["ARMGT_METAL_ASYNC_SHADER_THREADS"] == "6")
             for flag in ["ARMGT_LEARN_PIPELINES", "ARMGT_LIVE_CATALOG_ARCHIVE", "ARMGT_RASTER_DEMAND_COMPILE",

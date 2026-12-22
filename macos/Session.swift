@@ -266,11 +266,12 @@ struct LocalPlayers: Codable, Equatable {
 struct PrivateLAN {
     var enabled = false
     var invite = ""
-    var slot = 1
     var host = false
+    /// The host takes seat 1. Other games take whichever seat is free when they start.
+    var slot: String { host ? "1" : "auto" }
 
     var endpoint: String? {
-        guard enabled, (1...16).contains(slot) else { return nil }
+        guard enabled else { return nil }
         var value = invite.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("ARMGT_LAN=") { value.removeFirst("ARMGT_LAN=".count) }
         let parts = value.split(separator: ":", omittingEmptySubsequences: false)
@@ -285,6 +286,144 @@ struct PrivateLAN {
     }
 }
 
+/// The race a server's room is created with. GT7 keeps it until the room closes.
+struct RaceSetup: Codable, Equatable {
+    enum Damage: String, Codable, CaseIterable { case none = "None", light = "Light", heavy = "Heavy" }
+    var track = "oval_01"
+    var laps = 5
+    var damage = Damage.light
+    var tireWear = 1
+    var fuel = 1
+    var hour = 14
+    static func lapText(_ laps: Int) -> String { laps == 1 ? "1 lap" : "\(laps) laps" }
+    static let lapRange = 1...200, wearRange = 0...50, fuelRange = 0...20, hourRange = 0...23
+
+    var valid: Bool {
+        Track.all.contains { $0.id == track } && Self.lapRange.contains(laps) && Self.wearRange.contains(tireWear) &&
+            Self.fuelRange.contains(fuel) && Self.hourRange.contains(hour)
+    }
+    /// The changes to GT7's own setup, in the form aot_server.hpp reads.
+    var lines: String {
+        """
+        Track CourseLabel "\(track)"
+        Track Hour \(hour)
+        Track Minute 0
+        Race CompleteType "CompleteByLaps"
+        Race RaceLimitLaps \(laps)
+        Race EnableDamage \(damage != .none)
+        Race BehaviorDamage "\(damage == .heavy ? "Strong" : "Weak")"
+        Race ConsumeTire \(tireWear).0
+        Race ConsumeFuel \(fuel).0
+
+        """
+    }
+}
+
+/// A LAN Battle server: GT7 without a window, picture or sound, next to the player's own game.
+struct LANServer {
+    var room = "armGT1"
+    var race = RaceSetup()
+    /// The server's own folder. It plays from a copy of the save, so it never writes to the player's.
+    let folder: URL
+    var control: URL { folder.appendingPathComponent("control") }
+    var saves: URL { folder.appendingPathComponent("saves") }
+    var log: URL { folder.appendingPathComponent("session.log") }
+
+    /// The same rule as aot_room_name.hpp, which accepts the name in place of GT7's online check.
+    static let nameLimit = 15
+    private static let nameCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_.,!?'&()#+:")
+    static func valid(_ room: String) -> Bool {
+        (1...nameLimit).contains(room.count) && room.allSatisfy(nameCharacters.contains) && room.first != " " && room.last != " "
+    }
+    /// What remains of a name while someone types it. Curly quotes become plain ones, and accents go.
+    static func typed(_ text: String) -> String {
+        let plain = text.replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        return String(plain.filter(nameCharacters.contains).drop { $0 == " " }.prefix(nameLimit))
+    }
+    enum State: String {
+        case starting, loading, opening, help, open
+        var label: String {
+            switch self {
+            case .starting, .loading: "Starting GT7…"
+            case .opening: "Opening the room…"
+            case .help: "Open the room in the server window"
+            case .open: "Room open"
+            }
+        }
+    }
+    var state: State {
+        let text = try? String(contentsOf: control.appendingPathComponent("state"), encoding: .utf8)
+        return State(rawValue: text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? .starting
+    }
+    /// What GT7 is doing in the open room. The numbers are its own (aot_server.hpp).
+    enum Phase { case preparing, practice, starting, racing
+        init(step: Int) {
+            switch step {
+            case 141: self = .practice
+            case 170...181: self = .starting
+            case 182: self = .racing
+            default: self = .preparing
+            }
+        }
+        var label: String {
+            switch self {
+            case .preparing: "Preparing"
+            case .practice: "Practice"
+            case .starting: "Race starting"
+            case .racing: "Race running"
+            }
+        }
+    }
+    var phase: Phase {
+        let text = try? String(contentsOf: control.appendingPathComponent("step"), encoding: .utf8)
+        return Phase(step: Int(text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0)
+    }
+    enum Request: String { case race, cancel }
+    /// Ask GT7 to start or end the race. It answers within a moment; the phase shows the result.
+    func send(_ request: Request) async throws {
+        let number = String(UInt64(Date().timeIntervalSince1970 * 1000))
+        try Data("\(number) \(request.rawValue)\n".utf8).write(to: control.appendingPathComponent("command"), options: .atomic)
+        for _ in 0..<50 {
+            try await Task.sleep(for: .milliseconds(100))
+            let reply = (try? String(contentsOf: control.appendingPathComponent("reply"), encoding: .utf8))?.split(whereSeparator: \.isWhitespace) ?? []
+            guard reply.count == 2, reply[0] == number else { continue }
+            if reply[1] == "ok" { return }
+            throw LaunchError(reply[1] == "not-now" ? "GT7 can’t do that right now. Try again in a moment." : "GT7 didn’t accept that.")
+        }
+        throw LaunchError("The server didn’t answer.")
+    }
+    var visible: Bool {
+        (try? String(contentsOf: control.appendingPathComponent("view"), encoding: .utf8))?.first == "0"
+    }
+    func show(_ visible: Bool) throws {
+        try Data((visible ? "0\n" : state == .open ? "2\n" : "1\n").utf8)
+            .write(to: control.appendingPathComponent("view"), options: .atomic)
+    }
+    func prepare(from player: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: control, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        for old in ["state", "step"] { try? fm.removeItem(at: control.appendingPathComponent(old)) }
+        try Data(race.lines.utf8).write(to: control.appendingPathComponent("race"), options: .atomic)
+        if fm.fileExists(atPath: saves.path) { try fm.removeItem(at: saves) }
+        let own = player.appendingPathComponent("saves")
+        guard fm.fileExists(atPath: own.path) else {
+            throw LaunchError("Play GT7 once before starting a server. It needs a save that has reached the map.")
+        }
+        try fm.copyItem(at: own, to: saves)
+    }
+}
+
+/// Decimal gigabytes that a server and the player's game may use together. 0 means no limit.
+enum SharedMemory {
+    static let standard = 13
+    static func choices(physical: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [Int] {
+        let most = max(standard, Int(physical / 1_000_000_000) - 3)
+        return [11, 12, 13, 14, 15, 16, 20, 24, 32].filter { $0 <= most } + [0]
+    }
+    static func mib(_ gigabytes: Int) -> Int { gigabytes * 1_000_000_000 / 1_048_576 }
+}
+
 struct Session {
     let game, stage, daemon, fonts, modules, checkout: String
     let renderer: Renderer
@@ -293,9 +432,13 @@ struct Session {
     let data: URL
     var graphics = GraphicsOptions()
     var updateRuntime = false
+    var joinFunctions = false
     var players = LocalPlayers()
     var lan = PrivateLAN()
     var waitForShaders = false
+    var sharedMemory = SharedMemory.standard
+    /// Compiles code the stage is missing while the game runs. A chosen checkout takes its place.
+    var tools: GameTools?
     var synchronousShaders: Bool { renderer == .main && waitForShaders }
     var playerData: URL { LocalPlayers.folder(players.primary, in: data) }
     static let fm = FileManager.default
@@ -337,12 +480,16 @@ struct Session {
         daemon.hasSuffix(".app") ? daemon + "/Contents/MacOS/armgt-daemon" : daemon
     }
 
+    /// Percent of the one-time game code step, written by the launch script while it runs.
+    var progressFile: URL { data.appendingPathComponent("tmp/game-code-progress") }
     var python: String { checkout + "/local/native-cpu-tools/venv/bin/python" }
     var jitScript: String { checkout + "/cpu-arm64/jit_one.py" }
     var compiler: String {
         let current = checkout + "/local/native-cpu-build/cpu-arm64/armgt-recompile"
         return Self.executable(current) ? current : checkout + "/local/native-cpu-tools/armgt-build/cpu-arm64/armgt-recompile"
     }
+
+    static var python3: String? { ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: executable) }
 
     static func readable(_ path: String) -> Bool {
         !folder(path) && fm.isReadableFile(atPath: path)
@@ -423,8 +570,25 @@ struct Session {
                     synchronousShaders ? "--no-async-shaders" : "--async-shaders", "--duration", "0", "--startup-timeout", "240"] + graphics.arguments
         if renderer == .main { args += ["--user-dir", data.appendingPathComponent("shaders").path] }
         else { args += ["--no-shader-cache"] }
-        if updateRuntime { args.append("--update-runtime") }
-        if hud { args += ["--metal-hud"] }
+        args += ["--shared-memory-limit-mib", String(SharedMemory.mib(sharedMemory))]
+        return args + stageArguments + (hud ? ["--metal-hud"] : [])
+    }
+
+    func arguments(for server: LANServer) -> [String] {
+        ["--stage", stage, "--app0", game, daemon.hasSuffix(".app") ? "--daemon-app" : "--daemon-bin", daemon,
+         "--guest-data", server.saves.path, "--daemon-log", server.folder.appendingPathComponent("renderer.log").path,
+         "--async-shaders", "--duration", "0", "--startup-timeout", "240", "--width", "1280", "--height", "720",
+         "--user-dir", server.folder.appendingPathComponent("shaders").path,
+         "--server", server.control.path, "--server-room", server.room] + stageArguments
+    }
+
+    private var stageArguments: [String] {
+        var args: [String] = []
+        if updateRuntime {
+            args.append("--update-runtime")
+            // Turning the option off also has to restore a stage that was joined before.
+            args += ["--join-functions", joinFunctions ? "on" : "off"]
+        }
         if !fonts.isEmpty { args += ["--fonts-dir", fonts] }
         if !modules.isEmpty { args += ["--sys-modules-dir", modules] }
         return args
@@ -452,7 +616,7 @@ struct Session {
         }
         if renderer == .main, players.mode == .solo, let endpoint = lan.endpoint {
             env["ARMGT_LAN"] = endpoint
-            env["ARMGT_LAN_SLOT"] = String(lan.slot)
+            env["ARMGT_LAN_SLOT"] = lan.slot
             if lan.host { env["ARMGT_LAN_HOST"] = "1" }
         }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)
@@ -485,10 +649,17 @@ struct Session {
             env["ARMGT_JIT_PYTHON"] = python
             env["ARMGT_JIT_SCRIPT"] = jitScript
             env["ARMGT_RECOMPILER"] = compiler
+        } else if let tools {
+            env["ARMGT_JIT_PYTHON"] = tools.python
+            env["ARMGT_JIT_SCRIPT"] = tools.onDemand
+            env["ARMGT_RECOMPILER"] = tools.compiler.path
+            // The script runs from inside the signed app, which must not change.
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
         } else {
             // Disable the runtime's relative-path lookup in the writable data folder.
             env["ARMGT_JIT_PYTHON"] = "/usr/bin/false"
         }
+        if updateRuntime && joinFunctions { env["ARMGT_PROGRESS_FILE"] = progressFile.path }
         return env
     }
 }

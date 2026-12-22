@@ -1,6 +1,7 @@
 // Native macOS implementations of PS4 Pad, AudioOut, Audio3d, SystemService,
 // Rtc, Zlib (via macOS libz), Fiber, and peripheral/streaming system services.
 
+#include "aot_server.hpp"
 #include "aot_services.hpp"
 #include "aot_direct_output.hpp"
 #include "aot_audio_pacing.hpp"
@@ -1163,6 +1164,7 @@ ARMGT_SERVICE(sceJpegDecDelete) {
 ARMGT_SERVICE(sceUsbdInit) { call.result(0); return true; }
 ARMGT_SERVICE(sceUsbdHandleEventsTimeout) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (server::poll) server::poll();
     call.result(0);
     return true;
 }

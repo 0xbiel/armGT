@@ -1,0 +1,29 @@
+diff --git a/src/core/libraries/gnmdriver/gnmdriver.cpp b/src/core/libraries/gnmdriver/gnmdriver.cpp
+index e4d29ea..ade0e53 100644
+--- a/src/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/src/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -1232,6 +1232,13 @@ int PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, VAddr ring_bas
+ 
+     const auto& queue = liverpool->asc_queues[vqid];
+     *queue.read_addr = 0u;
++    {
++        // A freshly mapped ring starts at offset 0. GT7 unmaps and remaps compute queues on
++        // scene transitions and slots are reused, so a stale offset from the previous ring
++        // made the next DingDong submit from the middle of a packet.
++        std::scoped_lock lk{m_submit_lock};
++        asc_next_offs_dw[vqid.index] = 0;
++    }
+ 
+     return gnm_vqid;
+ }
+@@ -2371,6 +2378,10 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
++    if (vqid >= 1 && vqid <= Liverpool::NumComputeRings) {
++        std::scoped_lock lk{m_submit_lock};
++        asc_next_offs_dw[vqid - 1] = 0;
++    }
+     liverpool->asc_queues.Erase(Common::SlotId{vqid - 1});
+     return ORBIS_OK;
+ }
