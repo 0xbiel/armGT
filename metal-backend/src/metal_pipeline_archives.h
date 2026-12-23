@@ -43,6 +43,12 @@ public:
     id<MTLComputePipelineState> Compute(id<MTLDevice> device, MTLComputePipelineDescriptor* descriptor,
                                         MTLPipelineOption options, MTLAutoreleasedComputePipelineReflection* reflection,
                                         NSError** error);
+    // Before Apple's M3, a shader that needs many registers gets a lower thread limit unless the
+    // pipeline asks for more. Only ask when the default is too low, so other pipelines and their
+    // cached copies stay as they are.
+    id<MTLComputePipelineState> ComputeForThreads(
+        id<MTLDevice> device, MTLComputePipelineDescriptor* descriptor, NSUInteger threads,
+        MTLPipelineOption options, MTLAutoreleasedComputePipelineReflection* reflection, NSError** error);
 
 private:
     using PendingDescriptor = std::variant<MTLRenderPipelineDescriptor*, MTLComputePipelineDescriptor*>;

@@ -21939,14 +21939,16 @@ GuestComputePipeline* DirectMetalBackend::Impl::FindOrCompileGuestCompute(
     const auto warm = shader_functions.FindWarmComputePipeline(device, msl->shader);
     auto state = warm.state;
     MTLComputePipelineReflection* reflection = warm.reflection;
-    if (!state) {
+    const auto threads = NSUInteger{dispatch.workgroup_size[0]} * dispatch.workgroup_size[1] * dispatch.workgroup_size[2];
+    // The warm copy was built without knowing the guest's workgroup size.
+    if (!state || state.maxTotalThreadsPerThreadgroup < threads) {
         id<MTLFunction> fn = shader_functions.Get(device, msl->shader, "Compute shader", last_error);
         if (!fn) return nullptr;
         NSError* metal_error = nil;
         auto* cdesc = [MTLComputePipelineDescriptor new];
         cdesc.computeFunction = fn;
-        state = pipeline_archives.Compute(device, cdesc, MetalFunctionCache::kComputeOptions,
-                                          &reflection, &metal_error);
+        state = pipeline_archives.ComputeForThreads(device, cdesc, threads, MetalFunctionCache::kComputeOptions,
+                                                    &reflection, &metal_error);
         if (!state || !reflection) {
             SetMetalError(last_error, "Guest compute Metal pipeline creation failed", metal_error);
             return nullptr;
@@ -31078,7 +31080,12 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
         }
         const auto wg = dispatch.workgroup_size;
         if (std::uint64_t{wg[0]} * wg[1] * wg[2] > pipeline->state.maxTotalThreadsPerThreadgroup) {
-            last_error = "Guest compute workgroup exceeds Metal threadgroup limit";
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                          "Guest compute workgroup exceeds Metal threadgroup limit (shader=%#llx size=%ux%ux%u limit=%lu)",
+                          static_cast<unsigned long long>(shader_hash), wg[0], wg[1], wg[2],
+                          static_cast<unsigned long>(pipeline->state.maxTotalThreadsPerThreadgroup));
+            last_error = detail;
             return false;
         }
 

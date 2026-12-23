@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.14 · December 23, 2026
+
+- Fixed the first loading screen never finishing on an M2 Pro, and possibly on other M1 and M2 Macs. Metal can give complex shaders fewer threads there, and armGT now asks for the number the game needs. Tested by imitating the lower limit on an M3 Pro, not on an M2. You don’t need to rebuild your stage.
+- Direct: about 110 features that were off by default are now on. Without them, menus could stay black. Direct also has shadGT’s fixes for stuck compute queues, dropped frames and distant shadows. It’s still experimental, slower than shadGT and has visual errors, so shadGT remains the recommended renderer.
+
 ## 0.3.13 · December 22, 2026
 
 - **LAN Battle has its own page.** Choose the circuit, laps, damage, tire wear, fuel use and time of day, name the room, then **Open Room**. No Terminal or Python needed. It runs in the background without a window, picture or sound, so the host’s Mac can race too. Start and end races from the page, and set a memory limit for the room and your game together. Racing between two Macs is still untested.

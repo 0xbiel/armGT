@@ -53,5 +53,28 @@ int main() {
             ARMGT_CHECK(view.Hits() == 1 && session.Hits() == 1);
         }
         std::filesystem::remove_all(dir);
+        // A pipeline whose limit is too low for the guest's workgroup is built again for that size.
+        {
+            auto kernels = [device newLibraryWithSource:@"kernel void cs(device uint* b [[buffer(0)]], "
+                "uint i [[thread_position_in_grid]]) { b[i] = i; }" options:nil error:nullptr];
+            ARMGT_CHECK(kernels);
+            auto cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = [kernels newFunctionWithName:@"cs"];
+            cd.maxTotalThreadsPerThreadgroup = 64;
+            armgt::MetalPipelineArchives session;
+            session.Open(device, dir);
+            const auto make = [&](NSUInteger threads) {
+                MTLComputePipelineReflection* reflection = nil;
+                NSError* error = nil;
+                auto state = session.ComputeForThreads(device, cd, threads, MTLPipelineOptionBindingInfo, &reflection, &error);
+                ARMGT_CHECK(!state || reflection);
+                return state;
+            };
+            ARMGT_CHECK(make(64).maxTotalThreadsPerThreadgroup == 64 && cd.maxTotalThreadsPerThreadgroup == 64);
+            ARMGT_CHECK(make(512).maxTotalThreadsPerThreadgroup >= 512);
+            ARMGT_CHECK(make(1u << 20).maxTotalThreadsPerThreadgroup < (1u << 20) && cd.maxTotalThreadsPerThreadgroup == 512);
+            session.Flush();
+        }
+        std::filesystem::remove_all(dir);
     }
 }

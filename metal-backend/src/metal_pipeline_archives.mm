@@ -350,4 +350,14 @@ id<MTLComputePipelineState> MetalPipelineArchives::Compute(
     });
 }
 
+id<MTLComputePipelineState> MetalPipelineArchives::ComputeForThreads(
+    id<MTLDevice> device, MTLComputePipelineDescriptor* descriptor, NSUInteger threads,
+    MTLPipelineOption options, MTLAutoreleasedComputePipelineReflection* reflection, NSError** error) {
+    auto state = Compute(device, descriptor, options, reflection, error);
+    // No Apple GPU runs more than 1024, and Metal aborts the process for very large requests.
+    if (!state || state.maxTotalThreadsPerThreadgroup >= threads || threads > 1024) return state;
+    descriptor.maxTotalThreadsPerThreadgroup = threads;
+    return Compute(device, descriptor, options, reflection, error);
+}
+
 } // namespace armgt
