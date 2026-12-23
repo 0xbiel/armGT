@@ -1,6 +1,9 @@
 #include "armgt/renderer_bridge.hpp"
 #include "armgt/timeline_trace.hpp"
 #include "self_profiler.hpp"
+#ifdef ARMGT_DIRECT_ONLY
+#include "direct_defaults.hpp"
+#endif
 #ifdef __APPLE__
 #include "launch_services.hpp"
 #endif
@@ -246,6 +249,9 @@ private:
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef ARMGT_DIRECT_ONLY
+    armgt::direct::ApplyDefaults();
+#endif
 #if defined(ARMGT_HAS_METAL_BACKEND) && !defined(ARMGT_DIRECT_ONLY)
     if (argc > 1 && std::strcmp(argv[1], "--prepare-shaders") == 0) {
         std::signal(SIGINT, OnSignal);

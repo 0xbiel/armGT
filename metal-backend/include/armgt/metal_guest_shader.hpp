@@ -205,12 +205,22 @@ struct MetalSampledCubeSelector {
 [[nodiscard]] std::optional<MetalSampledCubeSelector> ProveMetalSampledCubeSelector(
     std::span<const std::uint32_t> spirv, std::uint32_t descriptor_set, std::uint32_t descriptor_binding);
 
+// ASC only: distinguish transient descriptor failures from unrelated input errors.
+struct MetalComputeBufferCheck {
+    std::uint64_t max_length;
+    bool final_attempt;
+    std::uint64_t invalid_address = 0;
+    std::uint64_t invalid_size = 0;
+    bool descriptor_mismatch = false;
+};
+
 [[nodiscard]] bool PrepareMetalShaderStageInputsInto(
     const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& program,
     const MetalVerifiedShaderStage& verified, const MetalGuestViewport& viewport,
     std::span<const MetalTessellationBinding> bindings, MetalShaderStageInputs& inputs,
     std::string& error, const MetalStageFastResolver* fast_resolver = nullptr,
-    bool specialization_verified = false, std::uint32_t pixel_samplers = 0);
+    bool specialization_verified = false, std::uint32_t pixel_samplers = 0,
+    MetalComputeBufferCheck* compute_check = nullptr);
 
 [[nodiscard]] std::optional<MetalShaderStageInputs> PrepareMetalShaderStageInputs(
     const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& program,

@@ -85,7 +85,9 @@ public:
             const auto* v = std::getenv("ARMGT_ASYNC_VISIBLE_PRIORITY");
             return v && !std::strcmp(v, "1");
         }();
-        if (!enabled || !live || AsyncCompileQos() != QOS_CLASS_BACKGROUND) return;
+        if (!enabled || !live) return;
+        const auto qos = AsyncCompileQos();
+        if (qos != QOS_CLASS_BACKGROUND && qos != QOS_CLASS_UTILITY) return;
         auto count = active.load(std::memory_order_relaxed);
         do {
             if (count >= 2) return;

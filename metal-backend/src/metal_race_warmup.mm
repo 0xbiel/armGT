@@ -977,12 +977,10 @@ unsigned MetalRaceWarmup::ArchiveHits() const {
     return impl_->archive_hits.load();
 }
 
-id<MTLBinaryArchive> MetalRaceWarmup::WorkerArchive(id<MTLDevice> device, const Recipe& recipe,
-                                                       const MetalPipelineArchives* archives) {
+id<MTLBinaryArchive> MetalRaceWarmup::WorkerArchive(id<MTLDevice> device, const Recipe& recipe) {
     auto& s = *impl_;
     if (!s.live_archives.Active() || !device || device != s.device ||
-        s.stopping.load(std::memory_order_relaxed) || s.phase.load(std::memory_order_relaxed) == Complete ||
-        (archives && !archives->Inactive())) return nil;
+        s.stopping.load(std::memory_order_relaxed) || s.phase.load(std::memory_order_relaxed) == Complete) return nil;
     // No renderer, ready-set or general archive lock is held during I/O.
     return s.live_archives.Find(recipe,
         [&] { return pipeline_catalog::Read(s.directory); },

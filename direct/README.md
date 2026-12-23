@@ -52,7 +52,7 @@ With the signal probe also enabled, `armgt-direct-composite-signal` samples up t
 
 `armgt-direct-upstream` follows a blocked input back through at most five earlier raster targets among the last 64 candidates in the current display interval. A level match takes precedence over a chain-base match. The probe logs no guest addresses. These links help locate missing producers but cannot prove ownership.
 
-These experimental switches accept `1`. Use them only with a separate test renderer and compare equivalent scenes.
+The Direct-only renderer turns on the tested combination of these switches at startup (`daemon/src/direct_defaults.hpp`). Set one to `0` in the environment to compare equivalent scenes without it.
 
 | Switch | Scope |
 | --- | --- |

@@ -22,6 +22,7 @@ namespace armgt {
 // in per-sample MSAA fragment shaders, causing GCN waterfall loops to hang the GPU. Replacing it
 // with simd_min() selects an active lane's exact value without the driver/hardware bug.
 bool PatchMetalFragmentSubgroupBroadcastFirst(std::string& msl);
+void NormalizeMetalFragmentSource(std::string& msl);
 
 class MetalSpirvCompiler {
 public:

@@ -7,6 +7,8 @@
 
 namespace armgt {
 
+inline constexpr char kUnsupportedGraphicsWrite[] = "Guest graphics shader requires a writable storage buffer";
+
 namespace metal {
 struct FragmentLookup;
 }

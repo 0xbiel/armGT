@@ -3,9 +3,19 @@
 #include "armgt/pm4_parser.hpp"
 #include "armgt/shm_ring.hpp"
 
+#ifdef __APPLE__
+#include <mach/thread_policy.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <algorithm>
 #include <bitset>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
@@ -762,12 +772,39 @@ Status RendererBridge::ProcessPacket(const CommandPacket& pkt, RpcMailbox* rpc_r
     return st;
 }
 
+#ifdef __APPLE__
+namespace {
+// The whole frame waits for this thread. At user-interactive QoS it still competes with
+// the guest's workers, and spent over a quarter of its cycles on efficiency cores in a
+// race. A time constraint keeps it on performance cores. It sleeps whenever it is idle,
+// and macOS returns it to normal scheduling if it overruns for long.
+// ARMGT_RENDER_REALTIME=0 keeps the QoS class alone.
+void KeepOnPerformanceCores() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    const char* env = std::getenv("ARMGT_RENDER_REALTIME");
+    if (env && std::strcmp(env, "0") == 0) return;
+    mach_timebase_info_data_t base{};
+    if (mach_timebase_info(&base) != KERN_SUCCESS || !base.numer) return;
+    const auto ticks = [&](double ms) {
+        return static_cast<std::uint32_t>(ms * 1e6 * double(base.denom) / double(base.numer));
+    };
+    thread_time_constraint_policy_data_t policy{};
+    policy.period = ticks(1000.0 / 60.0);
+    policy.computation = ticks(12.0);
+    policy.constraint = policy.period;
+    policy.preemptible = 1;
+    const auto status = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                          reinterpret_cast<thread_policy_t>(&policy),
+                                          THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (status != KERN_SUCCESS) std::fprintf(stderr, "[armgt-daemon] Render thread kept normal scheduling (%d)\n", status);
+}
+} // namespace
+#endif
+
 void RendererBridge::RunLoop(std::atomic<bool>& stop_flag) {
     if (!session_) return;
 #ifdef __APPLE__
-    // Pin the daemon's render/command-encoding loop to Apple Silicon Performance cores so
-    // guest job threads and background macOS tasks cannot demote it onto Efficiency cores.
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    KeepOnPerformanceCores();
 #endif
     struct SingleThreadOwnerGuard {
         GuestMemoryMap& mem;

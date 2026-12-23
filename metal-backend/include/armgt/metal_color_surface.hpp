@@ -21,6 +21,10 @@ struct MetalGuestColorTarget {
     std::uint32_t fmask_slice = 0;
     std::array<std::uint32_t, 2> clear_words{};
 
+    // CB_COLOR_INFO.FORMAT = INVALID disables a slot even if BASE and the
+    // export/write masks still describe the previous render pass.
+    constexpr bool IsBound() const { return base != 0 && ((info >> 2) & 0x1fu) != 0; }
+
     bool operator==(const MetalGuestColorTarget&) const = default;
 };
 

@@ -63,7 +63,7 @@ struct Source {
             if (!ReadStageBytes(fd, pos, output.data(), count)) return false;
         }
         // Same migration as SpirvMslDiskCache::Find, before hashing and on reread.
-        if (patch_fragment) PatchMetalFragmentSubgroupBroadcastFirst(output);
+        if (patch_fragment) NormalizeMetalFragmentSource(output);
         return true;
     }
 };

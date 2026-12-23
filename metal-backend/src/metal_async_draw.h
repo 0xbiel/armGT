@@ -72,7 +72,7 @@ bool CanDeferGraphicsProgram(const MetalGuestDraw& draw, const ColorReady& color
         const auto mask = 0xfu << (slot * 4);
         if (!(state.color_target_mask & mask) || !(state.color_export & mask)) continue;
         const auto& color = state.ColorTarget(slot);
-        if (!color.base || !(color.info & 0x3cu)) continue;
+        if (!color.IsBound()) continue;
         if (!color_ready(std::uint64_t{color.base} << 8)) return false;
         if (!first_color) first_color = color.base;
         multiple |= color.base != first_color;

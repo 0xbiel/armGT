@@ -283,6 +283,14 @@ if(TARGET armgt_metal_backend)
     set_tests_properties(metal_direct_cube_upload PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
         ENVIRONMENT "ARMGT_DIRECT_CUBE_ARRAYS=1;MTL_DEBUG_LAYER=1")
 
+    add_executable(test_metal_hybrid_archive test_metal_hybrid_archive.mm)
+    set_target_properties(test_metal_hybrid_archive PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    target_include_directories(test_metal_hybrid_archive PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
+    target_compile_options(test_metal_hybrid_archive PRIVATE -fobjc-arc)
+    target_link_libraries(test_metal_hybrid_archive PRIVATE armgt_metal_backend)
+    add_test(NAME metal_hybrid_archive COMMAND test_metal_hybrid_archive)
+    set_tests_properties(metal_hybrid_archive PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(test_metal_library_cache test_metal_library_cache.mm)
     set_target_properties(test_metal_library_cache PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
     target_compile_options(test_metal_library_cache PRIVATE -fobjc-arc)
@@ -573,7 +581,7 @@ if(TARGET armgt_metal_backend)
     target_link_libraries(test_arm64_metal_raster_pipeline PRIVATE armgt_metal_backend)
 
     set(raster_fixture_directory "${CMAKE_CURRENT_BINARY_DIR}/metal-raster-fixtures")
-    set(raster_fixture_names triangle.vert triangle.frag bound.frag attribute.vert mrt.frag depth_read.frag masked_color.frag depth_compare.frag)
+    set(raster_fixture_names triangle.vert triangle.frag bound.frag attribute.vert mrt.frag depth_read.frag masked_color.frag depth_compare.frag garage_write.frag)
     set(raster_fixture_binaries)
     set(raster_fixture_commands)
     foreach(fixture IN LISTS raster_fixture_names)

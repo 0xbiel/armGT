@@ -2275,6 +2275,35 @@ void RunMultipleRenderTargets(id<MTLDevice> device, id<MTLCommandQueue> queue,
     target.extra_colors[1].load = MetalRasterLoad::DontCare;
     ExpectPixel(ReadColor(defer(target), second, 3), 8, 8, {60, 50, 40, 20});
     ExpectPixel(ReadColor([queue commandBuffer], first, 1), 8, 8, {10, 33, 30, 255});
+
+    // A smaller secondary target clips the pass, not the primary backing.
+    MetalColorRenderArea area;
+    area.Include(kExtent, kExtent);
+    ARMGT_CHECK(!area.mixed && area.OverwriteRows(kExtent, kExtent, 0) == 0);
+    area.Include(16, 24);
+    ARMGT_CHECK(area.mixed && area.width == 16 && area.height == 24);
+    ARMGT_CHECK(!area.OverwriteRows(kExtent, kExtent, 0));
+    ARMGT_CHECK(!area.OverwriteRows(kExtent, kExtent, 4));
+    ARMGT_CHECK(area.OverwriteRows(16, 24, 4) == 4);
+    auto* small = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bgra
+                                                                    width:16 height:24 mipmapped:NO];
+    small.textureType = MTLTextureType2DArray;
+    small.arrayLength = 2;
+    small.usage = MTLTextureUsageRenderTarget;
+    auto& secondary = target.extra_colors[1];
+    secondary.texture = [device newTextureWithDescriptor:small];
+    secondary.slices = {0, 2};
+    secondary.load = MetalRasterLoad::Clear;
+    auto* clipped = MakeMetalRasterPass(target, device, formats, MTLPixelFormatInvalid, error);
+    ARMGT_CHECK(clipped && clipped.renderTargetWidth == area.width && clipped.renderTargetHeight == area.height);
+    commands = [queue commandBuffer];
+    ARMGT_CHECK(pipeline->Encode(commands, target, {3, 3}, error));
+    const auto pixels = ReadColor(commands, first, 1);
+    ExpectPixel(pixels, 8, 8, {223, 33, 7, 255});
+    ExpectPixel(pixels, 17, 8, {10, 33, 30, 255});
+    ExpectPixel(pixels, 8, 25, {10, 33, 30, 255});
+    ExpectPixel(ReadColor([queue commandBuffer], secondary.texture, 0, MTLSizeMake(16, 24, 1)),
+                8, 8, {60, 151, 40, 131});
 }
 
 void RunReversedAlphaFetch(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -2514,7 +2543,8 @@ void RunMultisampledColor(id<MTLDevice> device, id<MTLCommandQueue> queue,
 }
 
 void RunMultisampledGuestColor(const std::vector<std::uint32_t>& vertex,
-                              const std::vector<std::uint32_t>& fragment) {
+                              const std::vector<std::uint32_t>& fragment,
+                              const std::vector<std::uint32_t>& writable) {
     using namespace armgt;
     constexpr std::uint64_t base = 0x720a000000ull;
     constexpr auto color = base + kPs4PageSize;
@@ -2550,6 +2580,18 @@ void RunMultisampledGuestColor(const std::vector<std::uint32_t>& vertex,
     shader(shaders.vertex.program, vs, 0x7e000280u, vertex);
     shader(shaders.fragment.emplace().program, ps, 0x7e000281u, fragment);
 
+    constexpr auto bad_ps = base + 0x500;
+    auto unsupported = shaders;
+    shader(unsupported.fragment->program, bad_ps, 0x7e000282u, writable);
+    unsupported.vertex.srt = unsupported.fragment->srt = MetalVerifiedShaderSrt{
+        .dword_count = 16,
+        .refresh = [](const GuestMemoryMap&, std::span<const std::uint32_t, 16> user,
+                      std::span<std::uint32_t> flat, std::string&) {
+            std::ranges::copy(user, flat.begin());
+            return true;
+        },
+    };
+    config.verified_raster_programs.push_back(std::move(unsupported));
     constexpr std::array color_setup{
         0xc00d6900u, 0x318u, std::uint32_t(color >> 8), 15u | ((fmask_pitch / 8 - 1) << 20), 127u, 0u,
         0xf028u, 0xa1ceu, 0u, std::uint32_t(cmask >> 8), 0u, std::uint32_t(fmask >> 8), fmask_bytes / 64 - 1,
@@ -2598,6 +2640,13 @@ void RunMultisampledGuestColor(const std::vector<std::uint32_t>& vertex,
     const auto handle = backend.VideoOutOpen();
     ARMGT_CHECK(backend.VideoOutRegisterBuffers(handle, 0, &base, 1, 32, 32, 32, 0x80000000u, 1) == 0);
     ARMGT_CHECK(!backend.VideoOutSubmitFlip(handle, 0, 1, false));
+    // Unsupported storage writes must not discard the following draw or its fence.
+    auto bad_draw = draw;
+    bad_draw[8] = std::uint32_t(bad_ps >> 8);
+    for (int n = 0; n < 2; ++n) {
+        backend.SubmitGfx(bad_draw.data(), bad_draw.size(), nullptr, 0);
+        ARMGT_CHECK(backend.GetTelemetry().graphics_submissions_rejected == 0);
+    }
     backend.SubmitGfx(draw.data(), draw.size(), nullptr, 0);
     constexpr std::array signal{
         0xc0044700u, 0x528u, std::uint32_t(fence), std::uint32_t(fence >> 32) | 0x20000000u, 1u, 0u,
@@ -3729,14 +3778,20 @@ int main(int argc, char** argv) {
         WriteFixture(directory / "mrt.frag", kMrtFragmentSource);
         WriteFixture(directory / "depth_read.frag", kDepthReadSource);
         WriteFixture(directory / "depth_compare.frag", kComparisonReadSource);
+        WriteFixture(directory / "garage_write.frag", R"glsl(
+#version 450
+layout(set = 0, binding = 1) buffer Output { uint data[]; } storage_out;
+layout(location = 0) out vec4 output_color;
+void main() { storage_out.data[0] = 1u; output_color = vec4(0.0); }
+)glsl");
         WriteFixture(directory / "masked_color.frag", kMaskedColorFragmentSource);
         return 0;
     }
     const bool prepare_only = argc > 1 && std::string_view(argv[1]) == "--prepare-only";
     const int input = prepare_only ? 2 : 1;
-    if (argc != input + 8) {
+    if (argc != input + 9) {
         std::fprintf(stderr, "Usage: %s [--prepare-only] triangle.vert.spv triangle.frag.spv bound.frag.spv "
-                             "attribute.vert.spv mrt.frag.spv depth_read.frag.spv masked_color.frag.spv depth_compare.frag.spv\n", argv[0]);
+                             "attribute.vert.spv mrt.frag.spv depth_read.frag.spv masked_color.frag.spv depth_compare.frag.spv garage_write.frag.spv\n", argv[0]);
         return 2;
     }
 
@@ -3795,7 +3850,7 @@ int main(int argc, char** argv) {
         RunDraw(device, queue, {vertex, fragment}, MTLPixelFormatRGBA8Unorm);
         RunMultisampledColor(device, queue, {vertex, fragment}, format);
         RunMultisampledColor(device, queue, {vertex, fragment}, MTLPixelFormatRGBA8Unorm);
-        RunMultisampledGuestColor(vertex, fragment);
+        RunMultisampledGuestColor(vertex, fragment, ReadSpirv(argv[input + 8]));
         RunBatchedBlendAlpha(device, queue, {vertex, fragment});
         RunReversedAlphaFetch(device, queue, {vertex, bound_fragment});
         RunLayeredColor(device, queue, {vertex, fragment});

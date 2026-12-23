@@ -176,7 +176,8 @@ struct ImageDispatchFixture {
         MetalBackendConfig config{.create_window = false};
         config.compile_compute_program = [stage = std::move(stage)](
             const GuestMemoryMap&, const MetalGuestComputeDispatch& dispatch, std::string&, const MetalShaderInputReader&) {
-            return MetalVerifiedComputeProgram{stage, dispatch.workgroup_size, dispatch.pgm_rsrc1, dispatch.pgm_rsrc2};
+            return MetalVerifiedComputeProgram{.stage = stage, .workgroup_size = dispatch.workgroup_size,
+                .pgm_rsrc1 = dispatch.pgm_rsrc1, .pgm_rsrc2 = dispatch.pgm_rsrc2};
         };
         ARMGT_CHECK(backend.Initialize(config, &memory));
         backend.MapComputeQueue(0, 0, base + 0x1000, base + 0x2000, 128);

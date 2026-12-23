@@ -72,6 +72,24 @@ struct MetalRasterColorAttachmentView {
     MetalRasterLoad load = MetalRasterLoad::Clear;
 };
 
+// A fullscreen draw is clipped to the intersection of its attachments. A
+// per-surface overwrite proof cannot discard pixels outside that intersection.
+struct MetalColorRenderArea {
+    std::uint32_t width = 0, height = 0;
+    bool mixed = false;
+
+    void Include(std::uint32_t w, std::uint32_t h) noexcept {
+        mixed |= width && (width != w || height != h);
+        if (!width || w < width) width = w;
+        if (!height || h < height) height = h;
+    }
+
+    std::optional<std::uint32_t> OverwriteRows(std::uint32_t w, std::uint32_t h,
+                                                std::optional<std::uint32_t> rows) const noexcept {
+        return w == width && h == height ? rows : std::nullopt;
+    }
+};
+
 struct MetalRasterTarget {
     id<MTLTexture> color;
     id<MTLTexture> depth;
