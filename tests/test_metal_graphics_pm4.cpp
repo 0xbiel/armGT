@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #if __has_include("core/libraries/gnmdriver/gnmdriver_init.h")
@@ -932,6 +933,43 @@ void CheckIndirectAndRollback() {
     ARMGT_CHECK(Draws(next).at(0).state.color.base == 0x80354000);
 }
 
+// GT7's Music Rally chains hundreds of command lists. Each one used to take stack until the renderer died.
+void CheckLongChains() {
+    constexpr std::uint32_t kLists = 3000, kBase = 0x00100000u;
+    // A draw, a chain to the next list, and with `tail` one more draw after the chain.
+    const auto list = [](std::uint32_t next, bool tail) {
+        std::vector<std::uint32_t> words{kDrawAuto.begin(), kDrawAuto.end()};
+        if (next < kLists) {
+            const auto size = static_cast<std::uint32_t>(kDrawAuto.size() + (next + 1 < kLists ? 4 + (tail ? kDrawAuto.size() : 0) : 0));
+            words.insert(words.end(), {0xc0023f00u, kBase + next * 256, 1u, 0x01900000u | size});
+            if (tail) words.insert(words.end(), kDrawAuto.begin(), kDrawAuto.end());
+        }
+        return words;
+    };
+    // New threads get 512 KB of stack, like the renderer's.
+    std::thread([&] {
+        for (const bool nested : {false, true}) for (const bool tail : {false, true}) {
+            const auto read = [&](std::uint64_t address, std::span<std::uint32_t> out) {
+                const auto words = list((static_cast<std::uint32_t>(address) - kBase) / 256 + 1, tail);
+                if (words.size() != out.size()) return false;
+                std::ranges::copy(words, out.begin());
+                return true;
+            };
+            auto root = list(0, tail);
+            if (nested) root = {0xc0023f00u, kBase, 1u, 0x01800000u | static_cast<std::uint32_t>(list(1, tail).size())};
+            MetalGraphicsPm4Decoder decoder;
+            std::vector<armgt::MetalGraphicsOp> ops;
+            const auto result = decoder.Decode(root, {}, read, {}, {}, &ops);
+            if (tail) {
+                const auto* error = std::get_if<armgt::MetalGraphicsPm4Error>(&result);
+                ARMGT_CHECK(error && error->code == MetalGraphicsPm4ErrorCode::Limit);
+            } else {
+                ARMGT_CHECK(Draws(result).size() + ops.size() >= kLists);
+            }
+        }
+    }).join();
+}
+
 void CheckPatchedFlips() {
     struct Expected {
         const std::array<std::uint32_t, 64>& packet;
@@ -1574,6 +1612,7 @@ int main() {
 #endif
     CheckIndexedIndirectDraw();
     CheckIndirectAndRollback();
+    CheckLongChains();
     CheckPatchedFlips();
     CheckPatchedFlipRejectionAndRollback();
     CheckTriangleGeometry();

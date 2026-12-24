@@ -28,6 +28,9 @@ struct NativeStoreCoverageInputs {
 };
 
 // The caller supplies a checked guest reader and a recoverable assertion scope.
+// Fragment attributes that need the corners of the triangle (see adapt_shader_memory.cmake).
+[[nodiscard]] u32 FragmentFirstCornerParams(std::span<const u32> code);
+
 [[nodiscard]] std::vector<u32> EmitNativeGcnStage(Shader::Info& info, Shader::RuntimeInfo& runtime,
                                                   std::span<const u32> code, std::string& error,
                                                   bool bind_guest_buffers = false,

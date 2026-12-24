@@ -104,6 +104,16 @@ struct SessionTests {
         for code in ["PD", "SP", "UN", "AD", "AQ"] {
             precondition(!DriverProfile(country: code).valid)
         }
+        for (languages, id) in [(["fr-FR"], 2), (["en-US"], 1), (["en-ES"], 18), (["es-ES"], 3), (["es-MX"], 20), (["pt-BR"], 17), (["pt-PT"], 7),
+                                (["zh-Hant-TW"], 10), (["zh-HK"], 10), (["zh-Hans-CN"], 11), (["nn-NO"], 15), (["ca-ES", "es-ES"], 3), (["is-IS"], 1), ([], 1)] {
+            precondition(GameLanguage.id(for: "", preferred: languages) == id, "\(languages)")
+            precondition(GameLanguage.id(for: "de", preferred: languages) == 4)
+            precondition(GameLanguage.id(for: "unknown", preferred: languages) == id)
+        }
+        precondition(GameLanguage.all.allSatisfy { (0...29).contains($0.id) && $0.title != $0.code } && Set(GameLanguage.all.map(\.id)).count == GameLanguage.all.count)
+        var german = driverSession
+        german.language = "de"
+        precondition(german.environment["ARMGT_LANGUAGE"] == "4")
         let oldDriver = #"{"name":"Legacy","country":"AD","debugSettings":false}"#
         try file("main/driver.json", oldDriver)
         let migrated = try DriverProfile.read(from: driverSession.data)

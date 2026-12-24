@@ -1987,6 +1987,12 @@ constexpr std::size_t kMinimumStageRecord = 3 * sizeof(std::uint32_t) + sizeof(S
     sizeof(CachedGraphicsStage::in_runtime) + sizeof(CachedGraphicsStage::out_ls_stride) +
     sizeof(CachedGraphicsStage::user_data) + sizeof(CachedGraphicsStage::attributes);
 
+// Marks shaders translated with a separate input for the first corner. Records from before that are
+// translated again. armGT up to 0.3.16 would load these shaders without the vertex output they need, so
+// their records end with an extra byte, which it rejects.
+constexpr std::uint8_t kFirstCornerFlag = 64u;
+std::uint8_t CornerFlags(std::span<const u32> gcn) { return FragmentFirstCornerParams(gcn) ? kFirstCornerFlag : 0u; }
+
 SpecializationId SerializeGraphicsStageEntry(std::vector<std::uint8_t>& out, const StageCacheKey& key,
                                              const CachedGraphicsStage& entry, const StageClosureSpec& spec,
                                              const MetalShaderWords& code, bool allow_packed) {
@@ -2026,7 +2032,7 @@ SpecializationId SerializeGraphicsStageEntry(std::vector<std::uint8_t>& out, con
     const std::uint8_t sflags = (st.bind_shadgt_aux_data ? 1u : 0u) |
                                 (st.has_only_raster_effects ? 2u : 0u) |
                                 (st.srt.has_value() ? 4u : 0u) |
-                                (st.srt && st.srt->flat_buffer ? 8u : 0u);
+                                (st.srt && st.srt->flat_buffer ? 8u : 0u) | CornerFlags(st.program.gcn);
     wpod(sflags);
     if (st.srt) {
         wu32(static_cast<std::uint32_t>(st.srt->dword_count));
@@ -2123,6 +2129,7 @@ SpecializationId SerializeGraphicsStageEntry(std::vector<std::uint8_t>& out, con
             for (const auto& fw : bs.prefix->flat_words) wpod(fw);
         }
     }
+    if (sflags & kFirstCornerFlag) wpod(kFirstCornerFlag);
     return {XXH3_64bits(out.data(), prefix), XXH3_64bits(out.data() + tail, out.size() - tail)};
 }
 
@@ -2194,7 +2201,7 @@ bool DeserializeGraphicsStageEntry(const DiskStageRecord& record, StageCacheKey&
     }
 
     std::uint8_t sflags = 0;
-    if (!rpod(sflags)) return false;
+    if (!rpod(sflags) || (sflags & kFirstCornerFlag) != CornerFlags(st.program.gcn)) return false;
     st.bind_shadgt_aux_data = (sflags & 1u) != 0;
     st.has_only_raster_effects = (sflags & 2u) != 0;
     if (sflags & 4u) {
@@ -2326,6 +2333,8 @@ bool DeserializeGraphicsStageEntry(const DiskStageRecord& record, StageCacheKey&
             bs.prefix = std::move(ext);
         }
     }
+    std::uint8_t last = 0;
+    if ((sflags & kFirstCornerFlag) && (!rpod(last) || last != kFirstCornerFlag)) return false;
     if (off != buf.size()) return false;
     entry.layout = spec.layout;
     AttachStageClosures(st, spec);

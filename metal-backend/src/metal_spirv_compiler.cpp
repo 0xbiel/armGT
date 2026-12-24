@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -688,7 +689,85 @@ bool PatchMetalFragmentSubgroupBroadcastFirst(std::string& msl) {
 // SPIRV-Cross may infer uint from the guest resource even for a Dref-only
 // image. Metal has no depth2d_array<uint>. Never retype an integer fetch,
 // a mixed-use binding or a resource passed to an unknown helper.
+// A GCN waterfall loop takes one lane's value at a time, runs its body on the lanes with that value and
+// repeats for the rest. simd operations skip helper lanes, so a helper lane whose value no other lane
+// shares would repeat forever. The body only keeps results where the values match, so every lane can
+// use its own value and finish in one pass.
+static void PatchMetalWaterfallLoops(std::string& msl) {
+    constexpr std::string_view call = " = spvSubgroupBroadcastFirst(";
+    const auto identifier = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    for (std::size_t at = 0; (at = msl.find(call, at)) != std::string::npos;) {
+        const auto argument = at + call.size();
+        auto end = argument;
+        while (end < msl.size() && identifier(msl[end])) ++end;
+        auto start = at;
+        while (start && identifier(msl[start - 1])) --start;
+        if (end == argument || start == at || msl.compare(end, 2, ");")) {
+            at = argument;
+            continue;
+        }
+        const auto value = msl.substr(argument, end - argument);
+        const auto match = "(" + msl.substr(start, at - start) + " == " + value + ")";
+        const auto next = std::string_view(msl).substr(end, 256);
+        if (next.find(match) == std::string_view::npos) {
+            at = argument;
+            continue;
+        }
+        msl.replace(at, end + 1 - at, " = " + value);
+        at += value.size();
+    }
+}
+
+void AddFirstCornerOutputs(std::string& producer, std::string_view fragment) {
+    constexpr std::string_view input = " fs_first_attr", location = " [[user(locn", done = "return out;";
+    for (std::size_t at = 0; (at = fragment.find(input, at)) != std::string_view::npos;) {
+        at = fragment.find_first_not_of("0123456789", at + input.size());
+        if (at == std::string_view::npos) return;
+        if (!fragment.substr(at).starts_with(location)) continue;
+        const auto copy = std::strtoul(std::string(fragment.substr(at + location.size(), 4)).c_str(), nullptr, 10);
+        if (copy < kFirstCornerLocation) continue;
+        const auto member = std::string(location) + std::to_string(copy - kFirstCornerLocation) + ")";
+        const auto found = producer.find(member);
+        if (found == std::string::npos ||
+            producer.find(std::string(location) + std::to_string(copy) + ")") != std::string::npos) continue;
+        const auto space = producer.rfind(' ', found - 1);
+        const auto line = producer.rfind('\n', found) + 1;
+        const auto type = producer.find_first_not_of(' ', line);
+        if (space == std::string::npos || producer.compare(type, 6, "float4")) continue;
+        const auto name = producer.substr(space + 1, found - space - 1);
+        const auto extra = "armgt_first" + std::to_string(copy);
+        producer.insert(producer.find('\n', found) + 1,
+                        "    float4 " + extra + std::string(location) + std::to_string(copy) + "), flat]];\n");
+        const auto store = "out." + extra + " = out." + name + ";\n    ";
+        for (auto end = producer.find(done); end != std::string::npos;
+             end = producer.find(done, end + store.size() + done.size())) producer.insert(end, store);
+    }
+}
+
+// Safe math keeps the exact order of every sum, which made GT7's heaviest full-screen effects up to
+// three times slower. Relaxed math still honors NaN and infinity. The pragma is part of the source, so
+// only the shaders that carry it are compiled again: full-screen filters, and shaders that are new
+// anyway because they read a first corner.
+static void PatchMetalRelaxedMath(std::string& msl) {
+    constexpr std::string_view start = "using namespace metal;", pragma = "#pragma METAL fp math_mode(relaxed)\n";
+    constexpr std::size_t filter_samples = 10;
+    const auto at = msl.find(start);
+    if (at == std::string::npos || msl.find("#pragma METAL fp") != std::string::npos) return;
+    bool relaxed = msl.find(" fs_first_attr") != std::string::npos;
+    if (!relaxed && msl.find(" fs_in_attr0 [[user(locn") != std::string::npos &&
+        msl.find("fs_in_attr1") == std::string::npos) {
+        std::size_t samples = 0;
+        for (auto i = msl.find(".sample("); i != std::string::npos && samples < filter_samples;
+             i = msl.find(".sample(", i + 1)) ++samples;
+        relaxed = samples >= filter_samples;
+    }
+    if (relaxed) msl.insert(at, pragma);
+}
+
 void NormalizeMetalFragmentSource(std::string& msl) {
+    PatchMetalRelaxedMath(msl);
+    // Only shaders that are new anyway, so that everything else keeps its compiled libraries.
+    if (msl.find(" fs_first_attr") != std::string::npos) PatchMetalWaterfallLoops(msl);
     PatchMetalFragmentSubgroupBroadcastFirst(msl);
     constexpr std::string_view type = "texture2d_array<uint> ";
     constexpr std::string_view cast = "spvDepthCast(";

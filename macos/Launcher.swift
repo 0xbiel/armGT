@@ -346,6 +346,7 @@ struct Launcher: View {
     @AppStorage("upscaler") var upscaler = Upscaler.off
     @AppStorage("frameGeneration") var frameGeneration = false
     @AppStorage("keyMap") var keyMap = ""
+    @AppStorage("gameLanguage") var gameLanguage = ""
     @AppStorage("proGraphics") var proGraphics = ProGraphics.off
     @AppStorage("checkout") var checkout = ""
     @AppStorage("trustedPaths") var trustedPaths = Data()
@@ -426,7 +427,7 @@ struct Launcher: View {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
                 data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, joinFunctions: fasterGameCode, players: players,
-                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, keys: keyMap, tools: GameTools.bundled)
+                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, keys: keyMap, language: gameLanguage, tools: GameTools.bundled)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -877,20 +878,48 @@ struct Launcher: View {
             .background { CircuitArt() }.clipShape(RoundedRectangle(cornerRadius: 14))
         rendererPicker.disabled(busy)
         driverPanel
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack { Text("Graphics").font(.headline); Spacer(); Button("Edit") { page = .graphics }.buttonStyle(.borderless) }
-                HStack { Text("Resolution"); Spacer(); Text("\(graphicsOptions.width) × \(graphicsOptions.height)").monospacedDigit() }
-                HStack { Text("Upscaling"); Spacer(); Text(upscaler.label) }
-                HStack { Text("Shader workers"); Spacer(); Text(workerLabel(workers)).monospacedDigit() }
-                HStack { Text("Metal HUD"); Spacer(); Toggle("Metal HUD", isOn: $hud).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(busy) }
-            }.panel()
-            VStack(alignment: .leading, spacing: 9) {
-                HStack { Text("shadGT shader cache").font(.headline); Spacer() }
-                Text(usage?.formatted ?? (cacheMessage == nil ? "Measuring…" : "Unavailable")).font(.title2.weight(.semibold)).monospacedDigit()
-                Button("Manage storage", systemImage: "arrow.up.right") { page = .storage }.buttonStyle(.borderless)
-            }.panel()
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 13) {
+                CardHeader(title: "Graphics", symbol: "display", link: "Edit") { page = .graphics }
+                Divider()
+                fact("Resolution", "\(String(graphicsOptions.width)) × \(String(graphicsOptions.height))")
+                fact("PS4 Pro graphics", graphicsOptions.pro.label)
+                fact("Upscaling", upscaler.label)
+                fact("Shader workers", workerLabel(workers))
+                HStack {
+                    Text("Metal HUD").foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle("Metal HUD", isOn: $hud).labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(busy)
+                }
+            }.panel(fill: true)
+            VStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 13) {
+                    CardHeader(title: "Shader cache", symbol: "square.stack.3d.up", link: "Manage") { page = .storage }
+                    Divider()
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(usage?.formatted ?? (cacheMessage == nil ? "Measuring…" : "Unavailable"))
+                            .font(.title2.weight(.semibold)).monospacedDigit()
+                        Spacer()
+                        if let dataFree { Text("\(dataFree) free").font(.callout).foregroundStyle(.secondary).monospacedDigit() }
+                    }
+                }.panel(fill: true)
+                VStack(alignment: .leading, spacing: 13) {
+                    CardHeader(title: "LAN Battle", symbol: "network", link: app.relay == nil ? "Host or join" : "Manage") { page = .lan }
+                    Divider()
+                    Text(app.relay == nil ? "Race friends on your network, without PSN." :
+                         app.server == nil ? "Hosting from your own game." :
+                         app.serverState == .open ? "Your room is open: \(app.serverPhase.label.lowercased())." : app.serverState.label)
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }.panel(fill: true)
+            }
         }.fixedSize(horizontal: false, vertical: true)
+    }
+    private func fact(_ name: String, _ value: String) -> some View {
+        HStack {
+            Text(name).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit().lineLimit(1)
+        }
     }
     private func loadPlayers(_ next: LocalPlayers) throws {
         let profiles = try next.profiles(in: config.data)
@@ -953,79 +982,80 @@ struct Launcher: View {
                 .scaleEffect(0.27).frame(width: 35, height: 35).clipShape(RoundedRectangle(cornerRadius: 7))
     }
 
-    private var accountPicker: some View {
-        HStack {
-            portrait
-            Text(labels[players.primary] ?? "armGT").font(.headline)
-            Spacer()
-            Button("Choose photo…") { choosePhoto() }
-            if driver.photo != nil { Button("Remove") { driver.photo = nil } }
-        }
+    private func saveProfile() {
+        do {
+            guard dataRoot.isEmpty || Session.folder(dataRoot) else { throw LaunchError("Reconnect your data drive first.") }
+            try LocalPlayers.checkPath(players.primary, in: config.data)
+            try driver.save(to: config.playerData)
+            try loadPlayers(players)
+            app.notice = "Profile saved. Changes apply on next Play."
+        } catch { app.notice = error.localizedDescription }
     }
 
-    @ViewBuilder private var driverPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Local accounts").font(.headline)
-                Spacer()
-                if let lastSave {
-                    Text("Last save: " + lastSave.formatted(date: .abbreviated, time: .shortened))
+    private var driverPanel: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 13) {
+                Button(action: choosePhoto) {
+                    DriverPortrait(profile: driver, index: players.primary.flatMap { players.accounts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+                        .scaleEffect(0.37).frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 10))
+                }.buttonStyle(.plain).help("Choose a photo").accessibilityLabel("Choose photo")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(labels[players.primary] ?? "armGT").font(.title3.weight(.semibold)).lineLimit(1)
+                    Text(lastSave.map { "Last save: " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "No GT7 save yet")
                         .font(.callout).foregroundStyle(.secondary)
-                } else {
-                    Text("No local GT7 save found").font(.callout).foregroundStyle(.secondary)
                 }
+                Spacer()
+                if renderer == .main {
+                    Button("Players and Controllers…", action: showUsers).disabled(driver != savedDriver)
+                }
+                Menu {
+                    Button("Choose Photo…", action: choosePhoto)
+                    if driver.photo != nil { Button("Remove Photo") { driver.photo = nil } }
+                    if let id = players.primary {
+                        Divider()
+                        Button("Delete Profile…", role: .destructive) { deletingProfile = id }.disabled(driver != savedDriver)
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More profile options")
             }
-            accountPicker
-            HStack {
-                TextField("armGT", text: $driver.name).textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Local username")
+            Divider()
+            SettingRow(title: "Username", detail: driver.valid ? nil : "Use up to 16 letters, numbers or symbols, without accents or spaces around them.", warning: true) {
+                TextField("armGT", text: $driver.name).textFieldStyle(.roundedBorder).frame(width: 230).accessibilityLabel("Username")
+            }
+            SettingRow(title: "Flag") {
                 Picker("Flag", selection: $driver.country) {
                     Text("No flag").tag("")
                     ForEach(DriverProfile.regions, id: \.self) { code in
                         Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
                     }
-                }.frame(maxWidth: 240)
-                Button("Save") {
-                    do {
-                        guard dataRoot.isEmpty || Session.folder(dataRoot) else {
-                            throw LaunchError("Reconnect your data drive first.")
-                        }
-                        try LocalPlayers.checkPath(players.primary, in: config.data)
-                        try driver.save(to: config.playerData)
-                        try loadPlayers(players)
-                        app.notice = "Profile saved. Changes apply on next Play."
-                    } catch { app.notice = error.localizedDescription }
-                }.disabled(!driver.valid || driver == savedDriver)
-                if driver != savedDriver { Button("Undo") { driver = savedDriver } }
+                }.fixedSize().frame(width: 230, alignment: .trailing)
             }
-            HStack {
+            SettingRow(title: "Allow Debug Settings", detail: "On supported stages, shows GT7’s debug menu and gives a new save free cars. Existing cars and progress stay either way.") {
                 Toggle("Allow Debug Settings", isOn: $driver.allowDebugSettings)
-                    .toggleStyle(.switch).controlSize(.small)
-                Spacer()
-                if let id = players.primary {
-                    Button("Delete Profile…", role: .destructive) { deletingProfile = id }
-                        .disabled(driver != savedDriver)
+            }
+            if driver != savedDriver {
+                HStack {
+                    Text("Unsaved changes").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Undo") { driver = savedDriver }
+                    Button("Save", action: saveProfile).buttonStyle(.borderedProminent).disabled(!driver.valid)
                 }
             }
-            Text(driver.valid ? "On supported stages, turning this off hides the debug menu and skips the free cars on a new save. Existing cars and progress stay in place." : "Use up to 16 printable ASCII characters without leading or trailing spaces.")
-                .font(.callout).foregroundStyle(driver.valid ? Color.secondary : Color.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            if renderer == .main {
-                Button("Players and controllers", systemImage: "gamecontroller", action: showUsers)
-                    .buttonStyle(.borderless).disabled(driver != savedDriver)
+            Divider()
+            SettingRow(title: "Game language", detail: autoRuntimeUpdates ? "For every profile, from the next time you press Play."
+                                                                         : "Turn on Update runtime on Play under Game files to use this.") {
+                Picker("Game language", selection: $gameLanguage) {
+                    Text("Same as Mac").tag("")
+                    Divider()
+                    ForEach(GameLanguage.all, id: \.code) { Text($0.title).tag($0.code) }
+                }.fixedSize().frame(width: 230, alignment: .trailing)
             }
         }.panel().disabled(busy || driverFolder != config.data)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("LAN Battle").font(.headline)
-                Spacer()
-                Button(app.relay == nil ? "Host or join" : "Manage") { page = .lan }.buttonStyle(.borderless)
+            // macOS selects the first text field when the window opens.
+            .task {
+                try? await Task.sleep(for: .milliseconds(200))
+                for window in NSApp.windows where window.firstResponder is NSText { window.makeFirstResponder(nil) }
             }
-            Text(app.relay == nil ? "Race friends on your network, without PSN." :
-                 app.server == nil ? "Hosting from your own game." :
-                 app.serverState == .open ? "Your room is open: \(app.serverPhase.label.lowercased())." : app.serverState.label)
-                .font(.callout).foregroundStyle(.secondary)
-        }.panel()
     }
     @ViewBuilder var lanPage: some View {
         if renderer == .main && players.mode == .solo {
@@ -1085,14 +1115,14 @@ struct Launcher: View {
             }
             Divider()
             if hasRuntimeUpdate {
-                Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates).disabled(busy)
-                Text("Uses the runtime included with this launcher. Keeps the previous library as a backup and leaves the compiled game untouched. Requires Xcode command line tools and FreeType.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                SettingRow(title: "Update runtime on Play", detail: "Uses the runtime included with this launcher. Keeps the previous library as a backup and leaves the compiled game untouched. Requires Xcode command line tools and FreeType.") {
+                    Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates).disabled(busy)
+                }
                 Divider()
                 if hasGameCodeTools {
-                    Toggle("Faster game code", isOn: $fasterGameCode).disabled(busy || !autoRuntimeUpdates)
-                    Text("Optional. Lowers how much CPU the game needs in races. The next Play takes a few minutes, once, to build it from your own game files. The original code stays in the stage, and turning this off restores it on the next Play. Needs about 2.5 GB free next to the stage.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    SettingRow(title: "Faster game code", detail: "Optional. Lowers how much CPU the game needs in races. The next Play takes a few minutes, once, to build it from your own game files. The original code stays in the stage, and turning this off restores it on the next Play. Needs about 2.5 GB free next to the stage.") {
+                        Toggle("Faster game code", isOn: $fasterGameCode).disabled(busy || !autoRuntimeUpdates)
+                    }
                     Divider()
                 }
             }
@@ -1176,16 +1206,16 @@ struct Launcher: View {
         heading("Graphics", "Settings apply the next time you press Play.")
         rendererPicker.disabled(busy)
         VStack(alignment: .leading, spacing: 16) {
-            Text("Display").font(.headline)
-            Picker("Output resolution", selection: $resolution) {
+            CardHeader(title: "Display", symbol: "display")
+            SettingRow(title: "Output resolution") { Picker("Output resolution", selection: $resolution) {
                 ForEach(OutputResolution.allCases) { r in
                     if r == .display {
-                        Text("Match display (\(r.size(screenPixels: screenPixels).width) × \(r.size(screenPixels: screenPixels).height))").tag(r)
+                        Text("Match display (\(String(r.size(screenPixels: screenPixels).width)) × \(String(r.size(screenPixels: screenPixels).height)))").tag(r)
                     } else {
                         Text(r.label).tag(r)
                     }
                 }
-            }
+            }.fixedSize() }
             Text("GT7 renders at 1920 × 1080 unless you choose a higher PS4 Pro setting, and always runs fullscreen. Higher output resolutions are filled in by the upscaler, or by plain scaling when upscaling is off.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
@@ -1205,26 +1235,27 @@ struct Launcher: View {
             }.pickerStyle(.segmented).labelsHidden()
             Text(upscalerDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
-            Toggle("Frame generation · Experimental", isOn: $frameGeneration).toggleStyle(.switch).controlSize(.small)
-                .disabled(!GraphicsOptions.frameGenerationAvailable)
-            Text(GraphicsOptions.frameGenerationAvailable
+            SettingRow(title: "Frame generation · Experimental", detail: GraphicsOptions.frameGenerationAvailable
                  ? "MetalFX Frame Interpolation adds a generated frame between real ones whenever the game drops below about 55 FPS. Motion is estimated from the image, so fast scenes can show artifacts, and it adds a little input latency."
-                 : "Frame generation requires macOS 26 or newer.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                 : "Frame generation requires macOS 26 or newer.") {
+                Toggle("Frame generation", isOn: $frameGeneration).disabled(!GraphicsOptions.frameGenerationAvailable)
+            }
         }.panel().disabled(busy)
         VStack(alignment: .leading, spacing: 16) {
-            Toggle("Metal performance HUD", isOn: $hud).toggleStyle(.switch).controlSize(.small)
-            Divider()
+            CardHeader(title: "Performance", symbol: "gauge.with.dots.needle.67percent", link: renderer == .main ? "Prepare shaders" : nil) { page = .storage }
+            SettingRow(title: "Metal performance HUD", detail: "Shows the frame rate and GPU use over the game.") { Toggle("Metal performance HUD", isOn: $hud) }
             if renderer == .main {
-                Toggle("Wait for shaders", isOn: $waitForShaders).toggleStyle(.switch).controlSize(.small)
-                Text("Reduces flicker from missing effects by waiting for new shaders. First visits to a track or scene can pause for a while.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button("Prepare shaders from previous sessions…") { page = .storage }.buttonStyle(.borderless)
+                Divider()
+                SettingRow(title: "Wait for shaders", detail: "Reduces flicker from missing effects by waiting for new shaders. First visits to a track or scene can pause for a while.") {
+                    Toggle("Wait for shaders", isOn: $waitForShaders)
+                }
             }
-            Picker("Shader workers", selection: $workers) {
-                ForEach([2,4,6], id: \.self) { n in Text(workerLabel(n)).tag(n) }
-            }.pickerStyle(.segmented)
-            Text(config.synchronousShaders ? "Only the parallel workers run while waiting for shaders." : "The two pools handle parallel and background compilation. Lower the count if other apps slow down.").font(.callout).foregroundStyle(.secondary)
+            Divider()
+            SettingRow(title: "Shader workers", detail: config.synchronousShaders ? "Only the parallel workers run while waiting for shaders." : "For parallel and background compilation. Lower the count if other apps slow down.") {
+                Picker("Shader workers", selection: $workers) {
+                    ForEach([2,4,6], id: \.self) { n in Text(workerLabel(n)).tag(n) }
+                }.pickerStyle(.segmented).fixedSize()
+            }
         }.panel().disabled(busy)
         Button("Choose renderer app…") { page = .files }.buttonStyle(.borderless)
     }
@@ -1242,8 +1273,9 @@ struct Launcher: View {
                 Text("\(usage.libraries.formatted()) Metal libraries  ·  \(usage.blocks.formatted()) pipeline blocks")
                     .monospacedDigit().foregroundStyle(.secondary)
             }
-            Toggle("Prepare automatically after playing with shadGT", isOn: $autoPrepare)
-                .toggleStyle(.switch).controlSize(.small).disabled(busy)
+            SettingRow(title: "Prepare automatically after playing with shadGT") {
+                Toggle("Prepare automatically", isOn: $autoPrepare).disabled(busy)
+            }
             Text(renderer == .main ? "Builds shaders and pipelines recorded during previous sessions with Xcode’s Metal tools. New effects can still compile during play. Cancelling keeps completed work." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.panel()
@@ -1285,9 +1317,48 @@ struct Launcher: View {
     }
 }
 
+/// One setting: its name and explanation on the left, its control on the right.
+struct SettingRow<Control: View>: View {
+    let title: String
+    var detail: String?
+    var warning = false
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 20) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                if let detail {
+                    Text(detail).font(.callout).foregroundStyle(warning ? Color.orange : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            control.labelsHidden().toggleStyle(.switch).controlSize(.regular)
+        }.frame(minHeight: 28)
+    }
+}
+
+/// The title of a card, with an optional link to its page.
+struct CardHeader: View {
+    let title: String
+    let symbol: String
+    var link: String?
+    var action: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
+            Text(title).font(.headline)
+            Spacer()
+            if let link { Button(link, action: action).buttonStyle(.link) }
+        }
+    }
+}
+
 extension View {
-    func panel() -> some View {
-        padding(18).frame(maxWidth: .infinity, alignment: .leading)
+    /// `fill` stretches a card to the height of the one beside it.
+    func panel(fill: Bool = false) -> some View {
+        padding(18).frame(maxWidth: .infinity, maxHeight: fill ? .infinity : nil, alignment: .topLeading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.16)))
     }

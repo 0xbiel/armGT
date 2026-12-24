@@ -86,6 +86,39 @@ struct GraphicsOptions: Equatable {
     }
 }
 
+/// The PS4 system languages that GT7 knows. GT7 has no saved setting: it asks the console at every start.
+struct GameLanguage: Equatable {
+    let code: String
+    let id: Int
+
+    static let all: [Self] = [
+        ("ja", 0), ("en-US", 1), ("fr", 2), ("es-ES", 3), ("de", 4), ("it", 5), ("nl", 6), ("pt-PT", 7), ("ru", 8), ("ko", 9),
+        ("zh-Hant", 10), ("zh-Hans", 11), ("fi", 12), ("sv", 13), ("da", 14), ("nb", 15), ("pl", 16), ("pt-BR", 17), ("en-GB", 18),
+        ("tr", 19), ("es-419", 20), ("ar", 21), ("cs", 23), ("hu", 24), ("el", 25), ("th", 27),
+    ].map { Self(code: $0.0, id: $0.1) }
+
+    var title: String { Locale.current.localizedString(forIdentifier: code) ?? code }
+
+    static func id(for choice: String, preferred: [String] = Locale.preferredLanguages) -> Int {
+        all.first { $0.code == choice }?.id ?? preferred.lazy.compactMap(match).first ?? 1
+    }
+
+    private static func match(_ identifier: String) -> Int? {
+        let language = Locale(identifier: identifier).language
+        let region = language.region?.identifier ?? ""
+        let code: String
+        switch language.languageCode?.identifier {
+        case "en": code = ["", "US", "CA", "PH"].contains(region) ? "en-US" : "en-GB"
+        case "es": code = ["", "ES"].contains(region) ? "es-ES" : "es-419"
+        case "pt": code = ["", "BR"].contains(region) ? "pt-BR" : "pt-PT"
+        case "zh", "yue": code = language.maximalIdentifier.contains("Hant") ? "zh-Hant" : "zh-Hans"
+        case "no", "nn": code = "nb"
+        case let other: code = other ?? ""
+        }
+        return all.first { $0.code == code }?.id
+    }
+}
+
 struct DriverProfile: Codable, Equatable {
     var name = ""
     var country = ""
@@ -451,6 +484,8 @@ struct Session {
     var sharedMemory = SharedMemory.standard
     /// Empty for the standard keys.
     var keys = ""
+    /// A GameLanguage code, or empty to follow macOS.
+    var language = ""
     /// Compiles code the stage is missing while the game runs. A chosen checkout takes its place.
     var tools: GameTools?
     var synchronousShaders: Bool { renderer == .main && waitForShaders }
@@ -652,6 +687,7 @@ struct Session {
             env["ARMGT_LAN_SLOT"] = lan.slot
             if lan.host { env["ARMGT_LAN_HOST"] = "1" }
         }
+        env["ARMGT_LANGUAGE"] = String(GameLanguage.id(for: language))
         if usesOwnKeys { env["ARMGT_KEYS"] = keys }
         if usesProGraphics { env.merge(graphics.pro.environment) { $1 } }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)

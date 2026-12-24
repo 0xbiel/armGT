@@ -45,5 +45,7 @@ int main() {
     assert(decode(parse_pc(pc({18}))->unique, 900).gear == 0x20);
     assert(decode(parse_pc(pc({19}))->unique, 900).gear == 0x80);
     assert(!parse_pc(std::vector<uint8_t>(4)));
+    static_assert(pc_command_size(kG923Pc, 16) == 16 && pc_command_size(kG923Pc, 0) == 16 && pc_command_size(kG923Pc, 20) == 16);
+    static_assert(pc_command_size(kG29Pc, 7) == 7 && pc_command_size(kG29Pc, 0) == 7 && pc_command_size(kG29Pc, 16) == 16);
     std::puts("aot_wheel: ok");
 }

@@ -11200,6 +11200,13 @@ std::optional<MetalRasterTarget> DirectMetalBackend::Impl::PrepareRasterTarget(
         if (!attachment || (!discard_slot && !SeedCpuColorSlices(frame, *attachment, slices))) return std::nullopt;
         if (!target.render_width || surface.width < target.render_width) target.render_width = surface.width;
         if (!target.render_height || surface.height < target.render_height) target.render_height = surface.height;
+        // PS4 Pro graphics below 4K show the top left part of a 3840x2160 image. Don't clear and store the rest.
+        for (const auto& shown : vo_slots) {
+            if (!shown || !shown->ShowsPartOfStorage() || !surface.AliasesVideoOut(*shown)) continue;
+            target.render_width = std::min<std::uint32_t>(target.render_width, shown->width);
+            target.render_height = std::min<std::uint32_t>(target.render_height, shown->height);
+            break;
+        }
         MetalRasterColorAttachment binding{attachment->texture, slices,
                                            discard_slot ? MetalRasterLoad::DontCare : MetalRasterLoad::Clear,
                                            target.clear_color};
@@ -14883,6 +14890,21 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
         }
         if (pending.pass_probe) {
             pending.EndActiveRenderPass();
+            if (verified.fragment && MetalPassProbe::Wants(verified.fragment->program.orb_hash.value_or(0))) {
+                const auto& bound = batch.back().fast_resources[1];
+                const auto& slots = pipeline->second.pipeline.FragmentBindings();
+                for (std::size_t i = 0; i < bound.size() && i < slots.size(); ++i) {
+                    if (bound[i].tag == MetalFastResource::Tag::Texture) {
+                        pending.pass_probe->Keep(*verified.fragment->program.orb_hash, slots[i].descriptor_binding,
+                                                 bound[i].texture, {});
+                    } else if (bound[i].tag == MetalFastResource::Tag::Buffer && bound[i].buffer.storageMode == MTLStorageModeShared) {
+                        pending.pass_probe->KeepBuffer(*verified.fragment->program.orb_hash, slots[i].descriptor_binding,
+                                                       bound[i].buffer, bound[i].offset, bound[i].length);
+                    } else if (bound[i].tag == MetalFastResource::Tag::Sampler) {
+                        pending.pass_probe->Note(slots[i].descriptor_binding, bound[i].sampler);
+                    }
+                }
+            }
             pending.pass_probe->Record(pending.commands, draws.back(), *target,
                 verified.fragment ? &*verified.fragment : nullptr, batch.back().resources[1],
                 depth_only ? "depth" : "raster", &verified.vertex);
@@ -17201,6 +17223,9 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
             last_error = "Raster shader requested unsupported special compute buffer";
             return false;
         }
+    }
+    if (frame.pass_probe && MetalPassProbe::Wants(verified.program.orb_hash.value_or(0))) {
+        frame.pass_probe->Words(*verified.program.orb_hash, inputs->FlatWords(), program.UserData());
     }
     if (previous) {
         previous->resources = {};

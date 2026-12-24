@@ -22,6 +22,12 @@ constexpr const char* name(uint16_t product) {
     return product == kG29 || product == kG29Pc ? "Logitech G29" : "Logitech G923";
 }
 
+// The size of a command in PC mode, padded with zeros. The G923 takes 16 bytes, tested. The G29 takes 7 on Linux,
+// so use what it tells macOS (`reported`, or 0).
+constexpr size_t pc_command_size(uint16_t product, int reported) {
+    return product != kG29Pc ? 16 : reported >= 7 && reported <= 64 ? size_t(reported) : 7;
+}
+
 inline constexpr size_t kUniqueOffset = 43, kUniqueSize = 12;
 using Unique = std::array<uint8_t, kUniqueSize>;
 

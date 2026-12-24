@@ -1,5 +1,15 @@
 # armGT releases
 
+## 0.3.17 · December 24, 2026
+
+- **Fixed the crash when a Music Rally level loads.** GT7 links hundreds of drawing lists together there, and the renderer ran out of stack space following them. The first start of a level can stay black for a while, once, while some game code is prepared.
+- **Game language.** A new setting on the **Overview** page. It follows your macOS language by default, so GT7 may now start in another language than before. Tested in French. Needs **Update runtime on Play**.
+- **Fixed stripes and road images on walls and roads** at some tracks, such as Tokyo Expressway at night. GT7’s shaders blended a number that picks a reflection, so the wrong image was used. Needs shadGT. Affected shaders are built again, so the first visit to a track can show missing objects for a while.
+- **Logitech G29.** Force feedback commands now use the size the G29 expects. They used the G923’s before. This has not been tested on a real G29. The G923 still works.
+- **PS4 Pro graphics at 1800p** were about 10% faster at one test spot, and about 3% in normal races.
+- **Cleaner app layout.** The profile, graphics and storage settings line up, and rarely used actions moved into a menu.
+- You don’t need to rebuild your stage.
+
 ## 0.3.16 · December 24, 2026
 
 - Fixed the picture freezing for good on the way into the menus or a race on macOS 14 and 15, while the sound kept playing. GT7 uses a texture setting that Metal only has from macOS 26, and shadGT refused every frame that used it. It now draws without that setting. Tested by imitating macOS 14 on a newer Mac, not on an older macOS. You don’t need to rebuild your stage.

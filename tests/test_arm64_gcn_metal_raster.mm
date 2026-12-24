@@ -401,6 +401,20 @@ armgt::MetalGuestRasterMslPrograms CheckGuestRasterBindings(armgt::GuestMemoryMa
     ARMGT_CHECK(depth_msl && depth_msl->fragment);
     ARMGT_CHECK(depth_msl->fragment_color_outputs == 0 && !depth_msl->fragment_dual_source);
     CheckGuestFragmentOutputs(memory, draw);
+    // X comes from the first corner, Y is blended. The other corners read as no difference.
+    constexpr std::array corner_fragment{
+        0xbeeb03ffu, 0u, 0xc80a0002u, 0xc80c0100u, 0xc80d0101u, 0xc8120000u, 0xf800180fu, 0x04040302u, 0xbf810000u,
+    };
+    WriteGuestGcn(memory, fragment_address, corner_fragment);
+    const auto corner = CompileMetalRasterPrograms(memory, draw, error);
+    ARMGT_CHECK(corner && corner->fragment);
+    const auto corner_msl = PrepareMetalGuestRasterPrograms(
+        {corner->vertex.program.spirv, corner->fragment->program.spirv, true}, error);
+    ARMGT_CHECK(corner_msl && corner_msl->fragment);
+    const auto& corner_source = corner_msl->fragment->shader.source;
+    ARMGT_CHECK(corner_source.find("fs_first_attr0 [[user(locn43), flat]]") != std::string::npos);
+    ARMGT_CHECK(corner_source.find("fs_in_attr0 [[user(locn3)") != std::string::npos);
+    ARMGT_CHECK(corner_msl->vertex.shader.source.find("[[user(locn43), flat]]") != std::string::npos);
     WriteGuestGcn(memory, fragment_address, fragment);
 
     memory.MarkGpuWritten(fetch_address, sizeof(fetch));

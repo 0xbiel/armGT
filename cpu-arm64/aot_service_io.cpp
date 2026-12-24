@@ -842,12 +842,20 @@ ARMGT_SERVICE(sceSystemServiceReceiveEvent) {
     call.status(int32_t(0x80A10005));  // ORBIS_SYSTEM_SERVICE_ERROR_NO_EVENT
     return true;
 }
+// The PS4's system language, from 0 (Japanese) to 29 (Indonesian). GT7 reads it at every start.
+int32_t system_language() {
+    const char* v = std::getenv("ARMGT_LANGUAGE");
+    if (!v || *v < '0' || *v > '9') return 1;  // English (US)
+    char* end = nullptr;
+    const long id = std::strtol(v, &end, 10);
+    return *end || id > 29 ? 1 : int32_t(id);
+}
 ARMGT_SERVICE(sceSystemServiceParamGetInt) {
     int32_t id = call.i32(0);
     auto* val = call.pointer<int32_t>(1);
     if (!val) { call.status(int32_t(0x80A10002)); return true; }
     switch (id) {
-    case 1: *val = 1; break;      // Lang: English US
+    case 1: *val = system_language(); break;
     case 2: *val = 1; break;      // DateFormat: DDMMYYYY
     case 3: *val = 1; break;      // TimeFormat: 24h
     case 4: *val = 60; break;     // TimeZone: UTC+1

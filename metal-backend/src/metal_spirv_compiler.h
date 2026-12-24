@@ -22,6 +22,11 @@ namespace armgt {
 // in per-sample MSAA fragment shaders, causing GCN waterfall loops to hang the GPU. Replacing it
 // with simd_min() selects an active lane's exact value without the driver/hardware bug.
 bool PatchMetalFragmentSubgroupBroadcastFirst(std::string& msl);
+// Fragment inputs fs_first_attrN read the first corner of a triangle for attribute N, which the shader
+// also blends (see adapt_shader_memory.cmake). They arrive in a flat copy of the attribute, this many
+// locations higher. Adds the copies to the vertex or domain shader that feeds the fragment shader.
+inline constexpr unsigned kFirstCornerLocation = 40;
+void AddFirstCornerOutputs(std::string& producer, std::string_view fragment);
 void NormalizeMetalFragmentSource(std::string& msl);
 
 class MetalSpirvCompiler {

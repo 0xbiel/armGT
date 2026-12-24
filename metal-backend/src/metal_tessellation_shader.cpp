@@ -870,6 +870,7 @@ std::optional<MetalGuestRasterMslPrograms> FindRecordedRasterStages(const MetalR
     }
     auto fragment = cache.Find(stages.fragment);
     if (!fragment) return std::nullopt;
+    AddFirstCornerOutputs(vertex->stage.shader.source, fragment->stage.shader.source);
     return MetalGuestRasterMslPrograms{std::move(vertex->stage), std::move(fragment->stage),
                                        fragment->fragment_color_outputs, fragment->fragment_dual_source};
 }
@@ -884,6 +885,7 @@ std::optional<MetalGuestRasterMslPrograms> PrepareMetalGuestRasterPrograms(
     auto fragment_cached = PrepareGuestFragmentStage(programs.fragment, error);
     if (!fragment_cached) return std::nullopt;
     result.fragment = std::move(fragment_cached->stage);
+    AddFirstCornerOutputs(result.vertex.shader.source, result.fragment->shader.source);
     result.fragment_color_outputs = fragment_cached->fragment_color_outputs;
     result.fragment_dual_source = fragment_cached->fragment_dual_source;
     return result;
@@ -1012,7 +1014,9 @@ std::optional<MetalTessellationMslPrograms> PrepareMetalTessellationProgramsUnca
     if (!domain_output) return std::nullopt;
     const auto fragment_input = ReadVaryings(*fragment, input, false, {}, error);
     if (!fragment_input) return std::nullopt;
-    const bool missing_fragment_input = std::ranges::any_of(*fragment_input, [&](const auto& varying) {
+    const bool missing_fragment_input = std::ranges::any_of(*fragment_input, [&](auto varying) {
+        // The flat copy of an attribute is added to the domain shader's source below.
+        if (varying.location >= kFirstCornerLocation) varying.location -= kFirstCornerLocation;
         return std::ranges::find(*domain_output, varying) == domain_output->end();
     });
     if (*vertex_output != *hull_input || *hull_output != *domain_input ||
@@ -1075,6 +1079,7 @@ std::optional<MetalTessellationMslPrograms> PrepareMetalTessellationProgramsUnca
     if (!msl_domain) return std::nullopt;
     auto msl_fragment = CompileStage(*fragment, error);
     if (!msl_fragment) return std::nullopt;
+    AddFirstCornerOutputs(msl_domain->shader.source, msl_fragment->shader.source);
 
     return MetalTessellationMslPrograms{
         std::move(*msl_vertex), std::move(*msl_hull), std::move(*msl_domain), std::move(*msl_fragment),

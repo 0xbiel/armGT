@@ -12,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -3526,6 +3527,124 @@ fragment uint4 fs_waterfall(VSOut in [[stage_in]],
     std::printf("CheckMultisampleSubgroupBroadcastFirst: PASS (4x MSAA full & helper-lane triangles)\n");
 }
 
+// A fragment attribute can be blended and also read at the triangle's first corner. The corner value
+// arrives in a flat copy, which must be exact in every pixel while the original stays smooth.
+void CheckFirstCornerInputs(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    const std::string header = "#include <metal_stdlib>\nusing namespace metal;\n";
+    std::string vertex = header + R"msl(
+struct main0_out
+{
+    float4 out_attr2 [[user(locn2)]];
+    float4 out_attr12 [[user(locn12)]];
+    float4 gl_Position [[position, invariant]];
+};
+
+vertex main0_out main0(uint vid [[vertex_id]])
+{
+    main0_out out = {};
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    float index[3] = { 7.0, 191.0, 40.0 };
+    out.gl_Position = float4(p[vid], 0.0, 1.0) * (1.0 + float(vid));
+    out.out_attr2 = float4(index[vid]);
+    out.out_attr12 = float4(1.0);
+    return out;
+}
+)msl";
+    std::string fragment = header + R"msl(
+template<typename T>
+inline T spvSubgroupBroadcastFirst(T value)
+{
+    return simd_broadcast_first(value);
+}
+
+struct main0_in
+{
+    float4 fs_in_attr5 [[user(locn2)]];
+    float4 fs_first_attr5 [[user(locn42), flat]];
+};
+
+fragment float4 main0(main0_in in [[stage_in]], float3 weights [[barycentric_coord]])
+{
+    uint _2 = uint(in.fs_first_attr5.x);
+    uint _8 = 0u;
+    for (uint step = 0u; step < 64u; ++step)
+    {
+        uint _3 = spvSubgroupBroadcastFirst(_2);
+        bool _4 = (_3 == _2);
+        if (_4)
+        {
+            _8 = _3;
+            break;
+        }
+    }
+    return float4(float(_8), in.fs_in_attr5.x, dot(weights, float3(7.0, 191.0, 40.0)), 1.0);
+}
+)msl";
+    armgt::NormalizeMetalFragmentSource(fragment);
+    ARMGT_CHECK(fragment.find("uint _3 = _2;") != std::string::npos);
+    const std::string relaxed = "#pragma METAL fp math_mode(relaxed)";
+    ARMGT_CHECK(fragment.find(relaxed) != std::string::npos);
+    const auto normalized = fragment;
+    armgt::NormalizeMetalFragmentSource(fragment);
+    ARMGT_CHECK(fragment == normalized);
+    // Of the shaders that already exist, only heavy full-screen filters change.
+    std::string filter = header + "struct main0_in\n{\n    float4 fs_in_attr0 [[user(locn0)]];\n};\n";
+    for (int i = 0; i < 9; ++i) filter += "a.sample(b, c);\n";
+    auto light = filter, surface = filter + "a.sample(b, c); in.fs_in_attr1;\n";
+    filter += "a.sample(b, c);\n";
+    for (auto* source : {&filter, &light, &surface}) armgt::NormalizeMetalFragmentSource(*source);
+    ARMGT_CHECK(filter.find(relaxed) != std::string::npos);
+    ARMGT_CHECK(light.find(relaxed) == std::string::npos && surface.find(relaxed) == std::string::npos);
+    const auto unchanged = vertex;
+    armgt::AddFirstCornerOutputs(vertex, "float4 fs_in_attr5 [[user(locn2)]];");
+    ARMGT_CHECK(vertex == unchanged);
+    armgt::AddFirstCornerOutputs(vertex, fragment);
+    ARMGT_CHECK(vertex.find("[[user(locn42), flat]];") != std::string::npos);
+    const auto once = vertex;
+    armgt::AddFirstCornerOutputs(vertex, fragment);
+    ARMGT_CHECK(vertex == once);
+
+    std::string error;
+    id<MTLFunction> vs = armgt::CompileMetalFunction(device, {vertex, "main0"}, "Vertex", error);
+    id<MTLFunction> fs = armgt::CompileMetalFunction(device, {fragment, "main0"}, "Fragment", error);
+    if (!error.empty()) std::fprintf(stderr, "%s\n", error.c_str());
+    ARMGT_CHECK(vs != nil && fs != nil);
+    constexpr unsigned size = 256;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                 width:size height:size mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = vs;
+    rpd.fragmentFunction = fs;
+    rpd.colorAttachments[0].pixelFormat = td.pixelFormat;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> rps = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (err) std::fprintf(stderr, "%s\n", err.localizedDescription.UTF8String);
+    ARMGT_CHECK(rps != nil);
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor new];
+    rp.colorAttachments[0].texture = tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:rps];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    ARMGT_CHECK(cb.status == MTLCommandBufferStatusCompleted);
+    std::vector<std::array<float, 4>> pixels(size * size);
+    [tex getBytes:pixels.data() bytesPerRow:size * 16 fromRegion:MTLRegionMake2D(0, 0, size, size) mipmapLevel:0];
+    for (const auto& pixel : pixels) {
+        ARMGT_CHECK(pixel[0] == 7.0f);
+        ARMGT_CHECK(std::abs(pixel[1] - pixel[2]) < 1e-2f);
+    }
+    ARMGT_CHECK(pixels.front()[1] != pixels.back()[1]);
+    std::puts("CheckFirstCornerInputs: PASS");
+}
+
 void CheckSparseThinPrtMinLodUpload(id<MTLDevice> device) {
     using namespace armgt;
     // 1024x1024 BC7 ThinPrt (11 mips). Map ONLY mip 2 (256x256, 64 KiB) and the mip tail,
@@ -3869,6 +3988,7 @@ void main() { storage_out.data[0] = 1u; output_color = vec4(0.0); }
         RunUniformDraw(device, queue, *bound_pipeline);
         RunFastClearCmask();
         CheckMultisampleSubgroupBroadcastFirst(device, queue);
+        CheckFirstCornerInputs(device, queue);
         CheckSparseThinPrtMinLodUpload(device);
         CheckMixedArrayComputeAndChunkedBlit(device, queue);
         RunCpuHtileDepth(vertex, fragment, depth_reader, comparison_reader);

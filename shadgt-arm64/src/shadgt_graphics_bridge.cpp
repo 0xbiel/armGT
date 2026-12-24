@@ -5,6 +5,7 @@
 #include "common/recoverable.h"
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
@@ -16,6 +17,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <xxhash.h>
@@ -327,6 +329,29 @@ bool ConfigureGcnHullRuntime(Shader::RuntimeInfo& runtime, const AmdGpu::ShaderP
             hull.tess_type == AmdGpu::TessellationType::Quad);
 }
 
+u32 FragmentFirstCornerParams(std::span<const u32> code) {
+    struct Reads {
+        u32 blended = 0, corners = 0;
+        u32 Params() const { return blended & corners; }
+        void Add(u32 op, u32 attribute) { (op == 2 ? corners : blended) |= 1u << (attribute & 31u); }
+    };
+    // Almost every shader fails this quick look at words that resemble VINTRP instructions.
+    Reads quick;
+    for (const auto word : code) {
+        if (word >> 26 == 0x32u) quick.Add((word >> 16) & 3u, (word >> 10) & 63u);
+    }
+    if (!quick.Params()) return 0;
+    Reads reads;
+    Shader::Gcn::GcnCodeSlice slice(code.data(), code.data() + code.size());
+    Shader::Gcn::GcnDecodeContext decoder;
+    while (!slice.atEnd()) {
+        const auto inst = decoder.decodeInstruction(slice);
+        if (inst.opcode == Shader::Gcn::Opcode::V_INTERP_P2_F32) reads.Add(1, inst.control.vintrp.attr);
+        if (inst.opcode == Shader::Gcn::Opcode::V_INTERP_MOV_F32) reads.Add(2, inst.control.vintrp.attr);
+    }
+    return reads.Params();
+}
+
 std::vector<u32> EmitNativeGcnStage(Shader::Info& info, Shader::RuntimeInfo& runtime,
                                     std::span<const u32> code, std::string& error,
                                     bool bind_guest_buffers,
@@ -349,6 +374,7 @@ std::vector<u32> EmitNativeGcnStage(Shader::Info& info, Shader::RuntimeInfo& run
     profile.emulate_buffer_robustness = bind_guest_buffers || runtime.hw_stage == Shader::HwStage::Compute ||
                                         runtime.hw_stage == Shader::HwStage::Local || geometry;
     profile.robust_vector_load_fast_path = profile.emulate_buffer_robustness;
+    if (runtime.hw_stage == Shader::HwStage::Fragment) info.first_corner_params = FragmentFirstCornerParams(code);
     Shader::Pools pools;
     auto program = Shader::TranslateProgram(code, pools, info, runtime, profile);
     if (info.translation_failed) {

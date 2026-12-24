@@ -13,6 +13,9 @@ set(_shader_decode "shader_recompiler/frontend/decode.h")
 set(_copy_shader "shader_recompiler/frontend/copy_shader.cpp")
 set(_fetch_shader "shader_recompiler/frontend/fetch_shader.cpp")
 set(_shader_translate "shader_recompiler/frontend/translate/translate.cpp")
+set(_interpolation "shader_recompiler/frontend/translate/vector_interpolation.cpp")
+set(_attribute_emit "shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp")
+set(_emit_context "shader_recompiler/backend/spirv/spirv_emit_context.cpp")
 set(_ring_access "shader_recompiler/ir/passes/ring_access_elimination.cpp")
 set(_resource_header "shader_recompiler/resource.h")
 set(_resource_patching "shader_recompiler/ir/passes/resource_patching_pass.cpp")
@@ -24,7 +27,7 @@ set(_shader_memory_sources
     "${_pull_header}" "${_pull_source}"
     "${_recompiler}" "${_read_capture}" "${_shader_info}" "${_shader_decode}" "${_copy_shader}"
     "${_fetch_shader}" "${_shader_translate}" "${_ring_access}" "${_resource_header}" "${_resource_patching}"
-    "${_shader_info_collection}" "${_spirv_emit}")
+    "${_shader_info_collection}" "${_spirv_emit}" "${_interpolation}" "${_attribute_emit}" "${_emit_context}")
 foreach(_source IN LISTS _shader_memory_sources)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHADGT}/src/${_source}")
     file(READ "${SHADGT}/src/${_source}" "_adapt_${_source}")
@@ -800,6 +803,59 @@ armgt_shader_memory_replace("_adapt_${_spirv_emit}" [=[
             ctx.AddCapability(spv::Capability::DemoteToHelperInvocation);
         }
 ]=] "${_spirv_emit}")
+
+# GT7 stores the number of a reflection cube at each corner of a triangle and reads the corners one
+# by one, while other components of the same attribute are blended. An input has one interpolation
+# mode, so the numbers were blended too and the pixels between two corners showed every cube in
+# between. Give such attributes a second, flat input 40 locations higher for the first corner; the
+# Metal source step adds the matching vertex output. Metal has no dependable way to read the other
+# two corners (vertex_value returns garbage on M3 with macOS 27), so their difference stays zero.
+armgt_shader_memory_replace("_adapt_${_shader_info}" [=[
+    std::array<Interpolation, IR::NumParams> fs_interpolation{};
+]=] [=[
+    std::array<Interpolation, IR::NumParams> fs_interpolation{};
+    u32 first_corner_params{}; // Attributes that are blended and also read at their corners.
+]=] "${_shader_info}")
+armgt_shader_memory_replace("_adapt_${_interpolation}" [=[
+    if (profile.supports_amd_shader_explicit_vertex_parameter ||
+        profile.supports_fragment_shader_barycentric) {
+]=] [=[
+    if (((info.first_corner_params >> attr_index) & 1u) && !attr.is_flat) {
+        if (src_select != 2) {
+            SetDst(inst.dst[0], ir.Imm32(0.0f));
+        } else if (attr.IsDefault()) {
+            SetDst(inst.dst[0], ir.Imm32(DefaultValTable[attr.default_value][inst.control.vintrp.chan]));
+        } else {
+            SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan, 1));
+        }
+        return;
+    }
+    if (profile.supports_amd_shader_explicit_vertex_parameter ||
+        profile.supports_fragment_shader_barycentric) {
+]=] "${_interpolation}")
+armgt_shader_memory_replace("_adapt_${_attribute_emit}" [=[
+        const Id value = [&] {
+            if (param.is_array) {
+]=] [=[
+        const Id value = [&] {
+            if (index == 1 && ctx.hw_stage == HwStage::Fragment &&
+                ((ctx.info.first_corner_params >> param_index) & 1u)) {
+                return ctx.OpLoad(param.component_type,
+                                  ctx.OpAccessChain(param.pointer_type, param.id_array[1], ctx.ConstU32(comp)));
+            }
+            if (param.is_array) {
+]=] "${_attribute_emit}")
+armgt_shader_memory_replace("_adapt_${_emit_context}" [=[
+                                               false, false, primary == Qualifier::PerVertex);
+]=] [=[
+                                               false, false, primary == Qualifier::PerVertex);
+            if ((info.first_corner_params >> i) & 1u) {
+                const Id first = Name(DefineInput(F32[4], input.param_index + 40),
+                                      fmt::format("fs_first_attr{}", i));
+                Decorate(first, spv::Decoration::Flat);
+                input_params[i].id_array[1] = first;
+            }
+]=] "${_emit_context}")
 
 foreach(_source IN LISTS _shader_memory_sources)
     file(CONFIGURE OUTPUT "${ARMGT_PATCHED_SHADER}/${_source}"

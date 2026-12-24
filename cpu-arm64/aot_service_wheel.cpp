@@ -127,6 +127,7 @@ struct Interface {
     int number = 0;
     int location = 0;
     bool numbered = true;  // Reports start with their ID.
+    size_t command_size = 16;  // Without an ID.
     Bytes descriptor;
     std::array<uint8_t, 512> buffer{};
     std::atomic<bool> gone{false};
@@ -165,7 +166,13 @@ struct Interface {
             if (!g_forces) make_still(id, out.data);
             const IOReturn status = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, id, out.data.data(),
                                                          CFIndex(out.data.size()));
-            if (status != kIOReturnSuccess) trace("output failed", id, out.data.data(), out.data.size(), status);
+            if (status != kIOReturnSuccess) {
+                static std::atomic<int> failures{0};
+                if (failures.fetch_add(1) < 5)
+                    std::fprintf(stderr, "[armgt-wheel] The wheel refused a command on interface %d: id=%#x size=%zu status=%#x\n",
+                                 number, id, out.data.size(), unsigned(status));
+                trace("output failed", id, out.data.data(), out.data.size(), status);
+            }
             if (out.done) out.done(status == kIOReturnSuccess);
             lock.lock();
         }
@@ -297,8 +304,10 @@ void on_attach(void*, IOReturn, void*, IOHIDDeviceRef device) {
     const int page = number(device, CFSTR(kIOHIDPrimaryUsagePageKey)), usage = number(device, CFSTR(kIOHIDPrimaryUsageKey));
     const bool controller = page == kHIDPage_GenericDesktop;
     interface->numbered = !controller || ps4_mode(product);
-    std::fprintf(stderr, "[armgt-wheel] %s interface %d: usage %#x/%#x, %zu-byte descriptor%s\n", name(product), interface->number,
-                 unsigned(page), unsigned(usage), interface->descriptor.size(), controller ? " (controller)" : "");
+    const int output_size = number(device, CFSTR(kIOHIDMaxOutputReportSizeKey));
+    interface->command_size = pc_command_size(product, output_size);
+    std::fprintf(stderr, "[armgt-wheel] %s interface %d: usage %#x/%#x, %zu-byte descriptor, %d-byte output%s\n", name(product), interface->number,
+                 unsigned(page), unsigned(usage), interface->descriptor.size(), output_size, controller ? " (controller)" : "");
     trace("descriptor", uint8_t(interface->number), interface->descriptor.data(), interface->descriptor.size(), 0);
 
     std::shared_ptr<Wheel> wheel;
@@ -840,7 +849,7 @@ int32_t output_report(uint8_t id, const uint8_t* data, size_t size) {
         // In PC mode the wheel takes the same commands without the PS4's report around them.
         if (id != 0x30) return 0;
         report.erase(report.begin());
-        report.resize(16);
+        report.resize(target->command_size);
     }
     return target->send(std::move(report), nullptr, 4) ? 0 : int32_t(0x80920105);  // send again
 }

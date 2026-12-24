@@ -13,8 +13,17 @@ namespace armgt {
 // A one-flip capture of the actual shader inputs and render targets. Optical samples
 // are a 32x18 grid of linear half4, in pixel order, including sample 0 for MSAA.
 class MetalPassProbe {
-    static constexpr unsigned width = 32, height = 18;
-    static constexpr unsigned sample_bytes = width * height * 8;
+    // ARMGT_PASS_PROBE_GRID=N samples N columns (a multiple of 16) instead of 32.
+    static unsigned GridWidth() {
+        static const unsigned n = [] {
+            const char* text = std::getenv("ARMGT_PASS_PROBE_GRID");
+            return text ? std::clamp(static_cast<unsigned>(std::atoi(text)) / 16u, 2u, 60u) * 16u : 32u;
+        }();
+        return n;
+    }
+    const unsigned width = GridWidth(), height = width * 9 / 16;
+    const unsigned sample_bytes = width * height * 8;
+    const NSUInteger limit = width > 32 ? 900u * 1024u * 1024u : 64u * 1024u * 1024u;
     std::filesystem::path root;
     std::shared_ptr<FILE> index;
     std::shared_ptr<FILE> payload;
@@ -26,7 +35,7 @@ class MetalPassProbe {
 
     void Image(id<MTLCommandBuffer> commands, id<MTLTexture> tex, unsigned slice, const char* role,
                unsigned slot, std::uint64_t guest) {
-        if (!tex || next_offset >= 64u * 1024u * 1024u) return;
+        if (!tex || next_offset >= limit) return;
         const bool depth = tex.pixelFormat == MTLPixelFormatDepth32Float || tex.pixelFormat == MTLPixelFormatDepth16Unorm;
         NSString* name = nil;
         switch (tex.textureType) {
@@ -64,15 +73,16 @@ class MetalPassProbe {
         [encoder endEncoding];
         auto file = payload;
         const auto offset = next_offset;
-        next_offset += sample_bytes;
+        const auto bytes = sample_bytes;
+        next_offset += bytes;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status == MTLCommandBufferStatusCompleted) pwrite(fileno(file.get()),out.contents,sample_bytes,offset);
+            if (done.status == MTLCommandBufferStatusCompleted) pwrite(fileno(file.get()),out.contents,bytes,offset);
         }];
     }
 
     void Buffer(id<MTLCommandBuffer> commands, const MetalTessellationBuffer& input, unsigned slot) {
         const auto len = std::min<NSUInteger>(input.length, 4096);
-        if (!len || next_offset + len > 64u * 1024u * 1024u) return;
+        if (!len || next_offset + len > limit) return;
         auto out = [commands.device newBufferWithLength:len options:MTLResourceStorageModeShared];
         auto copy = out ? [commands blitCommandEncoder] : nil;
         if (!copy) return;
@@ -102,9 +112,9 @@ public:
 using namespace metal;
 #define PROBE(NAME,TYPE,VALUE) \
 kernel void NAME(TYPE<float,access::read> img [[texture(0)]], device half4* result [[buffer(0)]], \
-constant uint& layer [[buffer(1)]], uint2 p [[thread_position_in_grid]]) { \
-uint2 uv=(2*p+1)*uint2(img.get_width(),img.get_height())/uint2(64,36); \
-result[p.y*32+p.x]=half4(VALUE); }
+constant uint& layer [[buffer(1)]], uint2 size [[threads_per_grid]], uint2 p [[thread_position_in_grid]]) { \
+uint2 uv=(2*p+1)*uint2(img.get_width(),img.get_height())/(2*size); \
+result[p.y*size.x+p.x]=half4(VALUE); }
 PROBE(col2,texture2d,img.read(uv))
 PROBE(colA,texture2d_array,img.read(uv,layer))
 PROBE(colM,texture2d_ms,img.read(uv,0))
@@ -123,10 +133,102 @@ PROBE(depM,depth2d_ms,img.read(uv,0))
         return p;
     }
 
+    // ARMGT_PASS_PROBE_PS=hash[,hash]: keep every texture those pixel shaders use, whole, once.
+    struct Kept { std::uint64_t hash; std::size_t slot; id<MTLTexture> texture; std::array<std::uint32_t, 8> words; };
+    std::vector<Kept> kept;
+    std::set<std::uint64_t> kept_hashes;
+    static bool Wants(std::uint64_t hash) {
+        static const std::vector<std::uint64_t> list = [] {
+            std::vector<std::uint64_t> out;
+            for (const char* p = std::getenv("ARMGT_PASS_PROBE_PS"); p && *p;) {
+                char* end = nullptr;
+                const auto v = std::strtoull(p, &end, 16);
+                if (end == p) break;
+                out.push_back(v);
+                p = *end ? end + 1 : end;
+            }
+            return out;
+        }();
+        return std::ranges::find(list, hash) != list.end();
+    }
+    void Keep(std::uint64_t hash, std::size_t slot, id<MTLTexture> texture, const std::array<std::uint32_t, 8>& words) {
+        if (texture && !kept_hashes.contains(hash)) kept.push_back({hash, slot, texture, words});
+    }
+    void KeepBuffer(std::uint64_t hash, std::size_t slot, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger length) {
+        if (kept_hashes.contains(hash)) return;
+        char name[96];
+        std::snprintf(name, sizeof(name), "buf_%llx_%zu", static_cast<unsigned long long>(hash), slot);
+        std::fprintf(index.get(), "keepbuf %s %lu\n", name, length);
+        if (auto* file = std::fopen((root / name).c_str(), "wb")) {
+            std::fwrite(static_cast<const std::byte*>(buffer.contents) + offset, 1,
+                        std::min<NSUInteger>(length, buffer.length - offset), file);
+            std::fclose(file);
+        }
+    }
+    void Note(std::size_t slot, id<MTLSamplerState> sampler) {
+        std::fprintf(index.get(), "sampler %zu %s\n", slot, sampler.debugDescription.UTF8String);
+    }
+    void Words(std::uint64_t hash, std::span<const std::uint32_t> flat, std::span<const std::uint32_t> user) {
+        std::fprintf(index.get(), "words %llx flat", static_cast<unsigned long long>(hash));
+        for (const auto w : flat) std::fprintf(index.get(), " %08x", w);
+        std::fprintf(index.get(), " user");
+        for (const auto w : user) std::fprintf(index.get(), " %08x", w);
+        std::fprintf(index.get(), "\n");
+    }
+    void WriteKept(id<MTLCommandBuffer> commands) {
+        for (const auto& k : kept) {
+            kept_hashes.insert(k.hash);
+            auto t = k.texture;
+            const auto f = t.pixelFormat;
+            unsigned block = 1, bytes = 4;
+            if (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB) {
+                block = 4;
+                bytes = f <= MTLPixelFormatBC1_RGBA_sRGB || f == MTLPixelFormatBC4_RUnorm || f == MTLPixelFormatBC4_RSnorm ? 8 : 16;
+            } else if (f < MTLPixelFormatR16Unorm) bytes = 1;
+            else if (f < MTLPixelFormatR32Uint) bytes = 2;
+            else if (f >= MTLPixelFormatRG32Uint && f <= MTLPixelFormatRGBA16Float) bytes = 8;
+            else if (f >= MTLPixelFormatRGBA32Uint && f <= MTLPixelFormatRGBA32Float) bytes = 16;
+            const bool depth16 = f == MTLPixelFormatDepth16Unorm;
+            if (depth16) bytes = 2;
+            const NSUInteger slices = t.textureType == MTLTextureTypeCube ? 6 :
+                t.textureType == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
+            char name[96];
+            std::snprintf(name, sizeof(name), "tex_%llx_%zu", static_cast<unsigned long long>(k.hash), k.slot);
+            std::fprintf(index.get(), "keep %s %lux%lux%lu slices=%lu mips=%lu fmt=%lu type=%lu block=%u bytes=%u words=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                name, t.width, t.height, t.depth, slices, t.mipmapLevelCount, f, t.textureType, block, bytes, k.words[0], k.words[1],
+                k.words[2], k.words[3], k.words[4], k.words[5], k.words[6], k.words[7]);
+            if (t.sampleCount > 1) continue;
+            for (NSUInteger level = 0; level < t.mipmapLevelCount; ++level) {
+                const auto at = [level](NSUInteger v) { return std::max<NSUInteger>(v >> level, 1); };
+                const NSUInteger w = at(t.width), h = at(t.height), d = at(t.depth);
+                const NSUInteger row = (w + block - 1) / block * bytes, size = row * ((h + block - 1) / block);
+                if (size * slices * d > 256u * 1024u * 1024u) continue;
+                auto out = [commands.device newBufferWithLength:size * slices * d options:MTLResourceStorageModeShared];
+                auto copy = [commands blitCommandEncoder];
+                for (NSUInteger s = 0; s < slices; ++s) {
+                    [copy copyFromTexture:t sourceSlice:s sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(w, h, d) toBuffer:out destinationOffset:s * size * d
+                        destinationBytesPerRow:row destinationBytesPerImage:size];
+                }
+                [copy endEncoding];
+                const auto suffix = level ? ".mip" + std::to_string(level) : std::string(".bin");
+                const auto path = (root / (std::string(name) + suffix)).string();
+                [commands addCompletedHandler:^(id<MTLCommandBuffer>) {
+                    if (auto* file = std::fopen(path.c_str(), "wb")) {
+                        std::fwrite(out.contents, 1, out.length, file);
+                        std::fclose(file);
+                    }
+                }];
+            }
+        }
+        kept.clear();
+    }
+
     void Record(id<MTLCommandBuffer> commands, const MetalGuestDraw& draw, const MetalRasterTarget& target,
                 const MetalVerifiedShaderStage* ps, std::span<const MetalTessellationResource> resources,
                 const char* kind = "raster", const MetalVerifiedShaderStage* vs_stage = nullptr) {
         if (++pass > 4096) return;
+        WriteKept(commands);
         const auto& state = draw.state;
         const auto vs = state.Program(MetalGuestGraphicsStage::Vs).Address();
         const auto ps_addr = state.Program(MetalGuestGraphicsStage::Ps).Address();

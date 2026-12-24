@@ -2,6 +2,7 @@
 #include "core/libraries/pad/pad.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 
 namespace armgt {
@@ -17,7 +18,12 @@ std::uint32_t PadButton(Ryty::InputControl::LiveButton button) {
     case Live::Cross: return static_cast<std::uint32_t>(Orbis::Cross);
     case Live::Circle: return static_cast<std::uint32_t>(Orbis::Circle);
     case Live::Options: return static_cast<std::uint32_t>(Orbis::Options);
-    case Live::L1: return static_cast<std::uint32_t>(Orbis::L1);
+    // Test scripts have no Triangle action: this lets them reverse the car.
+    case Live::L1:
+        if (static const bool triangle = std::getenv("ARMGT_LIVE_L1_IS_TRIANGLE") != nullptr; triangle) {
+            return static_cast<std::uint32_t>(Orbis::Triangle);
+        }
+        return static_cast<std::uint32_t>(Orbis::L1);
     case Live::R1: return static_cast<std::uint32_t>(Orbis::R1);
     case Live::L2: return static_cast<std::uint32_t>(Orbis::L2);
     case Live::R2: return static_cast<std::uint32_t>(Orbis::R2);

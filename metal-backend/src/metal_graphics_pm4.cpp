@@ -121,6 +121,7 @@ constexpr std::uint32_t kIndirectVmidMask = 0xffu << 24;
 constexpr unsigned kMaxIndirectDepth = 4;
 constexpr unsigned kMaxOpsIndirectDepth = 32;
 constexpr std::size_t kMaxIndirectHops = 4096;
+constexpr unsigned kMaxNestedChains = 64;
 constexpr std::size_t kMaxWords = 4u << 20;
 constexpr std::size_t kMaxDraws = 1u << 16;
 
@@ -366,6 +367,7 @@ struct Submission {
     std::vector<std::uint32_t>& owned_chain;
     std::deque<std::vector<MetalGuestDraw>>* free_draws;
     std::size_t* free_draw_capacity;
+    unsigned nested_chains = 0;
 
     void EmitCommand(auto command) {
         if (batch_ops) batch_ops->emplace_back(std::move(command));
@@ -1003,8 +1005,8 @@ struct Submission {
                 read_indirect = true;
                 remaining_words -= child_count;
                 --remaining_hops;
-                // Tail-chain iteratively when at the end of the current buffer to avoid deep recursion.
-                if (is_chain && allow_ops && offset + count == words.size() && depth > 0) {
+                // Follow a chain at the end of a buffer in this loop. GT7 can chain hundreds, so recursion runs out of stack.
+                if (is_chain && allow_ops && offset + count == words.size()) {
                     chain_buf.resize(child_count);
                     if (!read_words || !read_words(child_address, chain_buf)) {
                         return error(Error::IndirectRead);
@@ -1012,6 +1014,8 @@ struct Submission {
                     words = chain_buf;
                     address = child_address;
                     offset = 0;
+                    flip = nullptr;  // Only the submitted buffer itself ends in a flip.
+                    read_indirect = false;
                     continue;
                 }
                 const unsigned next_depth = (is_chain && allow_ops) ? depth : depth + 1;
@@ -1023,9 +1027,16 @@ struct Submission {
                 if (!read_words || !read_words(child_address, child)) {
                     return error(Error::IndirectRead);
                 }
+                // Commands follow this chain, so it can't replace the buffer. Its depth doesn't grow, so count it here.
+                const bool nested_chain = is_chain && allow_ops;
+                if (nested_chain && nested_chains >= kMaxNestedChains) {
+                    return error(Error::Limit);
+                }
+                nested_chains += nested_chain;
                 if (const auto nested = Decode(child, child_address, next_depth)) {
                     return nested;
                 }
+                nested_chains -= nested_chain;
                 break;
             }
             default:
