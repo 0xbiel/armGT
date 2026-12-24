@@ -2347,12 +2347,9 @@ id<MTLSamplerState> MakeGuestSampler(id<MTLDevice> device, const MetalGuestSampl
     }
     // shadGT already applies unnormalized-coordinate semantics in the emitted shader.
     descriptor.normalizedCoordinates = YES;
-    if (@available(macOS 26.0, *)) {
-        descriptor.lodBias = lod_bias;
-    } else if (lod_bias != 0.0f) {
-        error = "Guest sampler LOD bias requires macOS 26 or later";
-        return nil;
-    }
+    // Older macOS has no sampler bias, so textures there can be slightly sharper or softer. That
+    // beats rejecting every frame that uses the sampler. Apple9 GPUs ignore the bias even on macOS 27.
+    if (@available(macOS 26.0, *)) descriptor.lodBias = std::clamp(lod_bias, -16.0f, 15.984375f);
     id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:descriptor];
     if (!state) error = "Could not create native guest sampler";
     return state;

@@ -206,6 +206,8 @@ int main() {
         ARMGT_CHECK(sample(make({2u << 29, 0x3c800000u, 0u, 0u})) == 1.0f);
         constexpr auto linear = (1u << 20) | (1u << 22) | (2u << 26);
         ARMGT_CHECK(sample(make({0u, 0xfff000u, linear, 0u})) == 0.4296875f);
+        // GT7 uses a bias of -1. Every macOS has to accept it, including those without sampler bias.
+        ARMGT_CHECK(sample(make({0u, 0xfff000u, linear | 0x3f00u, 0u})) > 0.0f && detail.empty());
         bool supports_reduction = false;
         if (@available(macOS 26.0, *)) supports_reduction = [device supportsFamily:MTLGPUFamilyApple10];
         for (const auto mode : {1u, 2u}) {

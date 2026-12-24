@@ -116,7 +116,7 @@ Updating the app can’t change the game code that was compiled into your stage.
 
 This needs Xcode command line tools and Homebrew FreeType, as runtime updates do, but no source checkout. Your old stage, saves and shaders stay as they are. Once the new stage works, you can delete the old one. **Cancel** removes the unfinished stage. If it fails, see `stage.log` in the data folder.
 
-With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.15` and `prepare-stage.sh` with a new folder as its second argument.
+With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.16` and `prepare-stage.sh` with a new folder as its second argument.
 
 **If XProtect blocks compilation**, stop and keep macOS security protections enabled. Do not run any partial output. Save the alert and the matching XProtect event from Console. In a bug report, include the macOS version and build, armGT revision, LLVM version, last build phase, timestamp and the name of the blocked process or file if shown. Redact personal paths and leave out game files. A clean scan from another tool cannot establish that the alert is a false positive.
 

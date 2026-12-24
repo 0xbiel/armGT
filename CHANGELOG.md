@@ -1,5 +1,9 @@
 # armGT releases
 
+## 0.3.16 · December 24, 2026
+
+- Fixed the picture freezing for good on the way into the menus or a race on macOS 14 and 15, while the sound kept playing. GT7 uses a texture setting that Metal only has from macOS 26, and shadGT refused every frame that used it. It now draws without that setting. Tested by imitating macOS 14 on a newer Mac, not on an older macOS. You don’t need to rebuild your stage.
+
 ## 0.3.15 · December 24, 2026
 
 - **Logitech wheels.** The G923 for PlayStation works as a wheel in GT7: steering, pedals, buttons and force feedback, tested on a real one. The G29 uses the same support but is untested, and so are the clutch and unplugging the wheel while you play. Needs **Update runtime on Play** and Xcode command line tools. The first launch prepares GT7’s own wheel driver from your game files, which takes a few seconds. You don’t need to rebuild your stage.
