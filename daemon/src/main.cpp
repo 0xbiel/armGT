@@ -736,7 +736,7 @@ int main(int argc, char** argv) {
         std::printf("[armgt-metal] Summary: cmdbufs=%llu presented=%llu compiles=%llu "
                     "decoded_draws=%llu tess_draws=%llu geometry_draws=%llu compute_dispatches=%llu scanouts=%llu "
                     "ace_batches=%llu ace_independent=%llu ace_barriers=%llu ace_failed=%llu "
-                    "compute_mips_merged=%llu compute_recovered=%llu rejected=%llu last_error=\"%s\"\n",
+                    "compute_mips_merged=%llu compute_recovered=%llu compute_skipped=%llu rejected=%llu last_error=\"%s\"\n",
                     static_cast<unsigned long long>(mt.command_buffers_submitted),
                     static_cast<unsigned long long>(mt.frames_presented),
                     static_cast<unsigned long long>(mt.spirv_to_msl_compiles),
@@ -751,6 +751,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(mt.ace_queues_failed),
                     static_cast<unsigned long long>(mt.compute_mips_merged),
                     static_cast<unsigned long long>(mt.compute_inputs_recovered),
+                    static_cast<unsigned long long>(mt.compute_dispatches_skipped),
                     static_cast<unsigned long long>(mt.graphics_submissions_rejected),
                     err.c_str());
         std::fflush(stdout);

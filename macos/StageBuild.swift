@@ -8,6 +8,7 @@ struct GameTools: Sendable {
 
     var rebuild: String { resources.appendingPathComponent("cpu/rebuild_stage.py").path }
     var onDemand: String { resources.appendingPathComponent("cpu/jit_one.py").path }
+    var moduleBuilder: String { resources.appendingPathComponent("cpu/prx_module.py").path }
     var font: String { resources.appendingPathComponent("fonts.o").path }
     var runtime: String { resources.appendingPathComponent("runtime.a").path }
 
@@ -19,6 +20,43 @@ struct GameTools: Sendable {
         return Session.readable(tools.rebuild) && Session.readable(tools.onDemand) && Session.readable(tools.runtime) && Session.readable(tools.font)
             && Session.executable(tools.compiler.path) ? tools : nil
     }()
+}
+
+/// Something the player has to install before armGT can build a stage.
+/// Checked in the app because the build script itself can’t start without Apple’s tools.
+enum MissingTool: String, CaseIterable, Sendable {
+    case commandLineTools, freeType
+
+    static let freeTypeLibrary = "/opt/homebrew/lib/libfreetype.dylib"
+    static let homebrew = "/opt/homebrew/bin/brew"
+
+    var name: String { self == .commandLineTools ? "Apple’s command line tools" : "FreeType" }
+    var command: String { self == .commandLineTools ? "xcode-select --install" : "brew install freetype" }
+
+    /// `developer` is the folder xcode-select reports, or nil when there is none.
+    static func find(developer: String?, freeType: String = freeTypeLibrary) -> [MissingTool] {
+        let compilers = ["/usr/bin/clang++", "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++"]
+        let hasTools = developer.map { folder in compilers.contains { Session.executable(folder + $0) } } ?? false
+        return (hasTools ? [] : [.commandLineTools]) + (Session.readable(freeType) ? [] : [.freeType])
+    }
+
+    /// Asks xcode-select rather than xcrun or clang, which can open Apple’s installer by themselves.
+    static func find() -> [MissingTool] {
+        let proc = Process(), pipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        proc.arguments = ["-p"]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return find(developer: nil) }
+        let path = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        proc.waitUntilExit()
+        return find(developer: proc.terminationStatus == 0 ? path.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+    }
+
+    static func message(_ missing: [MissingTool]) -> String {
+        "The stage can’t be built yet. Install \(missing.map(\.name).joined(separator: " and ")) first. The commands are under Game files."
+    }
 }
 
 /// Building a stage: the first one, or a new one beside the current one.

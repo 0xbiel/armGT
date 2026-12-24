@@ -140,7 +140,7 @@ class Image:
         nid, lib, module = self.string(name).split("#")
         return nid, self.libs[lib], self.modules[module][0]
 
-    def relocate(self, exports, imports):
+    def relocate(self, exports, imports, first_import=0x700000000000):
         targets = {}
         for table in self.relocations:
             for location, info, addend in RELOC.iter_unpack(table):
@@ -161,7 +161,7 @@ class Image:
                             else:
                                 # Distinct unmapped addresses keep missing code and data imports observable.
                                 targets[sym] = imports.setdefault(
-                                    key, 0x700000000000 + len(imports) * PAGE
+                                    key, first_import + len(imports) * PAGE
                                 )
                     value = targets[sym] + (addend if kind == 1 else 0)
                 else:

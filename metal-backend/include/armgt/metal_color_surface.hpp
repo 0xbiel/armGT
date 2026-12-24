@@ -111,8 +111,18 @@ struct MetalColorSurface {
     }
     [[nodiscard]] std::optional<std::size_t> GuestSliceBytes() const;
     [[nodiscard]] std::optional<std::size_t> GuestBackingBytes() const;
+    // Where a 2D-tiled, single-slice surface keeps its pixels: each row of macro tiles starts `stride` bytes after
+    // the last and uses its first `bytes`. The rest of the backing is padding.
+    struct UsedTiles {
+        std::size_t stride, bytes, rows;
+        bool operator==(const UsedTiles&) const = default;
+    };
+    [[nodiscard]] std::optional<UsedTiles> UsedMacroTiles() const;
     [[nodiscard]] std::optional<std::size_t> LinearReadBytes() const;
     [[nodiscard]] std::optional<std::size_t> DisplayTiledReadBytes() const;
+    // A display buffer whose rows are longer than its visible width needs: GT7's PS4 Pro graphics render to a
+    // 3840x2160 image and show its top left part.
+    bool ShowsPartOfStorage() const { return tiling == MetalColorTiling::DisplayTiled && pitch >= width + 128; }
     [[nodiscard]] bool AliasesVideoOut(const MetalColorSurface& video) const;
 };
 

@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 src="$tmp/armGT-launcher-source"
 mkdir -p "$src/macos" "$src/scripts"
 cp LICENSE NOTICE.md "$src/"
-cp macos/{Launcher.swift,LANPage.swift,Session.swift,StageBuild.swift,ShaderCache.swift,PackageImport.swift,LANRelay.swift,Tracks.swift,Icon.swift,SessionTests.swift,Info.plist,build.sh,package.sh,release.sh,dmg.py} "$src/macos/"
+cp macos/{Launcher.swift,LANPage.swift,Session.swift,StageBuild.swift,KeyMap.swift,Controls.swift,ShaderCache.swift,PackageImport.swift,LANRelay.swift,Tracks.swift,Icon.swift,SessionTests.swift,Info.plist,build.sh,package.sh,release.sh,dmg.py} "$src/macos/"
 cp scripts/{armgt_memory,armgt_renderer_app,armgt_runtime_update,armgt_server,launch_gt7_armgt}.py "$src/scripts/"
 cat > "$src/README.md" <<'GUIDE'
 # armGT launcher source

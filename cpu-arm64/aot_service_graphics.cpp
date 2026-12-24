@@ -1021,6 +1021,10 @@ VideoOutDriver::VideoOutDriver(u32 width, u32 height) {
         main_port_ = new VideoOutPort();
         port_in_shared_scratch_ = false;
     }
+    if (armgt::aot::ps4_pro()) {
+        width = armgt::aot::ps4_pro() == 1 ? 3840 : 1920;
+        height = armgt::aot::ps4_pro() == 1 ? 2160 : 1080;
+    }
     main_port_->resolution.full_width = width;
     main_port_->resolution.full_height = height;
     main_port_->resolution.pane_width = width;

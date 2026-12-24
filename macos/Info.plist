@@ -6,8 +6,8 @@
     <key>CFBundleExecutable</key><string>armGT</string>
     <key>CFBundleIconFile</key><string>armGT</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.3.14</string>
-    <key>CFBundleVersion</key><string>19</string>
+    <key>CFBundleShortVersionString</key><string>0.3.15</string>
+    <key>CFBundleVersion</key><string>29</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSLocalNetworkUsageDescription</key><string>armGT connects LAN Battle games on your home network or VPN.</string>
     <key>NSBonjourServices</key><array><string>_armgt-lan._tcp</string></array>

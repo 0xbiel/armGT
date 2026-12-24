@@ -1,5 +1,7 @@
 // Native arm64 AOT runtime shared library (libarmgt_runtime.dylib).
 #include "aot_runtime_api.hpp"
+#include "aot_prx_module.hpp"
+#include "aot_wheel.hpp"
 #include "aot_direct_output.hpp"
 #include "aot_target_index.hpp"
 #include "aot_biquad.hpp"
@@ -190,6 +192,8 @@ static_assert(sizeof(BatchEntry) == 32);
 
 namespace armgt::aot { void (*ActiveTarget(Address pc))(ThreadState*); }
 
+namespace armgt::aot { const PrxModule* active_optional_module(); }
+
 struct Runtime {
     const AotImageDesc& image;
     armgt::aot::TargetIndex<Target> targets;
@@ -244,7 +248,7 @@ struct Runtime {
           imports_span(desc.imports, desc.import_count),
           tls_span(desc.tls_templates, desc.tls_template_count),
           coverage(images_span),
-          memory(desc.direct_memory_size),
+          memory(desc.direct_memory_size + armgt::aot::ps4_pro_memory()),
           threads(tls_span, [this](AotThread& t, Address start, Address arg) {
               auto& state = t.cpu;
               state.pc = start;
@@ -489,7 +493,7 @@ struct Runtime {
                                                             reinterpret_cast<Address*>(r[R9])));
             break;
         case KernelFunction::AllocateMainDirect:
-            r[AX] = status(armgt::aot::allocate_guest_direct(memory, 0, image.direct_memory_size, r[DI], r[SI],
+            r[AX] = status(armgt::aot::allocate_guest_direct(memory, 0, image.direct_memory_size + armgt::aot::ps4_pro_memory(), r[DI], r[SI],
                                                             r[DX], reinterpret_cast<Address*>(r[CX])));
             break;
         case KernelFunction::ReserveVirtual: {
@@ -633,7 +637,7 @@ struct Runtime {
             }
             break;
         case KernelFunction::GetDirectMemorySize:
-            state.gpr[AX] = image.direct_memory_size;
+            state.gpr[AX] = image.direct_memory_size + armgt::aot::ps4_pro_memory();
             break;
         case KernelFunction::SysmoduleIsLoaded:
             if (!(r[DI] & 0xffff)) {
@@ -657,7 +661,7 @@ struct Runtime {
             r[AX] = system_modules.unload(r[DI] & 0xffff);
             break;
         case KernelFunction::IsNeoMode:
-            state.gpr[AX] = 0;
+            state.gpr[AX] = 0;  // See ps4_pro(): only the graphics setup hears that this is a Pro.
             break;
         case KernelFunction::GetProcessParameter:
             state.gpr[AX] = images_span[0].parameter;
@@ -809,6 +813,158 @@ struct Runtime {
         return nullptr;
     }
 
+    // A module that prx_module.py compiled. It is loaded once and never removed.
+    std::atomic<const PrxModule*> optional_module{nullptr};
+
+    const Import* optional_import(Address pc) const {
+        const auto* module = optional_module.load(std::memory_order_acquire);
+        if (!module || pc < module->imports[0].pc) return nullptr;
+        const auto index = (pc - module->imports[0].pc) / 0x4000;
+        return index < module->import_count && module->imports[index].pc == pc ? &module->imports[index] : nullptr;
+    }
+
+    // ARMGT_WHEEL_TRACE: log each driver call's result when it changes, and call counts every five seconds.
+    static bool TraceModuleCall(armgt::aot::ServiceCall& call, const PrxModule& module, size_t index) {
+        double number;
+        std::memcpy(&number, &call.cpu.xmm[0], sizeof(number));
+        const uint64_t a = call.arg(0), b = call.arg(1), c = call.arg(2);
+        uint64_t result = 0;
+        if (!armgt::aot::run_guest_callback(module.exports[index].pc, a, b, c, result)) return false;
+        call.result(result);
+        if (module.exports[index].pc - module.base == 0x3e130 && b && uint32_t(result) == 0) {
+            // logiWheelRead: buttons, and the wheel's extra buttons (+, -, dial).
+            static std::atomic<uint64_t> last{0};
+            uint32_t buttons, extra;
+            std::memcpy(&buttons, reinterpret_cast<const void*>(b + 0x13), 4);
+            std::memcpy(&extra, reinterpret_cast<const void*>(b + 0x1b), 4);
+            const uint64_t now = uint64_t(extra) << 32 | buttons;
+            if (last.exchange(now) != now) std::fprintf(stderr, "[armgt-wheel] buttons %#x extra %#x\n", buttons, extra);
+        }
+        struct Seen { uint64_t calls = 0; uint32_t result = ~0u; double number = 0; };
+        static std::mutex mutex;
+        static std::vector<Seen> seen(module.export_count);
+        static auto since = std::chrono::steady_clock::now();
+        std::lock_guard lock(mutex);
+        auto& s = seen[index];
+        const auto offset = (unsigned long long)(module.exports[index].pc - module.base);
+        if (s.result != uint32_t(result))
+            std::fprintf(stderr, "[armgt-wheel] driver+%#llx(%#llx, %#llx, %#llx; %g) = %#x\n", offset, (unsigned long long)a,
+                         (unsigned long long)b, (unsigned long long)c, number, unsigned(result));
+        s.result = uint32_t(result);
+        s.number = number;
+        ++s.calls;
+        if (const auto now = std::chrono::steady_clock::now(); now - since >= std::chrono::seconds(5)) {
+            since = now;
+            std::string line;
+            char text[96];
+            for (size_t i = 0; i < seen.size(); ++i) {
+                if (!seen[i].calls) continue;
+                std::snprintf(text, sizeof(text), " %llx:%llu(%.3g)", (unsigned long long)(module.exports[i].pc - module.base),
+                              (unsigned long long)seen[i].calls, seen[i].number);
+                line += text;
+                seen[i].calls = 0;
+            }
+            std::fprintf(stderr, "[armgt-wheel] driver calls:%s\n", line.c_str());
+        }
+        return true;
+    }
+
+    // The game's import of a module function continues in the module's own code.
+    static bool EnterOptionalModule(armgt::aot::ServiceCall& call) {
+        const auto* module = armgt::aot::active_optional_module();
+        const char* nid = std::strchr(call.name, '\'');
+        if (!module || !nid) return false;
+        ++nid;
+        const size_t length = std::strcspn(nid, "'");
+        for (size_t i = 0; i < module->export_count; ++i) {
+            const auto& e = module->exports[i];
+            if (std::strlen(e.nid) == length && std::memcmp(e.nid, nid, length) == 0) {
+                static const bool tracing = [] { const char* v = std::getenv("ARMGT_WHEEL_TRACE"); return v && *v && *v != '0'; }();
+                if (tracing) return TraceModuleCall(call, *module, i);
+                call.cpu.pc = e.pc;
+                call.control_transferred = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::filesystem::path build_optional_module(const std::string& name, bool build) {
+        const char* elf = std::getenv("ARMGT_ELF_DIR");
+        const char* app0 = std::getenv("ARMGT_APP0");
+        const auto elf_dir = elf && *elf ? std::filesystem::path(elf) : app0 && *app0 ? std::filesystem::path(app0) / "elf" : "";
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(elf_dir / name, ec);
+        if (ec) return {};
+        const auto cache = writable_jit_cache_dir();
+        const auto library = cache / (name + "-" + std::to_string(size) + "-v" + std::to_string(PrxModule::current) + ".armgt-module");
+        if (std::filesystem::is_regular_file(library, ec)) return library;
+        const auto setting = [](const char* name) -> std::string { const char* v = std::getenv(name); return v ? v : ""; };
+        std::string python = setting("ARMGT_MODULE_PYTHON"), script = setting("ARMGT_MODULE_SCRIPT");
+        std::string compiler = setting("ARMGT_MODULE_COMPILER");
+        if (script.empty() && !setting("ARMGT_JIT_SCRIPT").empty()) {
+            python = setting("ARMGT_JIT_PYTHON");
+            script = std::filesystem::path(setting("ARMGT_JIT_SCRIPT")).parent_path() / "prx_module.py";
+            compiler = setting("ARMGT_RECOMPILER");
+        }
+        if (!build || python.empty() || script.empty() || compiler.empty()) return {};
+        std::filesystem::create_directories(cache, ec);
+        std::fprintf(stderr, "[armgt-wheel] Preparing the game's own wheel driver\n");
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            // Keep the signed app unchanged: Python must not write its bytecode there.
+            ::execl(python.c_str(), python.c_str(), "-B", script.c_str(), elf_dir.c_str(), name.c_str(), library.c_str(),
+                    "--compiler", compiler.c_str(), nullptr);
+            ::_exit(127);
+        }
+        int status = 0;
+        while (pid > 0 && ::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+            std::fprintf(stderr, "[armgt-wheel] The wheel driver could not be prepared\n");
+            return {};
+        }
+        return library;
+    }
+
+    int32_t load_module(const std::filesystem::path& library) {
+        void* handle = ::dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
+        const auto* module = handle ? static_cast<const PrxModule*>(::dlsym(handle, "armgt_prx_module")) : nullptr;
+        if (!module || module->version != PrxModule::current) {
+            std::fprintf(stderr, "[armgt-wheel] Cannot load %s: %s\n", library.c_str(), module ? "wrong version" : ::dlerror());
+            return 0;
+        }
+        for (const auto& im : images_span) {
+            if (module->base < im.end && im.base < module->end) {
+                std::fprintf(stderr, "[armgt-wheel] The wheel driver doesn't fit this stage\n");
+                return 0;
+            }
+        }
+        for (size_t i = 0; i < module->segment_count; ++i) {
+            const auto& segment = module->segments[i];
+            mach_vm_address_t address = segment.start;
+            if (mach_vm_allocate(mach_task_self(), &address, (segment.size + 0x3fff) & ~size_t(0x3fff), VM_FLAGS_FIXED) != KERN_SUCCESS) {
+                std::fprintf(stderr, "[armgt-wheel] Cannot place the wheel driver at %#llx\n", (unsigned long long)segment.start);
+                return 0;
+            }
+            std::memcpy(reinterpret_cast<void*>(segment.start), segment.data, segment.size);
+            ::mprotect(reinterpret_cast<void*>(segment.start), segment.size, segment.protection);
+        }
+        {
+            std::lock_guard lock(jit_mutex);
+            for (size_t i = 0; i < module->target_count; ++i) jit_targets.emplace(module->targets[i].pc, module->targets[i].function);
+            jit_target_count.fetch_add(module->target_count, std::memory_order_release);
+        }
+        optional_module.store(module, std::memory_order_release);
+        for (size_t i = 0; i < module->export_count; ++i) armgt::aot::register_nid_service(module->exports[i].nid, EnterOptionalModule);
+        uint64_t result = 0;
+        if (module->start && (!armgt::aot::run_guest_callback(module->start, 0, 0, 0, result) || int32_t(result) < 0)) {
+            std::fprintf(stderr, "[armgt-wheel] The wheel driver did not start: %#x\n", unsigned(result));
+            return 0;
+        }
+        std::fprintf(stderr, "[armgt-wheel] Loaded %s (%zu entry points)\n", module->name, module->target_count);
+        return 0x40;
+    }
+
     TargetFn lookup_fast_target(Address pc) const {
         return targets.lookup(pc);
     }
@@ -889,6 +1045,12 @@ struct Runtime {
                 std::fprintf(stderr, "Missing macOS implementation of %s\n", imp_it->second->name);
                 return false;
             }
+            if (const auto* late = optional_import(pc)) {
+                import_slot = {pc, late};
+                if (Call(*late, thread)) continue;
+                std::fprintf(stderr, "Missing macOS implementation of %s\n", late->name);
+                return false;
+            }
             if (jit_target_count.load(std::memory_order_acquire) > 0) {
                 TargetFn jit_fn = nullptr;
                 {
@@ -927,6 +1089,28 @@ namespace armgt::aot {
 namespace {
 Runtime* g_active_runtime = nullptr;
 }  // namespace
+
+const PrxModule* active_optional_module() {
+    return g_active_runtime ? g_active_runtime->optional_module.load(std::memory_order_acquire) : nullptr;
+}
+
+static std::atomic<bool> g_optional_module_running{false};
+bool optional_module_loaded() { return g_optional_module_running.load(std::memory_order_relaxed); }
+
+int32_t load_optional_module(const char* guest_path) {
+    constexpr std::string_view driver = "/app0/logiWheel.prx";
+    if (!g_active_runtime || guest_path != driver) return 0;
+    static std::once_flag once;
+    static int32_t id = 0;
+    std::call_once(once, [] {
+        // Prepare the driver when a wheel is there. Once prepared, a wheel can also be connected later.
+        const bool connected = wheel::wait_connected(1000);
+        const auto library = g_active_runtime->build_optional_module("logiWheel.prx", connected);
+        if (!library.empty()) id = g_active_runtime->load_module(library);
+        g_optional_module_running = id > 0;
+    });
+    return id;
+}
 
 void (*ActiveTarget(Address pc))(ThreadState*) {
     return g_active_runtime->lookup_fast_target(pc);
@@ -1335,6 +1519,77 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                 if (!race::readLan(*s, base)) option(s);
             });
         }
+    }
+    // GT7 1.71 asks about 90 times whether this is a PS4 Pro. One answer selects its Pro graphics profile and
+    // resolution. The others select the Pro's 16-pipe memory layouts and commands, which the renderer
+    // doesn't have and which a Pro doesn't require. The answer to the first arrives here.
+    if (armgt::aot::ps4_pro()) {
+        // Each hook sits after a call. Match that call and the code after it, so another game version stays unchanged.
+        const auto hookable = [&](Address offset, const std::array<unsigned char, 12>& code) {
+            const auto pc = desc->executable_base + offset;
+            const auto* text = reinterpret_cast<const unsigned char*>(pc - 5);
+            return runtime.lookup_fast_target(pc) && armgt::aot::accessible(text, code.size(), VM_PROT_READ) &&
+                   std::equal(code.begin(), code.end(), text);
+        };
+        const bool available = hookable(0x1797413, {0xe8, 0x6d, 0xfb, 0x2f, 0xff, 0x83, 0xf8, 0x01, 0xbb, 0x80, 0x07, 0x00});
+        if (available) {
+            static Runtime::TargetFn chosen = nullptr;
+            chosen = runtime.override_fast_target(desc->executable_base + 0x1797413, [](ThreadState* s) {
+                s->gpr[AX] = 1;
+                chosen(s);
+            });
+        }
+        // On a 4K TV the Pro renders half the pixels and rebuilds the rest (checkerboard). The 1080p TV profile
+        // renders every pixel, at the size stored here, into the same 3840x2160 images.
+        static const uint32_t lines = [] { const char* v = std::getenv("ARMGT_PS4_PRO_LINES"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        const bool larger = available && armgt::aot::ps4_pro() == 2 && lines > 1080 && lines <= 2160;
+        const bool resizable = larger &&
+            hookable(0x179748f, {0xe8, 0xf1, 0xfa, 0x2f, 0xff, 0x4c, 0x8d, 0xb5, 0x6c, 0xff, 0xff, 0xff}) &&
+            hookable(0x27baa2b, {0xe8, 0x85, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x05, 0xe6, 0x18, 0xc5, 0x03}) &&
+            hookable(0x27bad86, {0xe8, 0x5a, 0x25, 0x00, 0x00, 0x84, 0xc0, 0x75, 0x17, 0x8b, 0x45, 0xd4});
+        if (resizable) {
+            static Runtime::TargetFn sized = nullptr, laid_out = nullptr;
+            static const Address size = desc->executable_base + 0x594f610;
+            sized = runtime.override_fast_target(desc->executable_base + 0x179748f, [](ThreadState* s) {
+                const uint32_t value[] = {(lines * 16 / 9 + 7) & ~7u, lines};
+                std::memcpy(reinterpret_cast<void*>(size), value, sizeof(value));
+                sized(s);
+            });
+            // The 443 MiB for these images hold the 4K profile's half-width ones. The full ones need 48 MiB more.
+            static Runtime::TargetFn pooled = nullptr;
+            static const Address pool = desc->executable_base + 0x640c318;
+            pooled = runtime.override_fast_target(desc->executable_base + 0x27baa2b, [](ThreadState* s) {
+                *reinterpret_cast<uint64_t*>(*reinterpret_cast<const Address*>(pool) + 0x210) += uint64_t(96) << 20;
+                pooled(s);
+            });
+            // The scene's images are 1920x1080 in this profile. Give them the size that is drawn. GT7 has just
+            // compared the new layout (on its stack) with the current one (R14); AL says whether they match.
+            laid_out = runtime.override_fast_target(desc->executable_base + 0x27bad86, [](ThreadState* s) {
+                auto* layout = reinterpret_cast<uint32_t*>(s->gpr[5] - 0x4c);
+                if (layout[0] == 1920 && layout[1] == 1080 && layout[7] > 1920) {
+                    layout[0] = layout[7];
+                    layout[1] = layout[8];
+                    s->gpr[AX] = std::memcmp(layout, reinterpret_cast<const void*>(s->gpr[14]), 36) == 0;
+                }
+                laid_out(s);
+            });
+        }
+        if (available) {
+            // GT7 doesn't check whether a scene image got its memory, and then draws over other data. Report it.
+            static constexpr Address created[] = {
+                0x27bb3c0, 0x27bb4ec, 0x27bb617, 0x27bb750, 0x27bb9c2, 0x27bbb87, 0x27bbd33, 0x27bbddb,
+                0x27bbfcc, 0x27bc08b, 0x27bc4b9, 0x27bc693, 0x27bc84c, 0x27bc9f0, 0x27bcb22};
+            static Runtime::TargetFn after[std::size(created)];
+            [&]<size_t... I>(std::index_sequence<I...>) {
+                ((after[I] = runtime.override_fast_target(desc->executable_base + created[I], [](ThreadState* s) {
+                    if (!(s->gpr[AX] & 255))
+                        std::fprintf(stderr, "[armgt-native] PS4 Pro graphics: no memory for scene image %zu\n", I);
+                    after[I](s);
+                })), ...);
+            }(std::make_index_sequence<std::size(created)>());
+        }
+        std::fprintf(stderr, "[armgt-native] PS4 Pro graphics %s%s\n", available ? "requested" : "unavailable in this stage",
+                     larger && !resizable ? " at 1080p only" : "");
     }
     armgt::aot::notify_runtime_ready();
     auto& thread = *runtime.threads.entry;

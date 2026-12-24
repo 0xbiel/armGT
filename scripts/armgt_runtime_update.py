@@ -34,7 +34,7 @@ def link(archive, font, target, candidate):
     subprocess.run(['/usr/bin/xcrun', 'clang++', '-arch', 'arm64', '-dynamiclib',
                     '-install_name', INSTALL_NAME, '-current_version', '.'.join(map(str, target)),
                     '-Xlinker', '-force_load', '-Xlinker', archive, font, '-lz', '-framework', 'AudioToolbox',
-                    '-framework', 'CoreAudio', '-L/opt/homebrew/lib', '-lfreetype', '-o', candidate],
+                    '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'CoreFoundation', '-L/opt/homebrew/lib', '-lfreetype', '-o', candidate],
                    check=True, timeout=90)
     subprocess.run(['/usr/bin/codesign', '--verify', '--strict', candidate], check=True, timeout=30)
     if (version(candidate) != target or output('/usr/bin/lipo', '-archs', candidate).strip() != 'arm64'

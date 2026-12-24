@@ -488,6 +488,7 @@ ARMGT_SERVICE(sceKernelGetOpenPsId) {
 
 ARMGT_SERVICE(sceKernelLoadStartModule) {
     const char* name = call.pointer<const char>(0);
+    if (name) if (const int32_t id = armgt::aot::load_optional_module(name)) { call.status(id); return true; }
     static std::mutex log_mu;
     static std::unordered_set<std::string> logged;
     if (name) {
@@ -521,6 +522,14 @@ ARMGT_SERVICE(scePthreadGetprio) {
     call.result(0);
     return true;
 }
+ARMGT_SERVICE(scePthreadGetschedparam) {
+    if (auto* policy = call.pointer<int32_t>(1)) *policy = 1;  // FIFO
+    if (auto* prio = call.pointer<int32_t>(2)) *prio = 700;
+    call.result(0);
+    return true;
+}
+ARMGT_SERVICE(scePthreadSetschedparam) { call.result(0); return true; }
+ARMGT_SERVICE(scePthreadEqual) { call.result(call.arg(0) == call.arg(1)); return true; }
 ARMGT_SERVICE(scePthreadYield) {
     static const uint32_t kBackoffUs = [] {
         if (const char* env = std::getenv("ARMGT_YIELD_BACKOFF_US")) {
@@ -790,6 +799,7 @@ const armgt::aot::NamedService services[] = {
     S(sceKernelConvertUtcToLocaltime) S(sceKernelGettimezone) S(sceKernelConvertLocaltimeToUtc)
     S(sceKernelGetOpenPsId) S(sceKernelLoadStartModule)
     S(scePthreadRename) S(scePthreadGetname) S(scePthreadSetprio) S(scePthreadGetprio)
+    S(scePthreadGetschedparam) S(scePthreadSetschedparam) S(scePthreadEqual)
     S(scePthreadYield) S(scePthreadSetaffinity) S(scePthreadGetaffinity)
     S(scePthreadRwlockInit) S(pthread_rwlock_init) S(scePthreadRwlockDestroy) S(pthread_rwlock_destroy)
     S(scePthreadRwlockRdlock) S(pthread_rwlock_rdlock) S(scePthreadRwlockTryrdlock) S(pthread_rwlock_tryrdlock)

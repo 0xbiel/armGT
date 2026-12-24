@@ -6040,14 +6040,27 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         };
     }
     config.defer_private_ace_releases = true;
+    const bool skipped = mode == ComputeSpecialization::MissingInput || mode == ComputeSpecialization::CompileError ||
+                         mode == ComputeSpecialization::AlwaysStale;
     config.publish_graphics_irq = [&](std::uint32_t pipe) {
-        ARMGT_CHECK(pipe == 0 && read(fence) == interrupts + 1 && read(value) == 1);
+        ARMGT_CHECK(pipe == 0 && read(fence) == interrupts + 1 && read(value) == (skipped ? 0u : 1u));
         ++interrupts;
         return true;
     };
     DirectMetalBackend backend;
     ARMGT_CHECK(backend.Initialize(config, &memory));
     backend.MapComputeQueue(0, 0, kGuestBase + 0x400, kGuestBase + 0x300, 128);
+    // A dispatch that can't run is left out. The queue goes on and signals both fences.
+    const auto check_skipped = [&](auto limit) {
+        while (interrupts < 2 && std::chrono::steady_clock::now() < limit) {
+            backend.PollCompletions();
+            std::this_thread::yield();
+        }
+        const auto stats = backend.GetTelemetry();
+        ARMGT_CHECK(interrupts == 2 && read(fence) == 2 && read(value) == 0);
+        ARMGT_CHECK(!stats.ace_queues_failed && stats.compute_dispatches_skipped == 2);
+        ARMGT_CHECK(!stats.compute_inputs_recovered && !stats.compute_dispatches_encoded);
+    };
     const std::array commands{
         0xc0027602u, 0x20cu, std::uint32_t(shader >> 8), std::uint32_t(shader >> 40),
         0xc0027602u, 0x212u, 0u, 8u << 1,
@@ -6071,16 +6084,11 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
     if (late_input || mode == ComputeSpecialization::CompileError) {
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!lookups && std::chrono::steady_clock::now() < limit) backend.PollCompletions();
-        ARMGT_CHECK(lookups == 1 && interrupts == 0 && read(fence) == 0 && read(value) == 0);
+        // Only missing input is worth waiting for.
+        ARMGT_CHECK(!late_input || (lookups == 1 && interrupts == 0 && read(fence) == 0 && read(value) == 0));
         if (mode != ComputeSpecialization::AwaitInput) {
-            while (!backend.GetTelemetry().ace_queues_failed && std::chrono::steady_clock::now() < limit) {
-                backend.PollCompletions();
-                std::this_thread::yield();
-            }
-            const auto stats = backend.GetTelemetry();
-            ARMGT_CHECK(lookups == (late_input ? 5u : 1u));
-            ARMGT_CHECK(stats.ace_queues_failed == 1 && stats.compute_inputs_recovered == 0);
-            ARMGT_CHECK(stats.compute_dispatches_encoded == 0 && !interrupts && !read(fence) && !read(value));
+            check_skipped(limit);
+            ARMGT_CHECK(lookups == (late_input ? 10u : 2u));
             return;
         }
         ARMGT_CHECK(backend.GetTelemetry().ace_queues_failed == 0);
@@ -6102,10 +6110,8 @@ void CheckNullComputeOutputs(ComputeSpecialization mode = ComputeSpecialization:
         }
     }
     if (mode == ComputeSpecialization::AlwaysStale) {
-        const auto stats = backend.GetTelemetry();
-        ARMGT_CHECK(lookups == 10 && !interrupts && read(fence) == 0 && read(value) == 0);
-        ARMGT_CHECK(stats.ace_queues_failed == 1 && stats.compute_inputs_recovered == 0);
-        ARMGT_CHECK(stats.compute_dispatches_encoded == 0);
+        check_skipped(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        ARMGT_CHECK(lookups == 20);
         return;
     }
     const CmdBufDesc conflicting{.ccb_size_bytes = sizeof(std::uint32_t), .ccb_gpu_addr = fence};

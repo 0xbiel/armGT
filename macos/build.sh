@@ -58,7 +58,7 @@ if [[ -n ${ARMGT_FUSE_DIR:-} ]]; then
     sed -n '/src\/imgui\/renderer\/fonts/,/SPDX-License-Identifier/p' "$ARMGT_SHADGT_DIR/REUSE.toml" | sed -n 's/^path = "src\/imgui\/renderer\/fonts\/\(.*\)"/\n\1/p; s/^SPDX-[A-Za-z-]* = "\(.*\)"/\1/p'
     printf '\n\n'; cat "$ARMGT_SHADGT_DIR/LICENSES/OFL-1.1.txt"; printf '\n\n'; cat "$ARMGT_SHADGT_DIR/LICENSES/MIT.txt"; } > "$app/Contents/Resources/Fonts-LICENSE.txt"
   cp "$ARMGT_FUSE_DIR/LLVM-LICENSE.txt" "$ARMGT_FUSE_DIR/Rellume-LICENSE.txt" "$app/Contents/Resources/"
-  cp cpu-arm64/aot_entry.cpp cpu-arm64/native_sync.hpp cpu-arm64/{fuse_stage,rebuild_stage,stage_aot,gen_service_nids,guest_memory,jit_one,elf_image,aot_vectors,aot_vex_generic,aot_x87}.py cpu-arm64/aot_*.hpp cpu-arm64/hot-functions-1.71.inc "$cpu/"
+  cp cpu-arm64/aot_entry.cpp cpu-arm64/native_sync.hpp cpu-arm64/{fuse_stage,rebuild_stage,stage_aot,gen_service_nids,guest_memory,jit_one,prx_module,elf_image,aot_vectors,aot_vex_generic,aot_x87}.py cpu-arm64/aot_*.hpp cpu-arm64/hot-functions-1.71.inc "$cpu/"
   python3 -m venv "$tmp/pip"
   "$tmp/pip/bin/python" -m pip install -q --disable-pip-version-check --no-compile --no-deps --only-binary :all: \
     --platform macosx_11_0_arm64 --python-version 3.9 --target "$cpu/lib" -r cpu-arm64/requirements.txt
@@ -83,7 +83,7 @@ if [[ -n ${ARMGT_SPARKLE_DIR:-} ]]; then
   updater=(-D ARMGT_UPDATES -F "$ARMGT_SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
 fi
 xcrun swiftc ${updater[@]+"${updater[@]}"} -O -j 1 -target arm64-apple-macosx14.0 -parse-as-library \
-  macos/Session.swift macos/StageBuild.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/Icon.swift macos/LANPage.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
+  macos/Session.swift macos/StageBuild.swift macos/KeyMap.swift macos/Controls.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/Icon.swift macos/LANPage.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 if [[ -e "$output/armGT.app" || -L "$output/armGT.app" ]]; then

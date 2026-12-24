@@ -36,6 +36,21 @@ target_include_directories(test_host_pad_motion PRIVATE "${PROJECT_SOURCE_DIR}/m
 target_link_libraries(test_host_pad_motion PRIVATE armgt_protocol)
 add_test(NAME host_pad_motion COMMAND test_host_pad_motion)
 
+add_executable(test_host_keys test_host_keys.cpp)
+target_include_directories(test_host_keys PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/include")
+add_test(NAME host_keys COMMAND test_host_keys)
+
+add_executable(test_aot_wheel test_aot_wheel.cpp)
+target_include_directories(test_aot_wheel PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+add_test(NAME aot_wheel COMMAND test_aot_wheel)
+
+if(APPLE)
+    add_executable(test_aot_wheel_usb test_aot_wheel_usb.cpp)
+    target_include_directories(test_aot_wheel_usb PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    target_link_libraries(test_aot_wheel_usb PRIVATE "-framework IOKit" "-framework CoreFoundation")
+    add_test(NAME aot_wheel_usb COMMAND test_aot_wheel_usb)
+endif()
+
 add_executable(test_aot_target_index test_aot_target_index.cpp)
 target_include_directories(test_aot_target_index PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
 add_test(NAME aot_target_index COMMAND test_aot_target_index)

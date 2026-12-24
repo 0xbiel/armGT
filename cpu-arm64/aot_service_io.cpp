@@ -3,6 +3,7 @@
 
 #include "aot_server.hpp"
 #include "aot_services.hpp"
+#include "aot_wheel.hpp"
 #include "aot_direct_output.hpp"
 #include "aot_audio_pacing.hpp"
 #include "native_direct_memory.hpp"
@@ -166,7 +167,7 @@ struct OrbisPadData {
     float gx, gy, gz;
     OrbisPadTouchData touchData;
     uint8_t connected;
-    uint8_t pad_bool[7];
+    uint8_t pad_bool[3];
     uint64_t timestamp;
     OrbisPadExtensionUnitData extensionUnitData;
     uint8_t connectedCount;
@@ -174,6 +175,9 @@ struct OrbisPadData {
     uint8_t deviceUniqueDataLen;
     uint8_t deviceUniqueData[12];
 };
+static_assert(offsetof(OrbisPadData, connected) == 0x4c && offsetof(OrbisPadData, timestamp) == 0x50 &&
+              offsetof(OrbisPadData, connectedCount) == 0x68 && offsetof(OrbisPadData, deviceUniqueData) == 0x6c &&
+              sizeof(OrbisPadData) == 0x78);
 struct OrbisPadControllerInformation {
     float pixelDensity;
     uint16_t resX, resY;
@@ -189,7 +193,59 @@ struct OrbisPadControllerInformation {
 std::atomic<bool> g_pad_init{false};
 std::atomic<int32_t> g_next_pad_handle{1};
 
-static bool second_pad(int handle) { return two_players() && handle == 2; }
+// The special port (type 2) is where a PS4 presents steering wheels. Its handles are kWheelPad and up;
+// each belongs to a user and accepts the products the game asked for.
+constexpr int32_t kWheelPad = 0x100, kWheelPads = 64;
+struct WheelPad { bool first_user; uint16_t vendor, first, last; };
+std::array<WheelPad, kWheelPads> g_wheel_pads{};
+std::atomic<int32_t> g_wheel_pad_count{0};
+static bool wheel_pad(int handle) { return handle >= kWheelPad && handle < kWheelPad + kWheelPads; }
+static int32_t open_wheel_pad(int user, const uint16_t* filter) {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    const WheelPad pad{user == 1, filter ? filter[0] : uint16_t(0), filter ? filter[1] : uint16_t(0),
+                       filter ? std::max(filter[1], filter[2]) : uint16_t(0xffff)};
+    const int32_t count = g_wheel_pad_count.load();
+    for (int32_t i = 0; i < count; ++i)
+        if (std::memcmp(&g_wheel_pads[size_t(i)], &pad, sizeof(pad)) == 0) return kWheelPad + i;
+    if (count == kWheelPads) return int32_t(0x80920008);
+    g_wheel_pads[size_t(count)] = pad;
+    g_wheel_pad_count.store(count + 1);
+    return kWheelPad + count;
+}
+static wheel::State wheel_state(int handle) {
+    auto state = wheel::state();
+    const auto& pad = g_wheel_pads[size_t(handle - kWheelPad)];
+    // GT7 takes the first of two views of a wheel: a plain one without force feedback, and Logitech's
+    // driver, which asks for its vendor. Show the wheel only to the driver once that is running.
+    if (!pad.vendor && optional_module_loaded()) state.connected = false;
+    if (!pad.first_user || (pad.vendor && pad.vendor != state.vendor) || state.product < pad.first || state.product > pad.last)
+        state.connected = false;
+    return state;
+}
+static void fill_wheel_data(OrbisPadData* out, int handle) {
+    std::memset(out, 0, sizeof(*out));
+    const auto state = wheel_state(handle);
+    const auto& in = state.input;
+    out->lx = out->ly = out->rx = out->ry = 128;
+    out->ow = 1.0f;
+    out->connected = state.connected;
+    out->connectedCount = state.connections;
+    // A wheel at rest sends nothing in PC mode, but its position is still current.
+    out->timestamp = active_process_time_us();
+    if (!state.connected) return;
+    out->buttons = in.buttons;
+    out->lx = in.sticks[0];
+    out->ly = in.sticks[1];
+    out->rx = in.sticks[2];
+    out->ry = in.sticks[3];
+    out->l2 = in.l2;
+    out->r2 = in.r2;
+    out->deviceUniqueDataLen = wheel::kUniqueSize;
+    std::memcpy(out->deviceUniqueData, in.unique.data(), in.unique.size());
+}
+
+static bool second_pad(int handle) { return wheel_pad(handle) || (two_players() && handle == 2); }
 static int open_pad(int user) {
     if (!two_players()) return g_next_pad_handle.fetch_add(1);
     // Keep handles 1 and 2 stable across close/reopen and system-user requests.
@@ -197,6 +253,7 @@ static int open_pad(int user) {
     return 2 + g_next_pad_handle.fetch_add(1);
 }
 static void fill_pad_data(OrbisPadData* out, int handle) {
+    if (wheel_pad(handle)) return fill_wheel_data(out, handle);
     std::memset(out, 0, sizeof(*out));
     const bool independent = handle == 2 && local_pads() == LocalPads::Independent;
     auto pad = latest_pad_input(independent);
@@ -246,10 +303,11 @@ ARMGT_SERVICE(scePadOpen) {
     int32_t type = call.i32(1);
     if (user_id < 0) { call.status(int32_t(0x80920001)); return true; }
     if (type == 16 && user_id != 255) { call.status(int32_t(0x80920001)); return true; }
-    call.status(open_pad(call.i32(0)));
+    call.status(type == 2 ? open_wheel_pad(user_id, nullptr) : open_pad(user_id));
     return true;
 }
 ARMGT_SERVICE(scePadOpenExt) {
+    if (call.i32(1) == 2) { call.status(open_wheel_pad(call.i32(0), call.pointer<uint16_t>(3))); return true; }
     call.status(open_pad(call.i32(0)));
     return true;
 }
@@ -283,6 +341,12 @@ ARMGT_SERVICE(scePadGetControllerInformation) {
     info->connectedCount = 1;
     info->connected = 1;
     info->deviceClass = 0;
+    if (wheel_pad(call.i32(0))) {
+        const auto state = wheel_state(call.i32(0));
+        info->connected = state.connected;
+        info->connectedCount = state.connections;
+        info->deviceClass = state.connected ? 6 : 0;
+    }
     call.result(0);
     return true;
 }
@@ -298,7 +362,47 @@ ARMGT_SERVICE(scePadGetExtControllerInformation) {
     info->deadZoneRight = 1;
     info->connectedCount = 1;
     info->connected = 1;
+    if (wheel_pad(call.i32(0))) {
+        const auto state = wheel_state(call.i32(0));
+        info->connected = state.connected;
+        info->connectedCount = state.connections;
+        info->deviceClass = state.connected ? 6 : 0;
+        if (state.connected) {
+            const uint16_t ids[] = {state.vendor, state.product};
+            std::memcpy(raw + 0x1c, ids, sizeof(ids));
+            raw[0x20] = wheel::capability();
+        }
+    }
     call.result(0);
+    return true;
+}
+ARMGT_SERVICE(scePadDeviceClassParseData) {
+    const auto* data = call.pointer<OrbisPadData>(1);
+    auto* out = call.pointer<wheel::WheelData>(2);
+    if (!data || !out) { call.status(int32_t(0x80920001)); return true; }
+    *out = {};
+    if (!wheel_pad(call.i32(0))) out->device_class = 0;
+    else if (data->connected && data->deviceUniqueDataLen == wheel::kUniqueSize) {
+        wheel::Unique raw;
+        std::memcpy(raw.data(), data->deviceUniqueData, raw.size());
+        *out = wheel::decode(raw, wheel::max_angle());
+    }
+    call.result(0);
+    return true;
+}
+ARMGT_SERVICE(scePadOutputReport) {
+    if (!wheel_pad(call.i32(0)) || !wheel_state(call.i32(0)).connected) { call.status(int32_t(0x80920007)); return true; }
+    call.status(wheel::output_report(uint8_t(call.arg(1)), call.pointer<uint8_t>(2), size_t(call.arg(3))));
+    return true;
+}
+ARMGT_SERVICE(scePadGetFeatureReport) {
+    if (!wheel_pad(call.i32(0)) || !wheel_state(call.i32(0)).connected) { call.status(int32_t(0x80920007)); return true; }
+    call.status(wheel::feature_report(uint8_t(call.arg(1)), call.pointer<uint8_t>(2), size_t(call.arg(3)), false));
+    return true;
+}
+ARMGT_SERVICE(scePadSetFeatureReport) {
+    if (!wheel_pad(call.i32(0)) || !wheel_state(call.i32(0)).connected) { call.status(int32_t(0x80920007)); return true; }
+    call.status(wheel::feature_report(uint8_t(call.arg(1)), call.pointer<uint8_t>(2), size_t(call.arg(3)), true));
     return true;
 }
 ARMGT_SERVICE(scePadSetTiltCorrectionState) { call.result(0); return true; }
@@ -331,7 +435,16 @@ ARMGT_SERVICE(scePadSetVibration) {
 ARMGT_SERVICE(scePadSetVibrationMode) { call.result(0); return true; }
 ARMGT_SERVICE(scePadSetProcessPrivilege) { call.result(0); return true; }
 ARMGT_SERVICE(scePadDeviceClassGetExtendedInformation) {
-    if (auto* p = call.pointer<uint8_t>(1)) std::memset(p, 0, 20);
+    if (auto* p = call.pointer<uint8_t>(1)) {
+        std::memset(p, 0, 20);
+        if (wheel_pad(call.i32(0)) && wheel_state(call.i32(0)).connected) {
+            const int32_t device_class = 6;
+            const auto angle = uint16_t(wheel::max_angle());
+            std::memcpy(p, &device_class, sizeof(device_class));
+            p[8] = wheel::capability();
+            std::memcpy(p + 10, &angle, sizeof(angle));
+        }
+    }
     call.result(0);
     return true;
 }
@@ -1163,7 +1276,10 @@ ARMGT_SERVICE(sceJpegDecDelete) {
 // --- Usbd / Mouse / Remoteplay / Streaming / DeviceService / SystemGesture ---
 ARMGT_SERVICE(sceUsbdInit) { call.result(0); return true; }
 ARMGT_SERVICE(sceUsbdHandleEventsTimeout) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // The driver's TRUEFORCE thread polls with a zero timeout. Wait a little instead of spinning.
+    const auto* time = call.pointer<int64_t>(0);
+    const int64_t asked = time ? time[0] * 1'000'000 + time[1] : 10'000;
+    wheel::handle_usb_events(std::chrono::microseconds(std::clamp<int64_t>(asked, 500, 10'000)));
     if (server::poll) server::poll();
     call.result(0);
     return true;
@@ -1188,7 +1304,8 @@ const NamedService services[] = {
     S(scePadSetAngularVelocityDeadbandState) S(scePadSetMotionSensorState)
     S(scePadSetLightBar) S(scePadResetLightBar) S(scePadResetOrientation)
     S(scePadSetVibration) S(scePadSetVibrationMode) S(scePadSetProcessPrivilege)
-    S(scePadDeviceClassGetExtendedInformation)
+    S(scePadDeviceClassGetExtendedInformation) S(scePadDeviceClassParseData)
+    S(scePadOutputReport) S(scePadGetFeatureReport) S(scePadSetFeatureReport)
     S(sceAudioOutInit) S(sceAudioOutOpen) S(sceAudioOutClose) S(sceAudioOutSetVolume)
     S(sceAudioOutSetMixLevelPadSpk) S(sceAudioOutGetPortState) S(sceAudioOutOutput)
     S(sceAudioOutOutputs)

@@ -8,6 +8,7 @@
 #include "aot_state.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #include <string>
@@ -76,11 +77,21 @@ NativeSync* active_native_sync();
 std::span<const SegmentBacking> active_segment_backings();
 void notify_runtime_ready();
 uint32_t active_compiled_sdk_version();
+// ARMGT_PS4_PRO=1 presents a PS4 Pro on a 4K TV: GT7 then uses its Pro graphics. ARMGT_PS4_PRO=2 has a 1080p TV.
+inline int ps4_pro() {
+    static const int mode = [] { const char* v = std::getenv("ARMGT_PS4_PRO"); return v && (*v == '1' || *v == '2') ? *v - '0' : 0; }();
+    return mode;
+}
+// A PS4 Pro gives games 640 MiB more memory.
+inline uint64_t ps4_pro_memory() { return ps4_pro() ? uint64_t(640) << 20 : 0; }
 uint64_t active_process_time_us();
 uint64_t active_tsc_frequency();
 uint64_t active_read_tsc();
 bool run_guest_callback(Address entry, uint64_t arg0 = 0);
 bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t& result);
+// Loads a game module outside the stage, such as Logitech's wheel driver. Returns its ID, or 0.
+int32_t load_optional_module(const char* guest_path);
+bool optional_module_loaded();
 uint64_t current_guest_thread();
 uint64_t current_guest_pc();
 uint64_t current_guest_sp();

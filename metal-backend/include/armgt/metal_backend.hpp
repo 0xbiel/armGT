@@ -523,6 +523,7 @@ struct MetalTelemetry {
     std::uint64_t ace_dispatch_barriers = 0;
     std::uint64_t ace_queues_failed = 0;
     std::uint64_t compute_inputs_recovered = 0;
+    std::uint64_t compute_dispatches_skipped = 0;
     std::uint64_t graphics_scanouts_completed = 0;
     std::uint64_t graphics_submissions_rejected = 0;
     std::uint64_t uma_nocopy_buffers_created = 0;

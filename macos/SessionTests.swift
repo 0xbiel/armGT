@@ -463,6 +463,16 @@ struct SessionTests {
         precondition(OutputResolution.display.size(screenPixels: CGSize(width: 3456, height: 2234)) == (3456, 1944))
         precondition(OutputResolution.display.size(screenPixels: CGSize(width: 5120, height: 2160)) == (3840, 2160))
         precondition(OutputResolution.display.size(screenPixels: nil) == (1920, 1080))
+        precondition(ProGraphics.off.environment.isEmpty && ProGraphics.allCases.map(\.rawValue) == [0, 1080, 1440, 1800])
+        var pro = session(.main, .main, tools: checkout, optional: tmp.path)
+        precondition(pro.environment["ARMGT_PS4_PRO"] == nil && pro.environment["ARMGT_PS4_PRO_LINES"] == nil)
+        pro.graphics.pro = .qhdPlus
+        precondition(pro.environment["ARMGT_PS4_PRO"] == "2" && pro.environment["ARMGT_PS4_PRO_LINES"] == "1800")
+        pro.players.mode = .mirror
+        precondition(!pro.usesProGraphics && pro.environment["ARMGT_PS4_PRO"] == nil)
+        var proDirect = session(.direct, .direct, tools: checkout, optional: tmp.path)
+        proDirect.graphics.pro = .qhd
+        precondition(proDirect.environment["ARMGT_PS4_PRO"] == nil)
         print("Graphics option checks passed")
         let configured = session(.main, .main, tools: checkout, optional: tmp.path)
         precondition(configured.inputError == nil && configured.environment["ARMGT_JIT_SCRIPT"] == configured.jitScript)
@@ -528,6 +538,42 @@ struct SessionTests {
                 build.read("ERROR Not enough space"); precondition(build.failure == "Not enough space")
                 precondition(StageBuild(now: 0).remaining(now: 60) == nil)
             }
+            // Keyboard controls
+            do {
+                precondition(KeyMap(rawValue: KeyMap.standard.rawValue) == .standard && KeyMap(rawValue: KeyMap.wasd.rawValue) == .wasd && KeyMap.standard != .wasd)
+                precondition(KeyMap.standard[.r2] == [20, 15, 56] && KeyMap.wasd[.r2] == [13] && KeyMap.wasd[.l2] == [1])
+                for preset in [KeyMap.standard, .wasd] {
+                    let codes = KeyMap.Action.allCases.flatMap { preset[$0] }
+                    precondition(Set(codes).count == codes.count && codes.allSatisfy { KeyMap.usable($0) == $0 })
+                }
+                precondition(KeyMap(rawValue: "r2") == nil && KeyMap(rawValue: "r2=x") == nil && KeyMap(rawValue: "r2=128") == nil)
+                var map = KeyMap.standard
+                precondition(map.set(49, for: .r2) == .cross && map[.r2] == [49] && map[.cross] == [36, 76, 6, 40])
+                precondition(map.set(49, for: .r2) == nil)
+                map.clear(.r2); precondition(map[.r2].isEmpty)
+                precondition(KeyMap.usable(60) == 56 && KeyMap.usable(55) == nil)
+                var own = config
+                precondition(own.environment["ARMGT_KEYS"] == nil)
+                own.keys = KeyMap.wasd.rawValue
+                precondition(own.environment["ARMGT_KEYS"] == (own.renderer == .main ? own.keys : nil))
+            }
+            // Tools the player has to install first
+            do {
+                let place = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? fm.removeItem(at: place) }
+                let library = place.appendingPathComponent("libfreetype.dylib").path
+                for bin in ["CLT/usr/bin", "Xcode/Toolchains/XcodeDefault.xctoolchain/usr/bin"] {
+                    let folder = place.appendingPathComponent(bin)
+                    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                    precondition(fm.createFile(atPath: folder.appendingPathComponent("clang++").path, contents: Data(), attributes: [.posixPermissions: 0o755]))
+                }
+                precondition(MissingTool.find(developer: nil, freeType: library) == [.commandLineTools, .freeType])
+                precondition(MissingTool.find(developer: place.path, freeType: library) == [.commandLineTools, .freeType])
+                try Data().write(to: URL(fileURLWithPath: library))
+                precondition(MissingTool.find(developer: nil, freeType: library) == [.commandLineTools])
+                for name in ["CLT", "Xcode"] { precondition(MissingTool.find(developer: place.appendingPathComponent(name).path, freeType: library).isEmpty) }
+                precondition(MissingTool.message([.commandLineTools, .freeType]).contains("command line tools and FreeType first"))
+            }
             print("Stage rebuild checks passed")
             precondition(LANServer.typed("  Café’s <Cup> — très long name") == "Cafe's Cup  tre" && LANServer.typed("%\n") == "")
             var race = RaceSetup(track: "spa", laps: 12, damage: .none, tireWear: 3, fuel: 0, hour: 9)
@@ -558,6 +604,7 @@ struct SessionTests {
             var bundled = config
             bundled.tools = GameTools(resources: URL(fileURLWithPath: "/App/Contents/Resources"), compiler: URL(fileURLWithPath: "/App/Contents/Helpers/armgt-recompile"), python: "/usr/bin/python3")
             precondition(bundled.environment["ARMGT_JIT_SCRIPT"] == "/App/Contents/Resources/cpu/jit_one.py" && bundled.environment["PYTHONDONTWRITEBYTECODE"] == "1")
+            precondition(bundled.environment["ARMGT_MODULE_SCRIPT"] == "/App/Contents/Resources/cpu/prx_module.py" && bundled.environment["ARMGT_MODULE_COMPILER"] == "/App/Contents/Helpers/armgt-recompile")
             precondition(bundled.environment["ARMGT_RECOMPILER"] == "/App/Contents/Helpers/armgt-recompile" && bundled.environment["ARMGT_JIT_PYTHON"] == "/usr/bin/python3")
             precondition(config.environment["ARMGT_METAL_COMPILE_THREADS"] == "6")
             precondition(config.environment["ARMGT_METAL_ASYNC_SHADER_THREADS"] == "6")

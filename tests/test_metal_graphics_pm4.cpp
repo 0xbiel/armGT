@@ -1255,6 +1255,33 @@ void CheckColorSurface() {
     auto adjacent = *bgra_video;
     adjacent.address += 256;
     ARMGT_CHECK(!target->AliasesVideoOut(adjacent));
+    // A 51x102 target with a 4096-pixel pitch uses one 64 KiB macro tile in each of two 2 MiB rows.
+    armgt::MetalColorSurface small{address, 51, 102, 4096, armgt::MetalColorOrder::Rgba, armgt::MetalColorEncoding::Rgba16Float,
+                                   armgt::MetalColorTiling::RenderTiled, 14, 4096 * 128};
+    using UsedTiles = armgt::MetalColorSurface::UsedTiles;
+    ARMGT_CHECK(small.GuestBackingBytes() == 4u << 20 && (small.UsedMacroTiles() == UsedTiles{2u << 20, 64u << 10, 2}));
+    small.width = 129;
+    ARMGT_CHECK((small.UsedMacroTiles() == UsedTiles{2u << 20, 128u << 10, 2}));
+    small.encoding = armgt::MetalColorEncoding::R8Unorm;
+    ARMGT_CHECK((small.UsedMacroTiles() == UsedTiles{512u << 10, 32u << 10, 1}));
+    small.slices = {0, 2};
+    ARMGT_CHECK(!small.UsedMacroTiles());
+    small.slices = {};
+    small.tile_mode_index = 13;
+    ARMGT_CHECK(!small.UsedMacroTiles());
+    // PS4 Pro graphics: 3200x1800 is the top left part of a 3840x2160 image.
+    const auto pro_video = armgt::ResolveMetalVideoOutColor(address, 3200, 1800, 3840, 0x88000000u, 0);
+    ARMGT_CHECK(pro_video && pro_video->pitch == 3840 && pro_video->width == 3200 && pro_video->ShowsPartOfStorage());
+    ARMGT_CHECK(bgra_video && !bgra_video->ShowsPartOfStorage());
+    auto pro_target = *pro_video;
+    pro_target.width = 3840;
+    pro_target.height = 2160;
+    ARMGT_CHECK(pro_target.AliasesVideoOut(*pro_video));
+    pro_target.height = 1080;
+    ARMGT_CHECK(!pro_target.AliasesVideoOut(*pro_video));
+    auto tall_target = *bgra_video;
+    tall_target.height = 1088;
+    ARMGT_CHECK(!tall_target.AliasesVideoOut(*bgra_video));
     const auto padded_video = armgt::ResolveMetalVideoOutColor(address, 1366, 768, 1366,
                                                              0x80000000u, 0);
     ARMGT_CHECK(padded_video && padded_video->pitch == 1408);

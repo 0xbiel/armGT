@@ -49,8 +49,19 @@ enum Upscaler: String, CaseIterable, Identifiable {
     }
 }
 
+/// GT7's own PS4 Pro graphics. The raw value is the number of lines the game draws.
+enum ProGraphics: Int, CaseIterable, Identifiable {
+    case off = 0, hd1080 = 1080, qhd = 1440, qhdPlus = 1800
+    var id: Int { rawValue }
+    var label: String { self == .off ? "Off" : "\(rawValue)p" }
+    var environment: [String: String] {
+        self == .off ? [:] : ["ARMGT_PS4_PRO": "2", "ARMGT_PS4_PRO_LINES": String(rawValue)]
+    }
+}
+
 struct GraphicsOptions: Equatable {
     var width = 1920, height = 1080
+    var pro = ProGraphics.off
     var upscaler = Upscaler.off
     var frameGeneration = false
 
@@ -67,6 +78,7 @@ struct GraphicsOptions: Equatable {
 
     var summary: String {
         var parts = ["\(width) × \(height)", "Fullscreen"]
+        if pro != .off { parts.append("PS4 Pro \(pro.label)") }
         if upscaler != .off { parts.append(upscaler.label) }
         if frameGeneration && Self.frameGenerationAvailable { parts.append("Frame generation") }
         if parts.count == 2 { parts.append("Metal") }
@@ -437,6 +449,8 @@ struct Session {
     var lan = PrivateLAN()
     var waitForShaders = false
     var sharedMemory = SharedMemory.standard
+    /// Empty for the standard keys.
+    var keys = ""
     /// Compiles code the stage is missing while the game runs. A chosen checkout takes its place.
     var tools: GameTools?
     var synchronousShaders: Bool { renderer == .main && waitForShaders }
@@ -551,6 +565,20 @@ struct Session {
                 }
             }
         }
+        if usesProGraphics {
+            guard bytes.range(of: Data("[armgt-partial-scanout]".utf8)) != nil else {
+                throw LaunchError("This renderer is too old for PS4 Pro graphics. Use the bundled renderer or turn the option off.")
+            }
+            if !updateRuntime {
+                let runtime = try Data(contentsOf: URL(fileURLWithPath: stage + "/runtime/libarmgt_runtime.dylib"), options: .mappedIfSafe)
+                guard runtime.range(of: Data("ARMGT_PS4_PRO_LINES".utf8)) != nil else {
+                    throw LaunchError("Enable Update runtime on Play for PS4 Pro graphics.")
+                }
+            }
+        }
+        if usesOwnKeys && bytes.range(of: Data("ARMGT_KEYS".utf8)) == nil {
+            throw LaunchError("This renderer is too old for your own keys. Use the bundled renderer, or reset the keys under Controls.")
+        }
         let direct = bytes.range(of: Data("[armgt-direct-only]".utf8)) != nil
         guard bytes.range(of: Data("[armgt-shader-delay]".utf8)) != nil || direct else {
             throw LaunchError("This does not look like a supported armGT renderer. Choose armGT Renderer.app from your build.")
@@ -562,6 +590,11 @@ struct Session {
             guard #available(macOS 27.2, *) else { throw LaunchError("Direct requires macOS 27.2 or newer.") }
         }
     }
+
+    /// Direct can't show these images, and split screen has its own image sizes.
+    var usesProGraphics: Bool { graphics.pro != .off && renderer == .main && players.mode == .solo }
+    /// Direct has the standard keys only.
+    var usesOwnKeys: Bool { !keys.isEmpty && renderer == .main }
 
     var arguments: [String] {
         var args = ["--stage", stage, "--app0", game, daemon.hasSuffix(".app") ? "--daemon-app" : "--daemon-bin", daemon,
@@ -619,6 +652,8 @@ struct Session {
             env["ARMGT_LAN_SLOT"] = lan.slot
             if lan.host { env["ARMGT_LAN_HOST"] = "1" }
         }
+        if usesOwnKeys { env["ARMGT_KEYS"] = keys }
+        if usesProGraphics { env.merge(graphics.pro.environment) { $1 } }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)
         if !synchronousShaders {
             env["ARMGT_METAL_ASYNC_SHADER_THREADS"] = String(workers)
@@ -658,6 +693,12 @@ struct Session {
         } else {
             // Disable the runtime's relative-path lookup in the writable data folder.
             env["ARMGT_JIT_PYTHON"] = "/usr/bin/false"
+        }
+        // The wheel driver's builder belongs to this app's runtime. An older source folder may not have it.
+        if let tools {
+            env["ARMGT_MODULE_PYTHON"] = tools.python
+            env["ARMGT_MODULE_SCRIPT"] = tools.moduleBuilder
+            env["ARMGT_MODULE_COMPILER"] = tools.compiler.path
         }
         if updateRuntime && joinFunctions { env["ARMGT_PROGRESS_FILE"] = progressFile.path }
         return env

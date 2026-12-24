@@ -1,5 +1,13 @@
 # armGT releases
 
+## 0.3.15 · December 24, 2026
+
+- **Logitech wheels.** The G923 for PlayStation works as a wheel in GT7: steering, pedals, buttons and force feedback, tested on a real one. The G29 uses the same support but is untested, and so are the clutch and unplugging the wheel while you play. Needs **Update runtime on Play** and Xcode command line tools. The first launch prepares GT7’s own wheel driver from your game files, which takes a few seconds. You don’t need to rebuild your stage.
+- **PS4 Pro graphics (experimental).** **Graphics → PS4 Pro graphics** renders GT7 at 1080p, 1440p or 1800p with its PS4 Pro settings. Off by default, for shadGT with one player. On an M3 Pro, a race ran at about 39 FPS at 1440p and 31 FPS at 1800p, compared with 45–48 FPS at the standard 1080p. It also needs more memory. New objects can be black until their shaders are ready.
+- **Change the keyboard controls.** The new **Controls** page can move every key. **Use WASD Driving** sets W for throttle, S for brake, and A and D for steering. The default keys stay the same. Needs shadGT.
+- **Build Stage** now says which tools are missing, with the commands to install them. Before, a Mac without Apple’s command line tools only showed that the build failed.
+- shadGT keeps frames that use certain clipping effects instead of dropping them, and one bad compute command no longer stops all the ones after it.
+
 ## 0.3.14 · December 23, 2026
 
 - Fixed the first loading screen never finishing on an M2 Pro, and possibly on other M1 and M2 Macs. Metal can give complex shaders fewer threads there, and armGT now asks for the number the game needs. Tested by imitating the lower limit on an M3 Pro, not on an M2. You don’t need to rebuild your stage.

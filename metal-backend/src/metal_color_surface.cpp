@@ -83,6 +83,27 @@ std::optional<std::size_t> MetalColorSurface::GuestBackingBytes() const {
     return CheckedGuestBytes(address, std::uint64_t{*stride} * slices.End());
 }
 
+std::optional<MetalColorSurface::UsedTiles> MetalColorSurface::UsedMacroTiles() const {
+    if (!GuestSliceBytes() || IsMultisampled() || slices != MetalColorSlices{} ||
+        (tile_mode_index != kTileDisplay2DThin && tile_mode_index != kTileThin2DThin)) {
+        return std::nullopt;
+    }
+    // 8 pipes. Bank height and aspect depend on the bytes in a micro tile.
+    std::uint32_t tile_width = 128, tile_height = 64;
+    switch (BytesPerPixel()) {
+    case 1: tile_width = 256; tile_height = 128; break;
+    case 2: tile_height = 128; break;
+    case 4:
+    case 8: break;
+    case 16: tile_width = 64; break;
+    default: return std::nullopt;
+    }
+    if (pitch % tile_width != 0) return std::nullopt;
+    const auto tile_bytes = std::size_t{tile_width} * tile_height * BytesPerPixel();
+    return UsedTiles{pitch / tile_width * tile_bytes, (width + tile_width - 1) / tile_width * tile_bytes,
+                     (height + tile_height - 1) / tile_height};
+}
+
 bool MetalColorSurface::SameBacking(const MetalColorSurface& other) const {
     auto a = *this;
     auto b = other;
@@ -123,8 +144,9 @@ bool MetalColorSurface::AliasesVideoOut(const MetalColorSurface& video) const {
           video.encoding == MetalColorEncoding::Srgb10));
     return !IsMultisampled() && !video.IsMultisampled() &&
            slices == MetalColorSlices{} && video.slices == MetalColorSlices{} &&
-           address == video.address && width == video.width && height == video.height &&
-           pitch == video.pitch && order == video.order && tiling == video.tiling &&
+           address == video.address && pitch == video.pitch &&
+           ((width == video.width && height == video.height) ||
+            (video.ShowsPartOfStorage() && width >= video.width && height >= video.height)) && order == video.order && tiling == video.tiling &&
            tiling != MetalColorTiling::RenderTiled && matching_encoding;
 }
 
@@ -309,9 +331,11 @@ std::optional<MetalColorSurface> ResolveMetalVideoOutColor(
     }
 
     const bool linear = tiling_mode == kVideoOutLinear;
-    // Standard VideoOut tiling derives its storage pitch from the visible width.
-    const auto row_pitch = linear ? (pitch != 0 ? pitch : width) :
-        ((width + kDisplayTileWidth - 1) / kDisplayTileWidth) * kDisplayTileWidth;
+    // Standard VideoOut tiling derives its storage pitch from the visible width. GT7's PS4 Pro graphics show
+    // part of a 3840-pixel-wide image, and pass its pitch.
+    const auto tiled_width = ((width + kDisplayTileWidth - 1) / kDisplayTileWidth) * kDisplayTileWidth;
+    const bool wider = pitch > tiled_width && pitch <= kMaxTextureExtent && pitch % kDisplayTileWidth == 0;
+    const auto row_pitch = linear ? (pitch != 0 ? pitch : width) : wider ? pitch : tiled_width;
     const auto order = is_rgba8 ? MetalColorOrder::Rgba : MetalColorOrder::Bgra;
     const auto encoding = is_bgr10_srgb ? MetalColorEncoding::Srgb10
                          : is_bgr10_unorm ? MetalColorEncoding::Unorm10

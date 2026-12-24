@@ -7,7 +7,7 @@ from pathlib import Path
 RUNTIME_SOURCES = ("aot_startup.cpp", "native_direct_memory.cpp", "native_sync.cpp", "aot_threads.cpp",
                    "aot_semaphore.cpp", "aot_services.cpp", "aot_service_kernel.cpp",
                    "aot_service_equeue.cpp", "aot_service_system.cpp", "aot_service_io.cpp",
-                   "aot_service_fiber.cpp", "aot_service_online_save.cpp")
+                   "aot_service_fiber.cpp", "aot_service_wheel.cpp", "aot_service_online_save.cpp")
 
 
 def _dep_is_fresh(obj_path: Path, dep_path: Path, src_path: Path, flags_path: Path, flags_text: str) -> bool:
@@ -135,7 +135,7 @@ def build_runtime_dylib(runtime_dir: Path, dylib_path: Path, jobs: int | None = 
     subprocess.run(
         [clang, "-arch", "arm64", "-isysroot", sdk, "-dynamiclib",
          "-install_name", "@executable_path/runtime/libarmgt_runtime.dylib",
-         *map(str, objs), "-lz", "-framework", "AudioToolbox", "-framework", "CoreAudio",
+         *map(str, objs), "-lz", "-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "IOKit", "-framework", "CoreFoundation",
          *extra_link_flags, "-o", str(tmp_dylib)],
         check=True,
     )

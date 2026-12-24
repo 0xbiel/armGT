@@ -14,6 +14,7 @@
 #include "server_view.h"
 #include "metal_color_seed_word.h"
 #include "metal_host_pad.h"
+#include "armgt/host_keys.hpp"
 #include "armgt/metal_backend.hpp"
 #include "armgt/metal_color_attachment.hpp"
 #include "armgt/metal_color_surface.hpp"
@@ -2668,6 +2669,8 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
     return producer;
 }
 
+constexpr char kVisibleSize = 0;
+
 struct NativeScanout {
     NativeRasterFrame::Color color;
     std::shared_ptr<AttachmentProducer> producer;
@@ -3292,6 +3295,7 @@ struct DirectMetalBackend::Impl {
     std::list<ComputeQueue> compute_queues;
     std::atomic<std::uint64_t> ace_queues_failed{0};
     std::atomic<std::uint64_t> compute_inputs_recovered{0};
+    std::atomic<std::uint64_t> compute_dispatches_skipped{0};
     void FailComputeQueue(ComputeQueue& queue) {
         if (!std::exchange(queue.failed, true)) {
             ace_queues_failed.fetch_add(1, std::memory_order_relaxed);
@@ -7135,6 +7139,9 @@ struct DirectMetalBackend::Impl {
     id<MTLTexture> AcquireCaptureTexture();
     void PublishCaptureTexture(id<MTLTexture> texture);
     id<MTLTexture> ScanoutSourceTexture(const NativeRasterFrame::Color& color);
+    id<MTLTexture> CropToVisible(id<MTLCommandBuffer> commands, id<MTLTexture> source);
+    std::array<id<MTLTexture>, 4> visible_textures{};
+    std::size_t visible_texture_index = 0;
     bool EncodeAndCommitPresent(id<MTLCommandBuffer> commands, id<MTLTexture> source,
                                 __strong id<MTLTexture>& out_capture_tex, PresentSource present_source,
                                 std::uint64_t* out_present_read_event = nullptr);
@@ -7666,41 +7673,31 @@ PadInput DirectMetalBackend::ReadHostPadInput(unsigned slot, bool keyboard) cons
     constexpr std::uint32_t kTouchPad = 0x00100000u;
 
     // 1. Keyboard (macOS hardware virtual keyCodes — layout-independent).
-    const auto key = [&](std::uint16_t code) -> bool {
-        return keyboard && code < impl_->held_keys.size() && impl_->held_keys[code];
-    };
-    if (key(0x7E)) pad.buttons |= kUp;       // Up Arrow
-    if (key(0x7D)) pad.buttons |= kDown;     // Down Arrow
-    if (key(0x7B)) pad.buttons |= kLeft;     // Left Arrow
-    if (key(0x7C)) pad.buttons |= kRight;    // Right Arrow
-
-    if (key(0x24) || key(0x4C) || key(0x31) || key(0x06) || key(0x28)) pad.buttons |= kCross;    // Return/NumEnter/Space/Z/K
-    if (key(0x35) || key(0x33) || key(0x07) || key(0x25))              pad.buttons |= kCircle;   // Esc/Backspace/X/L
-    if (key(0x08) || key(0x26))                                        pad.buttons |= kSquare;   // C/J
-    if (key(0x09) || key(0x22))                                        pad.buttons |= kTriangle; // V/I
-    if (key(0x0C) || key(0x20))                                        pad.buttons |= kL1;       // Q/U
-    if (key(0x0E) || key(0x1F))                                        pad.buttons |= kR1;       // E/O
-    if (key(0x30) || key(0x2E) || key(0x23))                           pad.buttons |= kOptions;  // Tab/M/P
-    if (key(0x11) || key(0x2D))                                        pad.buttons |= kTouchPad; // T/N
-    if (key(0x03))                                                     pad.buttons |= kL3;       // F
-    if (key(0x05))                                                     pad.buttons |= kR3;       // G
-
-    if (key(0x12) || (keyboard && (impl_->modifier_flags & NSEventModifierFlagOption))) { // 1 or Option -> L2 (brake)
-        pad.l2 = 255;
-        pad.buttons |= kL2;
+    static const HostKeys keys = [] {
+        const char* chosen = std::getenv("ARMGT_KEYS");
+        if (chosen && *chosen) {
+            if (auto parsed = HostKeys::Parse(chosen)) return *std::move(parsed);
+            std::fprintf(stderr, "[armgt-input] Ignored an invalid ARMGT_KEYS\n");
+        }
+        return *HostKeys::Parse(kDefaultKeys);
+    }();
+    HostKeys::State typed;
+    if (keyboard) {
+        typed = keys.Read([&](std::uint8_t code) {
+            switch (code) { // Modifiers have no key events. Left and right count as one key.
+            case 0x38: return (impl_->modifier_flags & NSEventModifierFlagShift) != 0;
+            case 0x3A: return (impl_->modifier_flags & NSEventModifierFlagOption) != 0;
+            case 0x3B: return (impl_->modifier_flags & NSEventModifierFlagControl) != 0;
+            default: return static_cast<bool>(impl_->held_keys[code]);
+            }
+        });
     }
-    if (key(0x14) || key(0x0F) || (keyboard && (impl_->modifier_flags & NSEventModifierFlagShift))) { // 3/R/Shift -> R2 (throttle)
-        pad.r2 = 255;
-        pad.buttons |= kR2;
-    }
-
-    // WASD -> Left Stick (and menu cursor navigation).
-    const int kb_lx = (key(0x02) ? 1 : 0) - (key(0x00) ? 1 : 0); // D - A
-    const int kb_ly = (key(0x01) ? 1 : 0) - (key(0x0D) ? 1 : 0); // S - W
-    if (kb_lx < 0) pad.sticks[0] = 0;
-    else if (kb_lx > 0) pad.sticks[0] = 255;
-    if (kb_ly < 0) pad.sticks[1] = 0;
-    else if (kb_ly > 0) pad.sticks[1] = 255;
+    pad.buttons = typed.buttons;
+    pad.l2 = typed.l2;
+    pad.r2 = typed.r2;
+    const int kb_lx = typed.x, kb_ly = typed.y;
+    if (kb_lx) pad.sticks[0] = kb_lx < 0 ? 0 : 255;
+    if (kb_ly) pad.sticks[1] = kb_ly < 0 ? 0 : 255;
 
     // 2. GameController.framework (DualShock 4 Bluetooth/USB, DualSense, Xbox, MFi).
     @autoreleasepool {
@@ -9578,6 +9575,16 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
             ArchiveReboundDepths(backing.address, guest_bytes);
         }
     }
+    // GT7 can reserve far more memory than a target's pixels need, and keep depth in the rest. Padding supplies no
+    // pixels, so such depth only has to be set aside.
+    if (const auto used = backing.UsedMacroTiles(); used && padded && !reload_guest && !has_covering_retained_color &&
+        existing == frame.colors.end() && !has_pending_depth_after && OverlapsRetainedDepth(backing.address, guest_bytes)) {
+        bool holds_pixels = false;
+        for (std::size_t row = 0; row < used->rows && !holds_pixels; ++row) {
+            holds_pixels = OverlapsRetainedDepth(backing.address + row * used->stride, used->bytes);
+        }
+        if (!holds_pixels) ArchiveReboundDepths(backing.address, guest_bytes);
+    }
     const bool depth_alias = reload_guest || ((padded || loads_guest_color) && (has_pending_depth_after ||
         (!discard_contents && !has_covering_retained_color && existing == frame.colors.end() &&
          OverlapsRetainedDepth(backing.address, guest_bytes))));
@@ -9598,7 +9605,7 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
                 else ++s_l5647_race;
                 std::fprintf(stderr,
                              "%s addr=%#llx %ux%u slices=%u bytes=%zu enc=%u tile=%u discard=%d depth_alias=%d padded=%d "
-                             "ov_ct=%d ov_cb=%d ov_rd=%d pend_d=%d\n",
+                             "ov_ct=%d ov_cb=%d ov_rd=%d pend_d=%d pitch=%u\n",
                              log_race ? "[live-L5647-race]" : "[live-L5191]",
                              static_cast<unsigned long long>(backing.address), backing.width, backing.height,
                              backing.slices.End(), guest_bytes, static_cast<unsigned>(backing.encoding),
@@ -9607,7 +9614,7 @@ NativeRasterFrame::Color* DirectMetalBackend::Impl::PrepareColorAttachment(
                              OverlapsRetainedComputeTexture(backing.address, guest_bytes) ? 1 : 0,
                              OverlapsRetainedComputeBuffer(backing.address, guest_bytes) ? 1 : 0,
                              OverlapsRetainedDepth(backing.address, guest_bytes) ? 1 : 0,
-                             pending_depth_writes() ? 1 : 0);
+                             pending_depth_writes() ? 1 : 0, backing.pitch);
                 for (const auto& rd : retained_depths) {
                     if (!rd.Available()) continue;
                     if (!rd.attachment.Overlaps(backing.address, guest_bytes) &&
@@ -22900,6 +22907,7 @@ id<MTLTexture> DirectMetalBackend::Impl::AssembleMixedImage(
                              OverlapsRetainedComputeBuffer(r0.address, r0.size) ? 1 : 0);
             }
         }
+        const auto read_start = MonotonicNs();
         const bool materialized = frame ? MaterializeRasterSampleBacking(*frame, raw_reads) :
             std::ranges::all_of(raw_reads, [&](const auto& read) {
                 return DownloadComputeBacking(read.address, read.size, true);
@@ -22907,6 +22915,17 @@ id<MTLTexture> DirectMetalBackend::Impl::AssembleMixedImage(
         if (!materialized) {
             last_error = first_overlap + ": " + last_error;
             return nil;
+        }
+        // Waiting for the GPU here costs a frame. Name the image, so the wait can be avoided.
+        if (const auto elapsed = MonotonicNs() - read_start; elapsed > 8'000'000) {
+            static std::uint32_t slow_reads = 0;
+            if (slow_reads++ < 12 || slow_reads % 256 == 0) {
+                std::fprintf(stderr, "[armgt-slow-read] %.1f ms for image %#llx %ux%u mips=%zu layers=%u in %s, %zu reads from %#llx (%llu bytes): %s\n",
+                             double(elapsed) / 1e6, static_cast<unsigned long long>(image.address), image.mips.front().width,
+                             image.mips.front().height, image.mips.size(), image.layers, frame ? "a draw" : "compute", raw_reads.size(),
+                             static_cast<unsigned long long>(raw_reads.front().address),
+                             static_cast<unsigned long long>(raw_reads.front().size), first_overlap.c_str());
+            }
         }
     }
     const bool use_side_cb = frame && frame->active_pass.encoder != nil &&
@@ -32436,11 +32455,18 @@ bool DirectMetalBackend::Impl::DrainComputeQueues(DirectMetalBackend& backend, Q
                         last_error.clear();
                         return false;
                     }
-                    std::fprintf(stderr, "[armgt-metal] %s queue %u stopped at shader %#llx: %s\n",
-                                 source, vqueue_id, static_cast<unsigned long long>(op.shader_address),
-                                 last_error.c_str());
-                    FailComputeQueue(queue);
-                    return false;
+                    // GT7 can leave stale words in a resource slot. A stopped queue never signals its later
+                    // fences and freezes the game, so leave out this dispatch and keep the queue in order.
+                    if (compute_dispatches_skipped.fetch_add(1, std::memory_order_relaxed) < 32) {
+                        std::fprintf(stderr, "[armgt-metal] %s queue %u skipped a dispatch of shader %#llx: %s\n",
+                                     source, vqueue_id, static_cast<unsigned long long>(op.shader_address),
+                                     last_error.c_str());
+                    }
+                    queue.compile_read_retries = 0;
+                    if (!flush_queue_compute()) return false;
+                    queue.pending_ops.pop_front();
+                    did_work = true;
+                    return true;
                 }
                 if (queue.compile_read_retries) {
                     std::fprintf(stderr, "[armgt-compute-input] queue=%u recovered=%u shader=%#llx\n",
@@ -32689,7 +32715,41 @@ id<MTLTexture> DirectMetalBackend::Impl::ScanoutSourceTexture(
         bytes_view.encoding = MetalColorEncoding::Unorm;
         source = [source newTextureViewWithPixelFormat:ColorPixelFormat(bytes_view)];
     }
+    for (const auto& slot : vo_slots) {
+        if (!slot || !color.surface.AliasesVideoOut(*slot)) continue;
+        // The texture carries the size of its visible part to CropToVisible().
+        const bool part = slot->width < source.width || slot->height < source.height;
+        objc_setAssociatedObject(source, &kVisibleSize, part ? [NSValue valueWithSize:NSMakeSize(slot->width, slot->height)] : nil,
+                                 OBJC_ASSOCIATION_RETAIN);
+        break;
+    }
     return source;
+}
+
+id<MTLTexture> DirectMetalBackend::Impl::CropToVisible(id<MTLCommandBuffer> commands, id<MTLTexture> source) {
+    NSValue* value = source ? objc_getAssociatedObject(source, &kVisibleSize) : nil;
+    if (!value) return source;
+    const auto width = static_cast<NSUInteger>(value.sizeValue.width), height = static_cast<NSUInteger>(value.sizeValue.height);
+    auto& target = visible_textures[visible_texture_index++ % visible_textures.size()];
+    if (!target || target.width != width || target.height != height || target.pixelFormat != source.pixelFormat) {
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
+                                                                                        width:width height:height mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        desc.storageMode = MTLStorageModePrivate;
+        target = [device newTextureWithDescriptor:desc];
+    }
+    id<MTLBlitCommandEncoder> blit = target ? [commands blitCommandEncoder] : nil;
+    if (!blit) return source;
+    // The launcher looks for this tag before it offers PS4 Pro graphics to a renderer.
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        std::fprintf(stderr, "[armgt-partial-scanout] Showing %lux%lu of %lux%lu\n", width, height, source.width, source.height);
+    });
+    [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1) toTexture:target destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    return target;
 }
 
 void DirectMetalBackend::Impl::RecordNativeScanout(int index, NativeScanout& scanout) {
@@ -33218,6 +33278,7 @@ bool DirectMetalBackend::Impl::EncodeAndCommitPresent(id<MTLCommandBuffer> comma
                                                      __strong id<MTLTexture>& out_capture_tex,
                                                      PresentSource present_source,
                                                      std::uint64_t* out_present_read_event) {
+    source = CropToVisible(commands, source);
     // Compute an aspect-ratio-preserving viewport inside `target` (letterbox/pillarbox with
     // pure black bars in fullscreen or arbitrarily resized windows so the image never stretches).
     const auto fit_viewport = [](id<MTLTexture> tex, id<MTLTexture> target) -> MTLViewport {
@@ -33579,6 +33640,7 @@ MetalTelemetry DirectMetalBackend::GetTelemetry() const {
         t.ace_dispatch_barriers = impl_->ace_dispatch_barriers.load(std::memory_order_relaxed);
         t.ace_queues_failed = impl_->ace_queues_failed.load(std::memory_order_relaxed);
         t.compute_inputs_recovered = impl_->compute_inputs_recovered.load(std::memory_order_relaxed);
+        t.compute_dispatches_skipped = impl_->compute_dispatches_skipped.load(std::memory_order_relaxed);
         t.graphics_scanouts_completed = impl_->graphics_scanouts_completed.load(std::memory_order_relaxed);
         t.graphics_submissions_rejected =
             impl_->graphics_submissions_rejected.load(std::memory_order_relaxed);

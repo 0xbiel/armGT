@@ -2748,8 +2748,16 @@ std::optional<MetalVerifiedRasterPrograms> BuildRasterPrograms(
     runtime.Initialize(Shader::HwStage::Vertex, Shader::SwStage::Vertex);
     SetVertexOutputs(runtime.hw.vs, state.shaders);
     if (runtime.hw.vs.clip_disable || runtime.hw.vs.user_clip_plane_mask) {
-        error = "Metal raster does not support window-space coordinates or user clip planes";
-        return std::nullopt;
+        // Metal always clips to the view volume and has no plane registers. Rejecting the draw would lose the
+        // whole frame, so draw it with normal clipping. At worst it covers some extra pixels.
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::fprintf(stderr, "[armgt-metal] Drawing with normal clipping (clip=%#x viewport=%#x outputs=%#x vs=%#llx)\n",
+                         state.shaders.clipper_control, state.viewport.control, state.shaders.vs_output_control,
+                         static_cast<unsigned long long>(state.Program(Stage::Vs).Address()));
+        }
+        runtime.hw.vs.clip_disable = false;
+        runtime.hw.vs.user_clip_plane_mask = 0;
     }
     runtime.sw.vs.vertex_sgpr_offset = state.shaders.vertex_sgpr_offset;
     runtime.sw.vs.instance_sgpr_offset = state.shaders.instance_sgpr_offset;

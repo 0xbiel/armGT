@@ -345,17 +345,20 @@ struct Launcher: View {
     @AppStorage("resolution") var resolution = OutputResolution.hd1080
     @AppStorage("upscaler") var upscaler = Upscaler.off
     @AppStorage("frameGeneration") var frameGeneration = false
+    @AppStorage("keyMap") var keyMap = ""
+    @AppStorage("proGraphics") var proGraphics = ProGraphics.off
     @AppStorage("checkout") var checkout = ""
     @AppStorage("trustedPaths") var trustedPaths = Data()
     @State private var showTrust = false
     enum Page: String, CaseIterable {
-        case overview = "Overview", lan = "LAN Battle", files = "Game files", graphics = "Graphics", storage = "Storage"
+        case overview = "Overview", lan = "LAN Battle", files = "Game files", graphics = "Graphics", controls = "Controls", storage = "Storage"
         var symbol: String {
             switch self {
             case .overview: "square.grid.2x2"
             case .lan: "person.2.wave.2"
             case .files: "folder"
             case .graphics: "display"
+            case .controls: "keyboard"
             case .storage: "internaldrive"
             }
         }
@@ -394,7 +397,22 @@ struct Launcher: View {
     }
     var graphicsOptions: GraphicsOptions {
         let size = resolution.size(screenPixels: screenPixels)
-        return GraphicsOptions(width: size.width, height: size.height, upscaler: upscaler, frameGeneration: frameGeneration)
+        return GraphicsOptions(width: size.width, height: size.height, pro: proAvailable ? proGraphics : .off,
+                               upscaler: upscaler, frameGeneration: frameGeneration)
+    }
+    var proAvailable: Bool { renderer == .main && players.mode == .solo }
+    var proDetail: String {
+        if renderer != .main { return "PS4 Pro graphics need the shadGT renderer." }
+        if players.mode != .solo { return "PS4 Pro graphics are available with one player." }
+        switch proGraphics {
+        case .off: return "GT7 uses its standard PS4 graphics at 1920 × 1080."
+        case .hd1080: return "GT7 uses its PS4 Pro graphics at 1920 × 1080."
+        case .qhd, .qhdPlus:
+            let size = resolution.size(screenPixels: screenPixels)
+            let detail = "GT7 uses its PS4 Pro graphics at \(proGraphics == .qhd ? "2560 × 1440" : "3200 × 1800"). Slower than standard graphics, and it needs more memory."
+            return size.height < proGraphics.rawValue
+                ? detail + " Your output resolution is \(size.width) × \(size.height), so the image is scaled down to fit." : detail
+        }
     }
     var hasGameCodeTools: Bool { Bundle.main.url(forResource: "fuse_stage", withExtension: "py", subdirectory: "cpu") != nil }
     var hasRuntimeUpdate: Bool { Bundle.main.url(forResource: "runtime", withExtension: "a") != nil }
@@ -408,7 +426,7 @@ struct Launcher: View {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
                 data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, joinFunctions: fasterGameCode, players: players,
-                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, tools: GameTools.bundled)
+                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, keys: keyMap, tools: GameTools.bundled)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -637,6 +655,12 @@ struct Launcher: View {
                         case .lan: lanPage
                         case .files: files
                         case .graphics: graphics
+                        case .controls:
+                            heading("Controls", "Changes apply the next time you press Play. Controllers and wheels aren’t affected.")
+                            if renderer != .main {
+                                Label("These keys need the shadGT renderer. Direct uses the default keys.", systemImage: "info.circle").font(.callout).panel()
+                            }
+                            ControlsEditor(text: $keyMap).disabled(busy)
                         case .storage: storage
                         }
                     }.padding(26).frame(maxWidth: 850).frame(maxWidth: .infinity)
@@ -1088,6 +1112,8 @@ struct Launcher: View {
     }
     private func buildStage() {
         guard !busy, let tools = GameTools.bundled else { return }
+        let missing = MissingTool.find()
+        guard missing.isEmpty else { app.notice = MissingTool.message(missing); return }
         Session.clearQuarantine(tools.compiler.resolvingSymlinksInPath().path)
         Session.clearQuarantine(tools.resources.appendingPathComponent("cpu").path)
         app.buildStage(config, tools: tools) { stage = $0; validationID += 1 }
@@ -1160,8 +1186,18 @@ struct Launcher: View {
                     }
                 }
             }
-            Text("GT7 renders at 1920 × 1080 and always runs fullscreen. Higher output resolutions are filled in by the upscaler, or by plain scaling when upscaling is off.")
+            Text("GT7 renders at 1920 × 1080 unless you choose a higher PS4 Pro setting, and always runs fullscreen. Higher output resolutions are filled in by the upscaler, or by plain scaling when upscaling is off.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Text("PS4 Pro graphics · Experimental").font(.headline)
+            Picker("PS4 Pro graphics", selection: $proGraphics) {
+                ForEach(ProGraphics.allCases) { Text($0.label).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().disabled(!proAvailable)
+            Text(proDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if proAvailable && proGraphics != .off {
+                Text("The first time you visit a track or scene, some objects can be black until their new shaders are ready.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             Text("Upscaling").font(.headline)
             Picker("Upscaling", selection: $upscaler) {
@@ -1249,7 +1285,7 @@ struct Launcher: View {
     }
 }
 
-private extension View {
+extension View {
     func panel() -> some View {
         padding(18).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
@@ -1643,9 +1679,10 @@ struct StageRow: View {
     let stopping, ready: Bool
     let start, cancel: () -> Void
     @State private var confirm = false
+    @State private var missing: [MissingTool] = []
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 10) {
             if let build {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -1661,7 +1698,7 @@ struct StageRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Button(stage.isEmpty ? "Build Stage…" : "Rebuild Stage…") { confirm = true }.disabled(!ready)
+                    Button(stage.isEmpty ? "Build Stage…" : "Rebuild Stage…") { confirm = true }.disabled(!ready || !missing.isEmpty)
                 }
                 .confirmationDialog(stage.isEmpty ? "Build your native stage?" : "Rebuild your native stage?", isPresented: $confirm) {
                     Button(stage.isEmpty ? "Build" : "Rebuild", action: start)
@@ -1671,13 +1708,50 @@ struct StageRow: View {
                          ? "armGT translates your own game files and saves the result in its data folder. It takes 10 to 40 minutes, depending on your Mac, and needs about 5 GB of free space."
                          : "armGT translates your own game files again and saves the result next to your current stage. It takes 10 to 40 minutes, depending on your Mac, and needs about 5 GB of free space. Your current stage, saves and shaders stay as they are.")
                 }
+                if !missing.isEmpty { MissingToolsNote(missing: missing) }
             }
         }.padding(.leading, 36)
+        .task { await check() }
+        // Coming back from Terminal, or from Apple’s installer.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await check() } }
     }
+    private func check() async { missing = await Task.detached { MissingTool.find() }.value }
     private var detail: String {
         if stage.isEmpty { return "Your game’s code, translated for Mac. Choose your game folder, then build it here. It needs the decrypted ELF files in the game’s elf folder." }
         return StageBuild.version(of: stage) < StageBuild.codeVersion
             ? "This stage was built by an older armGT. Rebuild it to get every fix in this version. It’s optional if your game runs well."
             : "This stage has the current game code. You only need to rebuild it if something is wrong with it."
+    }
+}
+
+/// Says exactly what to install before a stage can be built, with commands to copy.
+struct MissingToolsNote: View {
+    let missing: [MissingTool]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(missing.count == 1 ? "Install \(missing[0].name) to build a stage" : "Install these to build a stage", systemImage: "exclamationmark.triangle.fill")
+                .fontWeight(.medium).foregroundStyle(.orange)
+            ForEach(missing, id: \.self) { tool in
+                VStack(alignment: .leading, spacing: 4) {
+                    if missing.count > 1 { Text(tool.name).font(.callout) }
+                    HStack {
+                        Text(tool.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(tool.command, forType: .string)
+                        }.accessibilityLabel("Copy the command for \(tool.name)")
+                    }
+                    if tool == .freeType && !Session.executable(MissingTool.homebrew) {
+                        Text("This needs Homebrew. Install it from [brew.sh](https://brew.sh) first.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text("Paste \(missing.count == 1 ? "the command" : "each command") into Terminal and wait for it to finish. armGT checks again when you come back.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 }
