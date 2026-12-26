@@ -16,17 +16,10 @@ if [[ -e $stage || -L $stage ]]; then
   fi
   fail "Destination exists without a complete stage at $stage. Its contents were left untouched."
 fi
-[[ -f $elf/eboot.bin && -d $elf/sce_module ]] || fail 'Select an ELF folder with eboot.bin and sce_module/, not a package or a firmware folder.'
-python3 - "$elf" <<'PY'
-import sys
-from pathlib import Path
-if sys.version_info < (3,10): sys.exit('Python 3.10 or later is required.')
-root=Path(sys.argv[1]); modules=list((root/'sce_module').glob('*.prx'))
-if not modules: sys.exit('Missing game modules in sce_module/.')
-for src in [root/'eboot.bin',*modules]:
-    with src.open('rb') as f:
-        if f.read(4)!=b'\x7fELF': sys.exit(f'{src.name} is not a decrypted ELF. Supply your own prepared files.')
-PY
+python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || fail 'Python 3.10 or later is required.'
+# Converts the game's own files if there is no elf folder yet.
+python3 cpu-arm64/game_elf.py "$elf" || fail 'Select the elf folder inside your game folder, not a package or a firmware folder.'
+[[ -f $elf/eboot.bin && -n $(find "$elf/sce_module" -name '*.prx' -print -quit 2>/dev/null) ]] || fail 'The elf folder needs eboot.bin and sce_module/*.prx.'
 for tool in cmake meson ninja git xcrun brew; do command -v "$tool" >/dev/null || fail "Missing $tool. See the CPU setup guide."; done
 [[ -f /opt/homebrew/lib/libfreetype.dylib && -d /opt/homebrew/include/freetype2 ]] || fail 'Install FreeType with brew install freetype.'
 export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)

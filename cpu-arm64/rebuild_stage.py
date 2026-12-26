@@ -4,6 +4,7 @@
     rebuild_stage.py ELF_FOLDER NEW_STAGE --compiler armgt-recompile --runtime runtime.a --font fonts.o --build N
                      [--old OLD_STAGE]
 
+ELF_FOLDER is `elf` in the game folder. If it's missing, it is made from the game's own eboot.bin and modules, see game_elf.py.
 An old stage is only read, to check that ELF_FOLDER is the game it was built from. NEW_STAGE appears only when it is complete. Prints "PROGRESS <0-1000> <text>" lines,
 and "ERROR <text>" before a failed exit. SIGINT or SIGTERM cancels and removes everything it wrote.
 """
@@ -47,13 +48,6 @@ def workers():
 
 def check(old, elf, new):
     """Everything that can be known before spending minutes on it."""
-    sources = [elf / "eboot.bin", *sorted((elf / "sce_module").glob("*.prx"))]
-    if len(sources) < 2 or not sources[0].is_file():
-        raise ValueError("The game folder needs elf/eboot.bin and elf/sce_module with the game’s .prx files.")
-    for source in sources:
-        with source.open("rb") as f:
-            if f.read(4) != b"\x7fELF":
-                raise ValueError(f"{source.name} isn’t a decrypted ELF file. armGT can’t decrypt game files.")
     if new.exists() or new.is_symlink():
         raise ValueError(f"{new.name} already exists.")
     if not os.access(new.parent, os.W_OK):
@@ -65,6 +59,11 @@ def check(old, elf, new):
     import armgt_runtime_update as runtime
     if not runtime.FREETYPE.is_file():
         raise ValueError("Install FreeType first: run brew install freetype in Terminal.")
+    import game_elf
+    game_elf.prepare(elf, lambda text: say(5, text))
+    if not any((elf / "sce_module").glob("*.prx")):
+        raise ValueError("The elf folder needs eboot.bin and sce_module with the game’s .prx files.")
+    game_elf.check(elf)
     if not old:
         return
     if not (old / "armgt-game").is_file() or not (old / "image-1-0.bin").is_file():
@@ -167,11 +166,15 @@ def main():
     new = args.new.parent.resolve() / args.new.name
     try:
         if not args.inside:
+            # Cancel also has to clean up while files are being converted.
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
             check(old, elf, new)
             return supervise([sys.executable, *sys.orig_argv[1:]] if hasattr(sys, "orig_argv") else
                              [sys.executable, "-E", "-s", "-B", "-u", *sys.argv], new)
         build(elf, args.inside, compiler, args.runtime.resolve(), args.font.resolve(), args.build, args.jobs)
         return 0
+    except KeyboardInterrupt:
+        return 130
     except subprocess.CalledProcessError as error:
         print(f"ERROR {Path(str(error.cmd[0])).name} failed while building the stage. Details are in stage.log.", flush=True)
     except (ValueError, OSError, StopIteration) as error:

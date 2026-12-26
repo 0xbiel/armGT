@@ -11,7 +11,7 @@ brew install cmake python meson ninja llvm freetype
 bash macos/prepare-stage.sh "/path/to/Game/elf"
 ```
 
-The input must contain a decrypted `eboot.bin` and matching `sce_module/*.prx`. This does not unpack a ZIP or PKG. The helper uses LLVM 22 or 23 (`LLVM_PREFIX` selects the installation), builds patched Rellume, prepares fallback fonts and compiles the full stage with two jobs by default. `CMAKE_BUILD_PARALLEL_LEVEL` sets the job count. The first run needs network access. Without `ARMGT_SHADGT_DIR` the helper fetches a pinned shadGT **runtime** checkout, not a graphics compiler for main.
+If there is no `elf` folder yet, it is made from the `eboot.bin` and `sce_module/*.prx` of a decrypted dump in `Game`. `game_elf.py` does this and never decrypts anything. This does not unpack a ZIP or PKG. The helper uses LLVM 22 or 23 (`LLVM_PREFIX` selects the installation), builds patched Rellume, prepares fallback fonts and compiles the full stage with two jobs by default. `CMAKE_BUILD_PARALLEL_LEVEL` sets the job count. The first run needs network access. Without `ARMGT_SHADGT_DIR` the helper fetches a pinned shadGT **runtime** checkout, not a graphics compiler for main.
 
 Choose `local/native-cpu-tools/aot-stage` as **Native stage**. Keep the checkout and `Game/elf` available for on-demand compilation. The helper accepts an optional second argument for an unused absolute output path. Never publish the stage, game, local dependencies or caches.
 

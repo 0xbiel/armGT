@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.18 · December 26, 2026
+
+- **Build Stage no longer needs a prepared `elf` folder.** It converts `eboot.bin`, `sce_module` and GT7’s wheel driver from your own decrypted dump, and saves them in a new `elf` folder inside the game folder (about 110 MB). Your own files aren’t changed, and an `elf` folder you already have is still used as it is. armGT still can’t decrypt game files, but it now names the file that is encrypted or damaged.
+- You don’t need to rebuild your stage.
+
 ## 0.3.17 · December 24, 2026
 
 - **Fixed the crash when a Music Rally level loads.** GT7 links hundreds of drawing lists together there, and the renderer ran out of stack space following them. The first start of a level can stay black for a while, once, while some game code is prepared.

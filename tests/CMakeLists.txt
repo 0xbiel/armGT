@@ -157,6 +157,8 @@ if(ARMGT_HAVE_SHADGT_ARM64)
         if(Python3_Interpreter_FOUND)
             add_test(NAME arm64_native_launch COMMAND "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/test_native_launch.py")
+            add_test(NAME game_elf COMMAND "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/test_game_elf.py")
             add_test(NAME metal_offline_selection COMMAND "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/test_precompile_metal_libraries.py")
             add_test(NAME metal_shader_preparation COMMAND "${Python3_EXECUTABLE}"

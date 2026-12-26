@@ -32,7 +32,7 @@ Choose **shadGT** for gameplay. The download does not include game files, a nati
 
 | Choose | What to select |
 | --- | --- |
-| Game folder | Your **extracted game**, the parent of `sce_sys/param.sfo`, with the rest of the game data. Not a ZIP or just the `elf` folder. To start from a `.pkg`, see [Install from your own package](#install-from-your-own-package). |
+| Game folder | Your **extracted game**, the parent of `sce_sys/param.sfo`, with the rest of the game data. Not a ZIP. To start from a `.pkg`, see [Install from your own package](#install-from-your-own-package). |
 | Native stage | A matching folder containing `armgt-game`, `image-*.bin` and `runtime/libarmgt_runtime.dylib`. [Make one below](#build-your-native-stage) if needed. |
 | shadGT renderer | Selected automatically in the release. For a source build, choose `build/main/daemon/armGT Renderer.app`. |
 
@@ -79,16 +79,19 @@ To package just the launcher and its matching source, run `bash macos/package.sh
 
 ## Build your native stage
 
-**Skip this if you have a matching stage.** The stage is your game’s own code, translated for Mac on your Mac. Supply your own prepared, decrypted ELF files from the tested game version. armGT can’t decrypt them:
+**Skip this if you have a matching stage.** The stage is your game’s own code, translated for Mac on your Mac. It needs `eboot.bin` and `sce_module` from a **decrypted** dump of your own copy, in the tested game version:
 
 ```text
 Game/
   sce_sys/param.sfo
-  elf/
-    eboot.bin
-    sce_module/*.prx
+  eboot.bin
+  sce_module/*.prx
   …other game files
 ```
+
+**Build Stage** converts these files to ELF by itself and saves them in a new `elf` folder inside the game folder (about 110 MB). Your own files aren’t changed. If you already have an `elf` folder with `eboot.bin` and `sce_module/*.prx`, armGT uses that instead.
+
+armGT can’t decrypt game files. If it says that a file is still encrypted, you need a decrypted dump from your own console. This also applies to files from **Install from package**.
 
 1. Install Xcode command line tools with `xcode-select --install` and FreeType with `brew install freetype`.
 2. In armGT, open **Game files** and choose your game folder.
@@ -116,7 +119,7 @@ Updating the app can’t change the game code that was compiled into your stage.
 
 This needs Xcode command line tools and Homebrew FreeType, as runtime updates do, but no source checkout. Your old stage, saves and shaders stay as they are. Once the new stage works, you can delete the old one. **Cancel** removes the unfinished stage. If it fails, see `stage.log` in the data folder.
 
-With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.17` and `prepare-stage.sh` with a new folder as its second argument.
+With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.18` and `prepare-stage.sh` with a new folder as its second argument.
 
 **If XProtect blocks compilation**, stop and keep macOS security protections enabled. Do not run any partial output. Save the alert and the matching XProtect event from Console. In a bug report, include the macOS version and build, armGT revision, LLVM version, last build phase, timestamp and the name of the blocked process or file if shown. Redact personal paths and leave out game files. A clean scan from another tool cannot establish that the alert is a false positive.
 

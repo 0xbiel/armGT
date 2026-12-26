@@ -1788,7 +1788,7 @@ struct StageRow: View {
     }
     private func check() async { missing = await Task.detached { MissingTool.find() }.value }
     private var detail: String {
-        if stage.isEmpty { return "Your game’s code, translated for Mac. Choose your game folder, then build it here. It needs the decrypted ELF files in the game’s elf folder." }
+        if stage.isEmpty { return "Your game’s code, translated for Mac. Choose your game folder, then build it here. It needs a decrypted dump, and converts the game’s code files by itself." }
         return StageBuild.version(of: stage) < StageBuild.codeVersion
             ? "This stage was built by an older armGT. Rebuild it to get every fix in this version. It’s optional if your game runs well."
             : "This stage has the current game code. You only need to rebuild it if something is wrong with it."

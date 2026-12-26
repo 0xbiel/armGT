@@ -17,7 +17,7 @@ cat > "$src/README.md" <<'GUIDE'
 On an Apple Silicon Mac with Xcode run `bash macos/build.sh --launcher-only`, then `open build/armGT.app`.
 The app needs Python 3 and a separately built armGT renderer, extracted game and native stage. This source archive contains only the launcher. See the full armGT project for CPU staging and renderer builds.
 
-Test without a game: `mkdir -p build && xcrun swiftc -parse-as-library macos/Session.swift macos/StageBuild.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/SessionTests.swift -o build/session-tests && build/session-tests`.
+Test without a game: `mkdir -p build && xcrun swiftc -parse-as-library macos/Session.swift macos/StageBuild.swift macos/KeyMap.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/SessionTests.swift -o build/session-tests && build/session-tests`.
 GUIDE
 # Build from the exact source to be shipped, not an existing .app in the build tree.
 ARMGT_BUILD_ROOT="$tmp/compiled" bash "$src/macos/build.sh" --launcher-only

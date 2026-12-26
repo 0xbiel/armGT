@@ -574,7 +574,7 @@ struct Session {
             guard Self.folder(checkout), Self.executable(python), Self.readable(jitScript), Self.executable(compiler) else {
                 return "Choose the armGT source folder used to prepare the stage, or clear Compiler checkout."
             }
-            guard Self.readable(game + "/elf/eboot.bin") else { return "On-demand compilation needs elf/eboot.bin inside the game folder." }
+            guard Self.readable(game + "/elf/eboot.bin") else { return "On-demand compilation needs elf/eboot.bin inside the game folder. Build Stage creates it." }
         }
         if !fonts.isEmpty && !Self.folder(fonts) { return "Reconnect or clear the optional fonts folder." }
         if !modules.isEmpty && !Self.folder(modules) { return "Reconnect or clear the optional modules folder." }
