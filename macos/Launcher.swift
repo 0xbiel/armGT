@@ -347,6 +347,7 @@ struct Launcher: View {
     @AppStorage("frameGeneration") var frameGeneration = false
     @AppStorage("keyMap") var keyMap = ""
     @AppStorage("gameLanguage") var gameLanguage = ""
+    @AppStorage("speedUnit") var speedUnit = SpeedUnit.game
     @AppStorage("proGraphics") var proGraphics = ProGraphics.off
     @AppStorage("checkout") var checkout = ""
     @AppStorage("trustedPaths") var trustedPaths = Data()
@@ -427,7 +428,7 @@ struct Launcher: View {
         Session(game: game, stage: stage, daemon: renderer == .main ? mainPath : directPath,
                 fonts: fonts, modules: modules, checkout: checkout, renderer: renderer, hud: hud, workers: workers,
                 data: root.appendingPathComponent(renderer.folder), graphics: graphicsOptions, updateRuntime: hasRuntimeUpdate && autoRuntimeUpdates, joinFunctions: fasterGameCode, players: players,
-                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, keys: keyMap, language: gameLanguage, tools: GameTools.bundled)
+                lan: renderer == .main && players.mode == .solo ? playerLAN : PrivateLAN(), waitForShaders: waitForShaders, sharedMemory: sharedMemory, keys: keyMap, language: gameLanguage, speedUnit: speedUnit, tools: GameTools.bundled)
     }
     var launchPaths: [String] { [stage, config.daemon, checkout, dataRoot].filter { !$0.isEmpty } }
     var selection: Data { (try? JSONEncoder().encode(launchPaths)) ?? Data() }
@@ -1048,6 +1049,12 @@ struct Launcher: View {
                     Text("Same as Mac").tag("")
                     Divider()
                     ForEach(GameLanguage.all, id: \.code) { Text($0.title).tag($0.code) }
+                }.fixedSize().frame(width: 230, alignment: .trailing)
+            }
+            SettingRow(title: "Units", detail: autoRuntimeUpdates ? "For speed and distance, from the next time you press Play. GT7 uses miles in English."
+                                                                 : "Turn on Update runtime on Play under Game files to use this.") {
+                Picker("Units", selection: $speedUnit) {
+                    ForEach(SpeedUnit.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.fixedSize().frame(width: 230, alignment: .trailing)
             }
         }.panel().disabled(busy || driverFolder != config.data)

@@ -506,10 +506,17 @@ id<MTLTexture> MakeMetalSampledDepthView(id<MTLCommandBuffer> commands, id<MTLTe
     const auto& [first, count] = sample.slices;
     if (!sample.crop) {
         const bool array = sample.type == MetalGuestTextureType::Texture2DArray;
-        if (array && first == 0 && count == source.arrayLength) return source;
+        // After a lost frame the image can have fewer layers than GT7 samples. Metal aborts on a view
+        // of missing ones, and a shader that asks for them gets the last layer anyway.
+        const auto layers = first < source.arrayLength ? std::min<NSUInteger>(count, source.arrayLength - first) : 0;
+        if (!layers) {
+            error = "Sampled Metal depth slice does not exist";
+            return nil;
+        }
+        if (array && first == 0 && layers == source.arrayLength) return source;
         id<MTLTexture> view = [source newTextureViewWithPixelFormat:source.pixelFormat
             textureType:array ? MTLTextureType2DArray : MTLTextureType2D
-                 levels:NSMakeRange(0, 1) slices:NSMakeRange(first, count)];
+                 levels:NSMakeRange(0, 1) slices:NSMakeRange(first, layers)];
         if (!view) error = "Could not create sampled Metal depth slice view";
         return view;
     }

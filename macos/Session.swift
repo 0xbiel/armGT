@@ -119,6 +119,19 @@ struct GameLanguage: Equatable {
     }
 }
 
+/// GT7 chooses miles or kilometers by its language: English gets miles.
+enum SpeedUnit: String, CaseIterable {
+    case game = "", kilometres = "0", miles = "1"
+
+    var title: String {
+        switch self {
+        case .game: "Chosen by GT7"
+        case .kilometres: "Kilometers"
+        case .miles: "Miles"
+        }
+    }
+}
+
 struct DriverProfile: Codable, Equatable {
     var name = ""
     var country = ""
@@ -486,6 +499,7 @@ struct Session {
     var keys = ""
     /// A GameLanguage code, or empty to follow macOS.
     var language = ""
+    var speedUnit = SpeedUnit.game
     /// Compiles code the stage is missing while the game runs. A chosen checkout takes its place.
     var tools: GameTools?
     var synchronousShaders: Bool { renderer == .main && waitForShaders }
@@ -688,6 +702,7 @@ struct Session {
             if lan.host { env["ARMGT_LAN_HOST"] = "1" }
         }
         env["ARMGT_LANGUAGE"] = String(GameLanguage.id(for: language))
+        if speedUnit != .game { env["ARMGT_SPEED_UNIT"] = speedUnit.rawValue }
         if usesOwnKeys { env["ARMGT_KEYS"] = keys }
         if usesProGraphics { env.merge(graphics.pro.environment) { $1 } }
         env["ARMGT_METAL_COMPILE_THREADS"] = String(workers)

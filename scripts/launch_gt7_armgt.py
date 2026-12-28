@@ -801,6 +801,9 @@ def main() -> int:
                 finally:
                     if note:
                         note.unlink(missing_ok=True)
+            if args.update_runtime:
+                from armgt_runtime_update import prepare_switches
+                prepare_switches(binary, app0 / "elf/eboot.bin")
             two_players = os.environ.get("ARMGT_LOCAL_PADS") in ("independent", "mirror")
             debug_off = os.environ.get("ARMGT_DEBUG_SETTINGS") == "0"
             if two_players or debug_off:

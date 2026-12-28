@@ -24,6 +24,9 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     add_executable(test_aot_local_shop test_aot_local_shop.cpp)
     target_include_directories(test_aot_local_shop PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_local_shop COMMAND test_aot_local_shop)
+    add_executable(test_aot_race_display test_aot_race_display.cpp)
+    target_include_directories(test_aot_race_display PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
+    add_test(NAME aot_race_display COMMAND test_aot_race_display)
     add_executable(test_aot_local_style test_aot_local_style.cpp)
     target_include_directories(test_aot_local_style PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_local_style COMMAND test_aot_local_style)
@@ -169,6 +172,11 @@ if(ARMGT_HAVE_SHADGT_ARM64)
         if(Python3_Interpreter_FOUND)
             add_test(NAME arm64_native_launch COMMAND "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/test_native_launch.py")
+            add_test(NAME runtime_update COMMAND "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/test_runtime_update.py")
+            add_test(NAME jump_tables COMMAND "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/test_jump_tables.py")
+            set_tests_properties(jump_tables PROPERTIES SKIP_RETURN_CODE 77)
             add_test(NAME game_elf COMMAND "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/test_game_elf.py")
             add_test(NAME metal_offline_selection COMMAND "${Python3_EXECUTABLE}"

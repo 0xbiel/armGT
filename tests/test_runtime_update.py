@@ -154,5 +154,53 @@ class JoinFunctions(unittest.TestCase):
         self.assertFalse((self.stage / self.tool.FAILED).exists())
 
 
+
+class PrepareSwitches(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='test stage ')
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.binary = root / 'armgt-game'
+        self.cache = root / 'jit/key'
+        (root / 'runtime').mkdir()
+        (root / 'runtime/aot_image.inc').write_text('constexpr Address executable_base = 1099511627776;\n')
+        (root / 'jump_tables.py').write_text('')
+        self.addCleanup(patch.stopall)
+        patch.dict('os.environ', {'ARMGT_JIT_CACHE_DIR': str(self.cache), 'ARMGT_JIT_PYTHON': 'python',
+                                  'ARMGT_JIT_SCRIPT': str(root / 'jit_one.py')}).start()
+        self.output = b'library'
+        self.code = 0
+        self.run_tool = patch.object(subprocess, 'run', side_effect=self.compile).start()
+
+    def compile(self, args, **kwargs):
+        self.assertEqual(args[2:5], ['eboot.bin', '0x10000000000', 'switches'])
+        self.assertEqual(args[6:], ['--stage', str(self.binary)])
+        if self.output:
+            Path(args[5]).write_bytes(self.output)
+        return subprocess.CompletedProcess(args, self.code, 'Prepared 3 switch targets.\n', 'line\nno compiler\n')
+
+    def prepare(self):
+        updater.prepare_switches(self.binary, Path('eboot.bin'))
+        updater.prepare_switches(self.binary, Path('eboot.bin'))
+        self.run_tool.assert_called_once()
+        return sorted(p.name for p in self.cache.iterdir())
+
+    def test_once(self):
+        self.assertEqual(self.prepare(), ['switches-2.dylib'])
+
+    def test_complete_stage(self):
+        self.output = None
+        self.assertEqual(self.prepare(), ['switches-2.done'])
+
+    def test_failure_is_not_repeated(self):
+        self.output, self.code = None, 1
+        self.assertEqual(self.prepare(), ['switches-2.failed'])
+        self.assertIn('no compiler', (self.cache / 'switches-2.failed').read_text())
+
+    def test_older_tools_are_left_alone(self):
+        (self.binary.parent / 'jump_tables.py').unlink()
+        updater.prepare_switches(self.binary, Path('eboot.bin'))
+        self.run_tool.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()

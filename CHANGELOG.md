@@ -1,5 +1,13 @@
 # armGT releases
 
+## 0.3.20 · December 28, 2026
+
+- **Fewer long freezes, such as while a track loads.** Build Stage overlooked some of GT7’s code, about 1,500 small pieces. The game stopped to prepare each one the first time it needed it, which could take 25 seconds in a row. armGT now prepares them all together the first time you press Play, in about 15 seconds. Needs **Update runtime on Play**. You don’t need to rebuild your stage.
+- **Miles or kilometers.** A new **Units** setting on the **Overview** page. GT7 chooses by its language, so English always got miles. Needs **Update runtime on Play**.
+- **Weather Radar zooms in to 1 mile (1 km).** GT7 stops at 3 miles (5 km), which makes most tracks tiny.
+- **A GPU error no longer freezes the game.** After one, armGT refused every image that was being drawn at that moment, and every later frame that needed them. The picture broke and the game stopped for good. It now keeps the images and carries on, so you may see something wrong for a moment. Tested by imitating the error, because it didn’t happen on an M3 Pro. Needs shadGT.
+- **Fewer missing objects.** If a shader no longer fits its object once it’s ready, shadGT now leaves out that object for a moment, not everything drawn with it.
+
 ## 0.3.19 · December 28, 2026
 
 - **Livery Editor: saving works.** It could sit at 0% for minutes, or freeze the game for good. GT7 draws a livery on the GPU and reads it back, but got old memory instead. A painted car that took over a minute to save now takes a few seconds, and the design you saved is the one you get back. Needs shadGT.

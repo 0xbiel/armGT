@@ -964,6 +964,40 @@ void TestShaderSelection() {
         ARMGT_CHECK(stats.enqueued == 2 && stats.built == 2 && stats.failed == 0 && stats.skipped_draws >= 3 &&
                     stats.SerialFallbacks() == 0);
 
+        // A build that no longer matches its draw leaves out that draw only, and is not
+        // repeated for every later one.
+        {
+            MetalAsyncProgramCompiler idle{1, background, {}};
+            MetalGraphicsProgramIndex index;
+            MetalGraphicsProgramCompilers changed = parallel;
+            changed.async = &idle;
+            changed.async_can_defer = [](std::size_t) { return false; };
+            changed.parallel = {};
+            unsigned builds = 0;
+            const auto wrong = mixed[1].state.Program(Stage::Ps).words[4];
+            changed.patch = [&, patch = parallel.patch](const auto& memory, const auto& draw, std::string& message) {
+                auto built = patch(memory, draw, message);
+                if (built && draw.state.Program(Stage::Ps).words[4] == wrong) {
+                    ++builds;
+                    built->tess_config ^= 1u;
+                }
+                return built;
+            };
+            std::vector<MetalVerifiedTessellationPrograms> cache;
+            for (unsigned i = 0; i < 40; ++i) {
+                error.clear();
+                const auto partial = ResolveMetalGraphicsBatches(fixture.memory, {&mixed[1], 1}, raster, cache,
+                                                                 changed, error, nullptr, &index);
+                ARMGT_CHECK(partial && partial->empty() && cache.empty());
+            }
+            ARMGT_CHECK(builds >= 2 && builds <= 7);
+            // Without background builds a wrong program is still an error.
+            changed.async = nullptr;
+            ARMGT_CHECK(!ResolveMetalGraphicsBatches(fixture.memory, {&mixed[1], 1}, raster, cache, changed, error));
+            ARMGT_CHECK(error.find("do not match") != std::string::npos);
+            compile_count = serial_before;
+        }
+
         // A slow Metal build must leave a reader available for the next live descriptor.
         {
             std::atomic<bool> warming = false;

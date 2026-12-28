@@ -147,3 +147,46 @@ def join_functions(stage, elf, enabled, progress=None):
         # Before the final swap nothing in the stage has changed, so it still plays.
         result = f'Keeping the current game code: {exc}'
     print(f'[armGT game code] {result}', flush=True)
+
+
+# Raise it when cpu/jump_tables.py learns to find more.
+SWITCHES = 2
+
+
+def prepare_switches(binary, eboot):
+    """Compile the game code that this stage's builder overlooked, once.
+
+    Otherwise the game waits for each piece the first time it needs it, for example while a track loads.
+    """
+    env = {name: os.environ.get(f'ARMGT_JIT_{name}', '') for name in ('CACHE_DIR', 'PYTHON', 'SCRIPT')}
+    if not all(env.values()) or not Path(env['SCRIPT']).with_name('jump_tables.py').is_file():
+        return
+    cache = Path(env['CACHE_DIR'])
+    target = cache / f'switches-{SWITCHES}.dylib'
+    failed = cache / f'switches-{SWITCHES}.failed'
+    done = cache / f'switches-{SWITCHES}.done'
+    if target.is_file() or failed.is_file() or done.is_file():
+        return
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        # aot_image.inc names the address that the stage's code was built for.
+        image = (binary.parent / 'runtime/aot_image.inc').read_text(errors='replace')
+        base = re.search(r'constexpr Address executable_base\s*=\s*(0x[0-9a-fA-F]+|\d+)', image)
+        if not base:
+            raise ValueError('unrecognized stage')
+        print('[armGT game code] Preparing code that this stage lacks, once…', flush=True)
+        run = subprocess.run([env['PYTHON'], env['SCRIPT'], str(eboot), hex(int(base[1], 0)), 'switches', str(target),
+                              '--stage', str(binary)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+        if run.returncode:
+            raise ValueError(next(reversed(run.stderr.strip().splitlines()), 'unknown error')[:300])
+        if not target.is_file():
+            done.write_text('')
+        result = next(reversed(run.stdout.strip().splitlines()), 'Done.')
+    except Exception as exc:
+        # The game still compiles each piece when it needs it.
+        result = f'Skipped preparing code: {exc}'
+        try:
+            failed.write_text(f'{exc}\n')
+        except OSError:
+            pass
+    print(f'[armGT game code] {result}', flush=True)

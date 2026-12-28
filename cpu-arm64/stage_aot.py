@@ -28,6 +28,7 @@ from capstone import (
 from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_EFLAGS, X86_REG_RIP
 from elf_image import RELOC, Image
 from guest_memory import retail_memory_pools
+from jump_tables import enclosing, switch_targets
 
 # Written to runtime/armgt-code.txt. Raise it when a fix needs players to build a new stage, together
 # with StageBuild.codeVersion in macos/StageBuild.swift. 2: ordered vector and x87 memory accesses.
@@ -138,6 +139,15 @@ def startup_targets(images, roots, host_exports, instruction_limit, observed=(),
                     break
             base_cache[key] = found.pop() if len(found) == 1 else None
         return base_cache[key]
+    switch_cache = {}
+
+    def function_switches(current, start, seg, jump):
+        low, high = enclosing(sorted_starts, jump, start + seg.size)
+        if low not in switch_cache:
+            segments = [(current.base + s.start, s.data) for s in current.segments]
+            switch_cache[low] = switch_targets(seg.data, start, segments, low, min(high, start + seg.size), decoder)
+        return switch_cache[low].get(jump, ())
+
     scanned_slots = set()
     data = [(im.base + s.start, s.data) for im in images for s in im.segments]
     # Finish known startup paths and their immediate callees (including return
@@ -319,6 +329,10 @@ def startup_targets(images, roots, host_exports, instruction_limit, observed=(),
                             for dest in destinations:
                                 target(dest, pending)
                         break
+                if not call and op.type == X86_OP_REG:
+                    # Also covers switches whose instructions are scheduled apart or whose bound is unclear.
+                    for dest in function_switches(current, start, seg, insn.address):
+                        target(dest, pending)
                 if call:
                     if pc < start + seg.size:
                         roots[current.path.name].add(pc - current.base)

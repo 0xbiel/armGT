@@ -10,6 +10,7 @@
 #include "aot_livery.hpp"
 #include "aot_local_shop.hpp"
 #include "aot_local_style.hpp"
+#include "aot_race_display.hpp"
 #include "aot_race_options.hpp"
 #include "aot_room_name.hpp"
 #include "aot_lan.hpp"
@@ -1436,6 +1437,43 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                 if (style::succeed(*s, base, store, call))
                     std::fprintf(stderr, "[armgt-style] Kept a new look on this Mac.\n");
                 else finished(s);
+            });
+        }
+    }
+    {
+        namespace display = armgt::aot::race_display;
+        static const Address base = desc->executable_base;
+        static Runtime::TargetFn read, set, script, unit, zoom;
+        static const int chosen = display::unit(std::getenv("ARMGT_SPEED_UNIT"));
+        if (chosen >= 0 && display::unitCompatible(base) &&
+            std::ranges::all_of(std::array{display::languageRead, display::languageSet, display::scriptLanguage, display::scriptUnit},
+                                [&](Address at) { return runtime.lookup_fast_target(base + at) != nullptr; })) {
+            read = runtime.override_fast_target(base + display::languageRead, [](ThreadState* s) {
+                display::setUnit(base, chosen);
+                read(s);
+            });
+            set = runtime.override_fast_target(base + display::languageSet, [](ThreadState* s) {
+                display::setUnit(base, chosen);
+                set(s);
+            });
+            script = runtime.override_fast_target(base + display::scriptLanguage, [](ThreadState* s) {
+                const auto* name = reinterpret_cast<const Address*>(s->gpr[SI]);
+                uint64_t ignored;
+                if (!armgt::aot::accessible(name, sizeof(*name), VM_PROT_READ) ||
+                    !armgt::aot::run_guest_callback(base + display::setLanguage, *name, 0, 0, ignored) || !display::leave(*s))
+                    script(s);
+                display::setUnit(base, chosen);
+            });
+            unit = runtime.override_fast_target(base + display::scriptUnit, [](ThreadState* s) {
+                if (!display::leave(*s)) unit(s);
+                display::setUnit(base, chosen);
+            });
+            std::fprintf(stderr, "[armgt] Speed and distance in %s.\n", chosen ? "miles" : "kilometers");
+        }
+        if (runtime.lookup_fast_target(base + display::zoom) &&
+            runtime.lookup_fast_target(base + display::zoomStored) && display::radarCompatible(base)) {
+            zoom = runtime.override_fast_target(base + display::zoom, [](ThreadState* s) {
+                if (!display::zoomRadar(*s, base)) zoom(s);
             });
         }
     }

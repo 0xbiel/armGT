@@ -1205,6 +1205,15 @@ void RunCroppedDepthCompare(id<MTLDevice> device, id<MTLCommandQueue> queue) {
                 cropped.width == width && cropped.height == height);
     auto uncropped_sample = *sample;
     uncropped_sample.crop.reset();
+    // More layers than the image has: keep the existing ones, never abort.
+    auto excess = uncropped_sample;
+    excess.type = MetalGuestTextureType::Texture2DArray;
+    excess.slices = {0, static_cast<std::uint32_t>(depth.arrayLength + 2)};
+    id<MTLTexture> clamped = MakeMetalSampledDepthView(commands, depth, excess, remaining, error);
+    ARMGT_CHECK(clamped && clamped.arrayLength == depth.arrayLength);
+    excess.slices = {static_cast<std::uint32_t>(depth.arrayLength), 1};
+    ARMGT_CHECK(!MakeMetalSampledDepthView(commands, depth, excess, remaining, error));
+    error.clear();
     id<MTLTexture> uncropped = MakeMetalSampledDepthView(commands, depth, uncropped_sample, remaining, error);
     ARMGT_CHECK(uncropped && uncropped.width == pitch && uncropped.height == rows);
 

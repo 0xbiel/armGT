@@ -255,6 +255,14 @@ struct MetalGraphicsProgramIndex::Impl {
         for (auto& h : match_hints) h.bucket_id = 0;
     }
 
+    // Programs whose fresh build did not match their draw. Building them again for every
+    // draw would stall the frame, so each failure doubles the number of draws in between.
+    struct Unmatched {
+        std::uint32_t failures = 0;
+        std::uint32_t wait = 0;
+    };
+    std::unordered_map<std::uint64_t, Unmatched> unmatched;
+
     const MetalVerifiedTessellationPrograms* tess_data = nullptr;
     std::size_t indexed_tess = 0;
     std::unordered_map<QuadStageKey, std::vector<std::size_t>, QuadStageKeyHash> tess_buckets;
@@ -1046,6 +1054,18 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
                 deferred = true;
                 return ProgramMatch::Missing;
             }
+            std::uint64_t program_key = 0xcbf29ce484222325ull;
+            for (const auto stage : stages) {
+                program_key = (program_key ^ state.Program(stage).Address()) * 0x100000001b3ull;
+                program_key ^= program_key >> 29;
+            }
+            if (defer_miss && idx) {
+                if (const auto it = idx->unmatched.find(program_key); it != idx->unmatched.end() && it->second.wait) {
+                    --it->second.wait;
+                    deferred = true;
+                    return ProgramMatch::Missing;
+                }
+            }
             auto compiled = compile(memory, draw, error);
             if (!compiled) {
                 error = std::string("Metal ") + stage_mode + " shader compilation failed at PM4 draw " +
@@ -1054,10 +1074,37 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
             }
             for (const auto stage : stages) invalidate_snapshot(state.Program(stage).Address());
             if (!matches_program(*compiled)) {
+                if (defer_miss) {
+                    // GT7 or the GPU changed what the program depends on while it was built.
+                    // Leave out this draw only, never everything submitted with it.
+                    if (idx) {
+                        if (idx->unmatched.size() >= 1024) idx->unmatched.clear();
+                        auto& entry = idx->unmatched[program_key];
+                        entry.wait = 1u << std::min(entry.failures++, 8u);
+                    }
+                    static std::atomic<std::uint32_t> logged{0};
+                    if (const auto n = logged.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 256 == 0) {
+                        std::string changed;
+                        if constexpr (requires { compiled->Stages(); }) {
+                            constexpr const char* names[]{" LS", " HS", " VS", " PS"};
+                            std::size_t i = 0;
+                            for (const auto* stage : compiled->Stages()) {
+                                if (i < 4 && !matches(state.Program(stages[i]), stage->program)) changed += names[i];
+                                ++i;
+                            }
+                        }
+                        std::fprintf(stderr, "[armgt-metal] Skipped draw %zu: its new %s program does not match "
+                                     "(count=%u changed=%s)\n", draw_index, stage_mode, n + 1,
+                                     changed.empty() ? " settings" : changed.c_str());
+                    }
+                    deferred = true;
+                    return ProgramMatch::Missing;
+                }
                 error = std::string("Compiled Metal ") + stage_mode +
                         " programs do not match PM4 draw " + std::to_string(draw_index);
                 return ProgramMatch::CompileFailed;
             }
+            if (idx) idx->unmatched.erase(program_key);
             const auto index = programs.size();
             programs.push_back(std::move(*compiled));
             return index;

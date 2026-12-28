@@ -768,6 +768,37 @@ id<MTLTexture> TrackedUpload(id<MTLDevice> device, const GuestMemoryMap& memory,
 
 struct AttachmentProducer;
 
+// A GPU fault or timeout ends one command buffer. The images it was drawing then hold old or partial
+// content. Refusing them from then on also refuses every later frame that reads them, and GT7 may draw
+// them only once, so a single fault would freeze the game for good. Keep them instead: a wrong picture
+// for a moment beats a frozen game. ARMGT_KEEP_FAULTED_IMAGES=0 refuses them.
+std::atomic<std::uint32_t> g_gpu_faults{0};
+bool KeepFaultedImages() {
+    static const bool keep = [] {
+        const char* env = std::getenv("ARMGT_KEEP_FAULTED_IMAGES");
+        return !env || std::strcmp(env, "0") != 0;
+    }();
+    return keep;
+}
+
+// ARMGT_TEST_GPU_FAULT=N treats every Nth drawing command buffer as failed. Tests only.
+constexpr char kTestFault = 0;
+void MarkTestFault(id<MTLCommandBuffer> commands) {
+    static const unsigned period = [] {
+        const char* env = std::getenv("ARMGT_TEST_GPU_FAULT");
+        return env ? static_cast<unsigned>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    static std::atomic<unsigned> count{0};
+    if (period && count.fetch_add(1, std::memory_order_relaxed) % period == period - 1) {
+        objc_setAssociatedObject(commands, &kTestFault, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+bool CommandsFailed(id<MTLCommandBuffer> commands) {
+    if (commands.status == MTLCommandBufferStatusError) return true;
+    static const bool testing = std::getenv("ARMGT_TEST_GPU_FAULT") != nullptr;
+    return testing && commands.status == MTLCommandBufferStatusCompleted && objc_getAssociatedObject(commands, &kTestFault);
+}
+
 // Copies of an attachment can outlive its original frame or move to the rebound list.
 struct RasterPlaneSubmission {
     std::shared_ptr<AttachmentProducer> latest;
@@ -1105,7 +1136,7 @@ struct NativeRasterFrame {
 
     static bool SeedWriterFailed(const auto& writers) {
         return std::ranges::any_of(writers, [](id<MTLCommandBuffer> writer) {
-            return writer.status == MTLCommandBufferStatusError;
+            return CommandsFailed(writer);
         });
     }
 
@@ -1118,9 +1149,13 @@ struct NativeRasterFrame {
 
     std::uint32_t GeometryError() const {
         if (retired_raster_error) return retired_raster_error;
-        if (SeedWriterFailed(color_seed_writers)) return UINT32_MAX;
+        const bool keep = KeepFaultedImages();
+        if (!keep && SeedWriterFailed(color_seed_writers)) return UINT32_MAX;
         for (const auto& group : submitted_commands) {
-            if (group.commands.status == MTLCommandBufferStatusError) return UINT32_MAX;
+            if (CommandsFailed(group.commands)) {
+                if (keep) continue;
+                return UINT32_MAX;
+            }
             if (const auto error = CheckGeometry(group.draws)) return error;
         }
         return CheckGeometry(geometry_status);
@@ -1310,7 +1345,8 @@ struct NativeRasterFrame {
             const auto status = group.commands.status;
             if (status < MTLCommandBufferStatusCompleted) break;
             if (!retired_raster_error) {
-                retired_raster_error = status == MTLCommandBufferStatusError ? UINT32_MAX : CheckGeometry(group.draws);
+                retired_raster_error = !CommandsFailed(group.commands) ? CheckGeometry(group.draws) :
+                                       KeepFaultedImages() ? 0u : UINT32_MAX;
             }
             submitted_commands.pop_front();
         }
@@ -2638,13 +2674,20 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
     const auto geometry = frame.geometry_status;
     const auto submitted = frame.submitted_commands;
     const auto writers = frame.color_seed_writers;
+    MarkTestFault(frame.commands);
     [frame.commands addCompletedHandler:^(id<MTLCommandBuffer> commands) {
-        const auto geom_err = NativeRasterFrame::CheckGeometry(geometry);
+        // A failed command buffer never wrote its draws' status, so only read that of completed ones.
+        const bool faulted = CommandsFailed(commands);
+        const auto geom_err = faulted ? 0u : NativeRasterFrame::CheckGeometry(geometry);
         const bool seed_err = NativeRasterFrame::SeedWriterFailed(writers);
-        const bool sub_err = std::ranges::any_of(submitted, [](const auto& group) {
-            return group.commands.status == MTLCommandBufferStatusError || NativeRasterFrame::CheckGeometry(group.draws);
+        const bool sub_geom = std::ranges::any_of(submitted, [](const auto& group) {
+            return !CommandsFailed(group.commands) && NativeRasterFrame::CheckGeometry(group.draws);
         });
-        if (commands.status != MTLCommandBufferStatusCompleted || seed_err || geom_err || sub_err) {
+        const bool sub_err = sub_geom || std::ranges::any_of(submitted, [](const auto& group) {
+            return CommandsFailed(group.commands);
+        });
+        if (faulted) g_gpu_faults.fetch_add(1, std::memory_order_relaxed);
+        if (faulted || seed_err || geom_err || sub_err) {
             const char* err_desc = commands.error ? [[commands.error localizedDescription] UTF8String] : "(none)";
             std::fprintf(stderr,
                          "[armgt-metal] Raster producer failed: status=%lu err=%s seed=%d geom=%u sub=%d draws=%zu notes=%s\n",
@@ -2660,7 +2703,7 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
                     }
                 }
             }
-            producer->failed.store(true, std::memory_order_release);
+            if (geom_err || sub_geom || !KeepFaultedImages()) producer->failed.store(true, std::memory_order_release);
         }
         producer->finished.store(true, std::memory_order_release);
         if (producer->scanout_completion) dispatch_group_leave(producer->scanout_completion);
@@ -24820,7 +24863,8 @@ bool DirectMetalBackend::Impl::DownloadComputeBackingImpl(std::uint64_t address,
     // Hand them back as they are in memory: a wrong picture for a moment beats a frozen game.
     // Shader inputs and new images may only be waiting for their writer, so give that time first.
     const auto* open_frame = std::get_if<NativeRasterFrame>(&pending_raster);
-    const bool orphaned = size > 64u * 1024u && std::ranges::none_of(remaining, [&](const GuestMemoryRange& range) {
+    // After a GPU fault that writer may be gone for small ones, too.
+    const bool orphaned = (size > 64u * 1024u || (g_gpu_faults.load(std::memory_order_relaxed) && KeepFaultedImages())) && std::ranges::none_of(remaining, [&](const GuestMemoryRange& range) {
         const auto [at, bytes] = range;
         return std::ranges::any_of(retained_float_colors, [&](const auto& entry) {
                    return entry.Available() && entry.attachment.contents.Any() && entry.attachment.Overlaps(at, bytes);
@@ -27243,7 +27287,8 @@ bool DirectMetalBackend::Impl::FlushPendingComputeBatch(bool wait_for_cpu, Compu
                     const bool dep_failed = std::ranges::any_of(dependencies, [](const auto& p) {
                         return !p || p->Failed();
                     });
-                    if (completed.status != MTLCommandBufferStatusCompleted || dep_failed) {
+                    if (completed.status != MTLCommandBufferStatusCompleted) g_gpu_faults.fetch_add(1, std::memory_order_relaxed);
+                    if ((completed.status != MTLCommandBufferStatusCompleted && !KeepFaultedImages()) || dep_failed) {
                         producer->failed.store(true, std::memory_order_release);
                     }
                     producer->finished.store(true, std::memory_order_release);

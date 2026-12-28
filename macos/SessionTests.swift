@@ -114,6 +114,10 @@ struct SessionTests {
         var german = driverSession
         german.language = "de"
         precondition(german.environment["ARMGT_LANGUAGE"] == "4")
+        for (unit, value) in [(SpeedUnit.game, nil), (.kilometres, "0"), (.miles, "1")] as [(SpeedUnit, String?)] {
+            german.speedUnit = unit
+            precondition(german.environment["ARMGT_SPEED_UNIT"] == value)
+        }
         let oldDriver = #"{"name":"Legacy","country":"AD","debugSettings":false}"#
         try file("main/driver.json", oldDriver)
         let migrated = try DriverProfile.read(from: driverSession.data)
