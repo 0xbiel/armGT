@@ -18,7 +18,9 @@ To host from a computer without armGT, run `python3 -B server/lan.py --bind PRIV
 
 ## Verification so far
 
-Two GT7 1.71 processes on one Mac with separate cloned saves reached the same session at Northern Isle Speedway. The guest loaded race information, joined Practice and saw “Entry accepted” with its chosen driver name and flag. The host registered the remote car and received a position update. Its roster still showed blank names and 0/16. The combined memory guard stopped the guest during course entry. A two-Mac test and simultaneous driving are still outstanding.
+One person has driven several LAN Battle races to the finish in a room hosted by armGT’s hidden second copy of the game, with both copies on one Mac. The host registered the driver, and its app controls opened the room and started the races.
+
+Two people driving in the same race, and racing between two separate Macs, are still untested.
 
 ## Transport
 
