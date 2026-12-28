@@ -599,6 +599,36 @@ void AttachImageTable(MetalVerifiedShaderStage& stage, const Shader::BufferResou
     };
 }
 
+// A buffer that the shader reads but the stage doesn't list. Its descriptor was unreadable when the
+// stage was built, often because GT7 was just writing it. Such a stage can never draw.
+bool MissesUsedBuffer(std::span<const u32> words, const MetalVerifiedShaderStage& stage) {
+    constexpr u32 op_variable = 59, op_load = 61, op_access_chain = 65, op_in_bounds_access_chain = 66,
+                  op_array_length = 68, op_decorate = 71, binding = 33, uniform = 2, storage_buffer = 12;
+    std::vector<std::pair<u32, u32>> bindings; // variable id, binding
+    std::vector<u32> buffers;
+    for (std::size_t at = 5; at < words.size();) {
+        const u32 count = words[at] >> 16, op = words[at] & 0xffffu;
+        if (!count || count > words.size() - at) return false;
+        const auto* arg = words.data() + at + 1;
+        if (op == op_decorate && count == 4 && arg[1] == binding) {
+            bindings.emplace_back(arg[0], arg[2]);
+        } else if (op == op_variable && count >= 4 && (arg[2] == uniform || arg[2] == storage_buffer)) {
+            buffers.push_back(arg[1]);
+        } else if ((op == op_load || op == op_access_chain || op == op_in_bounds_access_chain ||
+                    op == op_array_length) && count >= 4 && std::ranges::find(buffers, arg[2]) != buffers.end()) {
+            const auto found = std::ranges::find(bindings, arg[2], &std::pair<u32, u32>::first);
+            if (found != bindings.end()) {
+                const auto slot = found->second;
+                const bool flat = stage.srt && stage.srt->flat_buffer && stage.srt->flat_buffer->descriptor_binding == slot;
+                if (!flat && std::ranges::find(stage.buffers, slot, &MetalVerifiedShaderBuffer::descriptor_binding) ==
+                                 stage.buffers.end()) return true;
+            }
+        }
+        at += count;
+    }
+    return false;
+}
+
 bool SetStageBindings(MetalVerifiedShaderStage& stage, const Shader::Info& info,
                       GcnCompileMemoryScope& scope, std::string& error,
                       const GuestMemoryMap* memory, bool allow_writable = false,
@@ -668,6 +698,10 @@ bool SetStageBindings(MetalVerifiedShaderStage& stage, const Shader::Info& info,
                          "post_op=%u words=[%#x %#x %#x %#x] compute=%d in_range=%d\n",
                          static_cast<unsigned long long>(info.pgm_base), binding, resource.is_written,
                          static_cast<unsigned>(resource.post_op), w[0], w[1], w[2], w[3], allow_writable, in_range);
+            // Only this descriptor may use the stage. A readable one builds it again.
+            for (std::size_t word = 0; word < resource.sharp_fetch.offsets.size(); ++word) {
+                scope.RecordSharpWord(resource.sharp_fetch, word, 0xffffffffu);
+            }
             continue;
         }
         MetalVerifiedShaderBuffer source{0, binding, 0, buffer->stride,
@@ -2497,6 +2531,15 @@ std::optional<MetalVerifiedShaderStage> CompileGraphicsStage(
                     if (cand->disk_spirv) {
                         std::vector<u32> words;
                         if (!cand->disk_spirv->Read(words)) continue;
+                        if (MissesUsedBuffer(words, copy)) {
+                            // Saved by an older version. The complete stage built now replaces it.
+                            static std::atomic<std::uint32_t> replaced{0};
+                            if (replaced.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                std::fprintf(stderr, "[armgt-gcn-cache] Replacing an incomplete saved shader (%#llx)\n",
+                                             static_cast<unsigned long long>(guest.Address()));
+                            }
+                            continue;
+                        }
                         if (!copy.has_only_raster_effects) {
                             copy.has_only_raster_effects = cand->VerifyCachedImageEffects(guest, binary, memory, words);
                         }
@@ -2548,7 +2591,11 @@ std::optional<MetalVerifiedShaderStage> CompileGraphicsStage(
             if (SetStageBindings(stage, info, scope, error, &memory.map, false, cacheable ? &spec : nullptr)) {
                 const StageAttributes attrs{info.loads, info.stores};
                 if (attributes) *attributes = attrs;
-                if (cacheable) {
+                const auto complete = [&] {
+                    const auto words = stage.program.spirv.Get();
+                    return !MissesUsedBuffer(words, stage);
+                };
+                if (cacheable && complete()) {
                     auto entry = std::make_shared<CachedGraphicsStage>();
                     entry->in_runtime = in_runtime;
                     entry->out_ls_stride = runtime.sw_stage == Shader::SwStage::TessellationControl

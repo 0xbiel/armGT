@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.21 · December 28, 2026
+
+- **Races no longer break for good after one unlucky moment.** If GT7 was just changing a shader’s data while armGT prepared that shader, armGT could save it incomplete. Every later race that needed it then stayed black or froze, even after a restart. armGT no longer saves such shaders, and it replaces the ones already saved. You don’t need to clear anything. Needs shadGT.
+- **Better recovery from GPU errors.** After several errors macOS ignores everything armGT sends to the GPU. armGT now opens a new connection, finds the shader that causes the errors and leaves out only that one. renderer.log names it. GT7 also no longer waits forever for a signal that a failed GPU command should have sent. Tested by imitating the errors.
+
 ## 0.3.20 · December 28, 2026
 
 - **Fewer long freezes, such as while a track loads.** Build Stage overlooked some of GT7’s code, about 1,500 small pieces. The game stopped to prepare each one the first time it needed it, which could take 25 seconds in a row. armGT now prepares them all together the first time you press Play, in about 15 seconds. Needs **Update runtime on Play**. You don’t need to rebuild your stage.

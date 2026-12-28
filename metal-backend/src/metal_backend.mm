@@ -52,6 +52,7 @@
 #include "metal_queue_wait.h"
 #include "metal_pipeline_archives.h"
 #include "metal_async_draw.h"
+#include "metal_fault_finder.h"
 #include "metal_raster_pipeline.h"
 #include "metal_race_warmup.h"
 #include "metal_raster_binding_reuse.h"
@@ -799,6 +800,30 @@ bool CommandsFailed(id<MTLCommandBuffer> commands) {
     return testing && commands.status == MTLCommandBufferStatusCompleted && objc_getAssociatedObject(commands, &kTestFault);
 }
 
+// "Caused GPU ..." names the guilty command buffer. Others stop with it as innocent victims.
+bool CausedFault(id<MTLCommandBuffer> commands) {
+    if (commands.status != MTLCommandBufferStatusError) return CommandsFailed(commands);
+    NSString* text = commands.error.localizedDescription;
+    return [text containsString:@"Caused GPU"];
+}
+// After repeated faults macOS refuses everything from a queue. A new queue works again.
+std::atomic<const void*> g_refused_queue{nullptr};
+void NoteRefusedQueue(id<MTLCommandBuffer> commands) {
+    if (commands.status == MTLCommandBufferStatusError &&
+        [commands.error.localizedDescription containsString:@"SubmissionsIgnored"]) {
+        g_refused_queue.store((__bridge const void*)commands.commandQueue, std::memory_order_release);
+    }
+}
+metal::FaultFinder g_fault_finder;
+// ARMGT_TEST_GPU_FAULT_SHADER=HASH treats command buffers with this shader as faulted. Tests only.
+bool TestFaultShader(const std::vector<metal::FaultItem>& items) {
+    static const std::uint64_t hash = [] {
+        const char* env = std::getenv("ARMGT_TEST_GPU_FAULT_SHADER");
+        return env ? std::strtoull(env, nullptr, 0) : 0ull;
+    }();
+    return hash && std::ranges::any_of(items, [](const auto& item) { return item.first == hash || item.second == hash; });
+}
+
 // Copies of an attachment can outlive its original frame or move to the rebound list.
 struct RasterPlaneSubmission {
     std::shared_ptr<AttachmentProducer> latest;
@@ -1130,7 +1155,14 @@ struct NativeRasterFrame {
         std::vector<MetalGeometryDrawStatus> draws;
     };
     std::deque<SubmittedCommands> submitted_commands;
+    // The shaders in `commands`. One batch can continue in the next command buffer.
+    std::vector<metal::FaultItem> fault_items;
+    std::optional<metal::FaultItem> fault_current;
     std::uint32_t retired_raster_error = 0;
+
+    void NoteShader(const metal::FaultItem& item) {
+        if (fault_items.empty() || fault_items.back() != item) fault_items.push_back(item);
+    }
     std::vector<id<MTLCommandBuffer>> color_seed_writers;
     std::shared_ptr<AttachmentProducer> last_committed_producer;
 
@@ -1351,6 +1383,8 @@ struct NativeRasterFrame {
             submitted_commands.pop_front();
         }
         commands = next;
+        fault_items.clear();
+        if (fault_current) fault_items.push_back(*fault_current);
         command_id = NextCommandId();
         commands_dirty = false;
         current_producer.reset();
@@ -2674,6 +2708,7 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
     const auto geometry = frame.geometry_status;
     const auto submitted = frame.submitted_commands;
     const auto writers = frame.color_seed_writers;
+    const auto fault_items = frame.fault_items;
     MarkTestFault(frame.commands);
     [frame.commands addCompletedHandler:^(id<MTLCommandBuffer> commands) {
         // A failed command buffer never wrote its draws' status, so only read that of completed ones.
@@ -2687,6 +2722,10 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
             return CommandsFailed(group.commands);
         });
         if (faulted) g_gpu_faults.fetch_add(1, std::memory_order_relaxed);
+        NoteRefusedQueue(commands);
+        if (commands.status == MTLCommandBufferStatusCompleted || CausedFault(commands)) {
+            g_fault_finder.Completed(fault_items, faulted ? CausedFault(commands) : TestFaultShader(fault_items));
+        }
         if (faulted || seed_err || geom_err || sub_err) {
             const char* err_desc = commands.error ? [[commands.error localizedDescription] UTF8String] : "(none)";
             std::fprintf(stderr,
@@ -6865,6 +6904,90 @@ struct DirectMetalBackend::Impl {
             return [queue commandBufferWithDescriptor:cb_desc];
         }
         return [queue commandBuffer];
+    }
+    // While the fault finder searches, a suspect runs in a command buffer of its own:
+    // this submits what came before it and, at the end of the scope, the suspect.
+    class FaultScope {
+        Impl& impl_;
+        const bool alone_;
+        void Split() {
+            // The shader ends here and must not continue in the next command buffer.
+            if (auto* frame = std::get_if<NativeRasterFrame>(&impl_.pending_raster)) frame->fault_current.reset();
+            (void)impl_.FlushPendingRasterCommands();
+        }
+
+    public:
+        FaultScope(Impl& impl, const metal::FaultItem& item) : impl_(impl), alone_(g_fault_finder.Alone(item)) {
+            if (alone_) Split();
+            auto& frame = impl_.BeginRasterFrame();
+            frame.fault_current = item;
+            frame.NoteShader(item);
+        }
+        ~FaultScope() {
+            if (alone_) Split();
+        }
+        FaultScope(const FaultScope&) = delete;
+        FaultScope& operator=(const FaultScope&) = delete;
+    };
+    metal::FaultItem BatchShaders(const MetalGraphicsBatch& batch) const {
+        using Kind = MetalGraphicsProgramKind;
+        const auto hash = [](const auto& stage) { return stage.program.orb_hash.value_or(0); };
+        if (batch.kind == Kind::Geometry && batch.shader_set < config.verified_geometry_programs.size()) {
+            const auto& p = config.verified_geometry_programs[batch.shader_set];
+            return {'G', hash(p.geometry_stage), hash(p.fragment)};
+        }
+        if (batch.kind == Kind::Tessellation && batch.shader_set < config.verified_tessellation_programs.size()) {
+            const auto& p = config.verified_tessellation_programs[batch.shader_set];
+            return {'T', hash(p.hull), hash(p.fragment)};
+        }
+        if ((batch.kind == Kind::Raster || batch.kind == Kind::DepthOnly) &&
+            batch.shader_set < config.verified_raster_programs.size()) {
+            const auto& p = config.verified_raster_programs[batch.shader_set];
+            return {batch.kind == Kind::DepthOnly ? 'D' : 'R', hash(p.vertex), p.fragment ? hash(*p.fragment) : 0};
+        }
+        return {'O', static_cast<std::uint64_t>(batch.kind), 0};
+    }
+    // Continue on new queues after macOS refused one. Its commands have all ended by then.
+    void RenewRefusedQueues() {
+        static const unsigned test_period = [] {
+            const char* env = std::getenv("ARMGT_TEST_RENEW_QUEUES");
+            return env ? static_cast<unsigned>(std::strtoul(env, nullptr, 10)) : 0u;
+        }();
+        static unsigned test_count = 0;
+        const bool test = test_period && ++test_count % test_period == 0;
+        const void* refused = g_refused_queue.load(std::memory_order_acquire);
+        if (!refused && !test) return;
+        g_refused_queue.store(nullptr, std::memory_order_release);
+        if (!test && refused != (__bridge const void*)queue && refused != (__bridge const void*)ace_queue &&
+            refused != (__bridge const void*)present_queue) return;  // a queue that was replaced already
+        id<MTLCommandQueue> graphics = [device newCommandQueue];
+        id<MTLCommandQueue> compute = ace_queue ? [device newCommandQueue] : nil;
+        id<MTLCommandQueue> present = present_queue ? [device newCommandQueue] : nil;
+        if (!graphics || (ace_queue && !compute) || (present_queue && !present)) return;
+        // Finish what is open on the old queues first.
+        if (!pending_compute_batch.Empty()) (void)FlushPendingComputeBatch();
+        for (const auto& entry : in_flight_compute_cmds) [entry.cmd waitUntilCompleted];
+        graphics.label = queue.label;
+        compute.label = ace_queue.label;
+        present.label = present_queue.label;
+        queue = graphics;
+        ace_queue = compute;
+        present_queue = present;
+        if (auto* frame = std::get_if<NativeRasterFrame>(&pending_raster)) {
+            if (frame->commands_dirty) {
+                (void)FlushPendingRasterCommands();
+            } else if (id<MTLCommandBuffer> next = NewRasterCommandBuffer()) {
+                frame->EndActiveRenderPass();
+                frame->commands = next;
+                frame->command_id = NativeRasterFrame::NextCommandId();
+                frame->current_producer.reset();
+            }
+        }
+        if (last_committed_gfx_cmd) [last_committed_gfx_cmd waitUntilCompleted];
+        static unsigned renewed = 0;
+        if (++renewed <= 20 || renewed % 100 == 0) {
+            std::fprintf(stderr, "[armgt-gpu-fault] macOS refused the GPU queue, continuing on a new one (%u)\n", renewed);
+        }
     }
     bool FlushPendingRasterCommands() {
         auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
@@ -11569,6 +11692,8 @@ void DirectMetalBackend::Impl::CompactRasterShaders() {
 }
 
 bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGuestDraw> draws) {
+    g_fault_finder.Update();
+    RenewRefusedQueues();
     const auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
     if (!memory_map || draws.size() > kMaxRasterDraws - (frame ? frame->draw_count : 0)) {
         last_error = "Native graphics submission exceeds its command buffer draw limit or has no guest memory";
@@ -12219,6 +12344,13 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             return (batch.kind == Kind::Raster || batch.kind == Kind::DepthOnly) &&
                    unsupported_raster_writes.contains(batch.shader_set);
         };
+        const auto shaders = BatchShaders(batch);
+        if (g_fault_finder.Skip(shaders)) {
+            perf.skipped_raster_draws += range.size();
+            if (!initialize_targets()) return false;
+            continue;
+        }
+        const FaultScope fault_scope{*this, shaders};
         if (batch.kind == Kind::InitializeTargets || unsupported_write()) {
             if (batch.kind != Kind::InitializeTargets) perf.skipped_raster_draws += range.size();
             if (!initialize_targets()) return false;
@@ -12268,7 +12400,8 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             precomputed_cursor = 0;
             precomputed_cmd = nil;
             if (!MaybeFlushRasterAtPassBoundary(false)) { record_encode(); return false; }
-            if (!PrecomputeGeometryPass(*batches, bi, draws, precomputed_geo,
+            // While searching for a fault, prepare one batch at a time.
+            if (!PrecomputeGeometryPass(std::span{*batches}.first(g_fault_finder.Searching() ? bi + 1 : batches->size()), bi, draws, precomputed_geo,
                                         precomputed_geo_surface, precomputed_geo_target, precomputed_geo_cmd)) {
                 record_encode();
                 return false;
@@ -12311,7 +12444,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             precomputed_cursor = 0;
             precomputed_cmd = nil;
             if (!MaybeFlushRasterAtPassBoundary(false)) { record_encode(); return false; }
-            if (!PrecomputeTessellationPass(*batches, bi, draws, precomputed_tess,
+            if (!PrecomputeTessellationPass(std::span{*batches}.first(g_fault_finder.Searching() ? bi + 1 : batches->size()), bi, draws, precomputed_tess,
                                             precomputed_colors, precomputed_target, precomputed_cmd)) {
                 record_encode();
                 return false;
@@ -12329,7 +12462,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
                 }
                 continue;
             }
-            if (bi + 1 < batches->size() && (*batches)[bi + 1].kind == Kind::Tessellation) {
+            if (!g_fault_finder.Searching() && bi + 1 < batches->size() && (*batches)[bi + 1].kind == Kind::Tessellation) {
                 std::size_t consumed = 0;
                 if (!EncodeTessellationRun(std::span{*batches}.subspan(bi), draws, consumed)) {
                     record_encode();
@@ -12430,6 +12563,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             pending = pending.subspan(count);
         }
     }
+    if (auto* open = std::get_if<NativeRasterFrame>(&pending_raster)) open->fault_current.reset();
     record_encode();
     return true;
 }
@@ -21532,6 +21666,8 @@ bool DirectMetalBackend::Impl::DrainPendingGpuFences() {
                 (pending_ace_release || status != MTLCommandBufferStatusError)) {
                 break;
             }
+            // A failed command buffer never wrote its labels. Write them here instead.
+            if (CommandsFailed(entry.commands)) entry.gpu_written.clear();
             entry.commands = nil;
         }
         if (entry.ace_commands) {
@@ -21540,6 +21676,7 @@ bool DirectMetalBackend::Impl::DrainPendingGpuFences() {
                 (pending_ace_release || status != MTLCommandBufferStatusError)) {
                 break;
             }
+            if (CommandsFailed(entry.ace_commands)) entry.gpu_written.clear();
             entry.ace_commands = nil;
         }
         PublishCompletedComputeBuffers();
@@ -25784,6 +25921,8 @@ bool DirectMetalBackend::Impl::DrainPendingComputeFences() {
                 continue;
             }
             if (trace_live_perf) entry.gpu_end_s = std::max(entry.gpu_end_s, entry.commands.GPUEndTime);
+            // A failed command buffer never wrote its labels, and GT7 would wait for them forever.
+            if (CommandsFailed(entry.commands)) entry.gpu_written_in_cmd = false;
             entry.commands = nil;
         }
         if (entry.ace_commands) {
@@ -25795,6 +25934,7 @@ bool DirectMetalBackend::Impl::DrainPendingComputeFences() {
                 continue;
             }
             if (trace_live_perf) entry.gpu_end_s = std::max(entry.gpu_end_s, entry.ace_commands.GPUEndTime);
+            if (CommandsFailed(entry.ace_commands)) entry.gpu_written_in_cmd = false;
             entry.ace_commands = nil;
         }
         PublishCompletedComputeBuffers();
@@ -27267,6 +27407,8 @@ bool DirectMetalBackend::Impl::FlushPendingComputeBatch(bool wait_for_cpu, Compu
                     dependencies.push_back(std::move(p));
                 }
             }
+            std::vector<metal::FaultItem> fault_items;
+            for (const auto& rec : batch.dispatches) fault_items.push_back({'C', rec.shader_hash, 0});
             auto producer = batch.producer;
             if (producer) {
                 producer->gpu_commands = batch.cmd;
@@ -27278,6 +27420,11 @@ bool DirectMetalBackend::Impl::FlushPendingComputeBatch(bool wait_for_cpu, Compu
             auto wake = completion_wake;
             id<MTLSharedEvent> sig_event = need_ace_signal ? ace_to_gfx_event : nil;
             [batch.cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                NoteRefusedQueue(completed);
+                if (completed.status == MTLCommandBufferStatusCompleted || CausedFault(completed)) {
+                    g_fault_finder.Completed(fault_items, completed.status != MTLCommandBufferStatusCompleted ||
+                                                              TestFaultShader(fault_items));
+                }
                 if (completed.status != MTLCommandBufferStatusCompleted) {
                     const char* detail = completed.error ? [[completed.error localizedDescription] UTF8String] : nullptr;
                     std::fprintf(stderr, "[armgt-metal-oom] AsyncComputeCB failed: status=%lu err=%s\n",
@@ -29657,6 +29804,7 @@ bool DirectMetalBackend::Impl::ExecutePreparedGuestCompute(
         const auto dispatch_commands = [&]() -> id<MTLCommandBuffer> {
             if (inline_frame) {
                 inline_frame->EndActiveRenderPass();
+                inline_frame->NoteShader({'C', shader_hash, 0});
                 EncodeGfxWaitForAce(inline_frame->commands);
                 return inline_frame->commands;
             }
