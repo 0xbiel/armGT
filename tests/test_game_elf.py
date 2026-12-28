@@ -37,6 +37,18 @@ def packed(elf, flags=0x4, stored=None):
     return (head + parts + elf[:64 + 3 * 56]).ljust(start, b"\0") + b"\xaa" * 32 + elf[0x100:]
 
 
+def described(**fields):
+    """A param.sfo with these text fields."""
+    keys = values = rows = b""
+    for key, text in fields.items():
+        value = text.encode() + b"\0"
+        rows += struct.pack("<HHIII", len(keys), 0x204, len(value), len(value), len(values))
+        keys += key.encode() + b"\0"
+        values += value
+    start = 20 + len(rows)
+    return struct.pack("<4sIIII", b"\0PSF", 0x101, start, start + len(keys), len(fields)) + rows + keys + values
+
+
 class GameElf(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -151,6 +163,36 @@ class GameElf(unittest.TestCase):
         self.game.chmod(0o500)
         self.addCleanup(self.game.chmod, 0o700)
         self.refuses("can’t write to the game folder")
+
+    def test_version(self):
+        (self.game / "sce_sys").mkdir()
+        check = lambda **fields: (self.write("sce_sys/param.sfo", described(**fields)), game_elf.check_version(self.elf))
+        # An updated dump keeps 01.00 in either field.
+        check(TITLE_ID="CUSA24769", APP_VER="01.00", VERSION="01.71")
+        check(APP_VER="01.71", VERSION="01.00")
+        for fields, text in (({"APP_VER": "01.00", "VERSION": "01.00"}, "GT7 1.00. armGT needs version 1.71"),
+                             ({"APP_VER": "01.00", "VERSION": "01.73"}, "GT7 1.73. armGT only works with version 1.71")):
+            with self.assertRaisesRegex(ValueError, text):
+                check(**fields)
+        # The executable of 1.71 decides, whether it's the game's own or supplied.
+        whole, layout = game_elf.CODE, game_elf.code_layout(self.game / "eboot.bin")
+        self.assertEqual(layout, (0, 200))
+        self.addCleanup(setattr, game_elf, "CODE", whole)
+        game_elf.CODE = layout
+        check(APP_VER="01.00", VERSION="01.00")
+        self.elf.mkdir()
+        self.write("elf/eboot.bin", plain("another"))
+        with self.assertRaises(ValueError):
+            check(APP_VER="01.00", VERSION="01.00")
+        # What can't be identified is let through.
+        check(TITLE_ID="CUSA24769")
+        check(VERSION="new")
+        good = described(APP_VER="01.00")
+        for data in (b"", b"\0PSF", good[:30], b"x" * 200):
+            self.write("sce_sys/param.sfo", data)
+            game_elf.check_version(self.elf)
+        (self.game / "sce_sys/param.sfo").unlink()
+        game_elf.check_version(self.elf)
 
     def test_command(self):
         run = lambda: subprocess.run([sys.executable, ROOT / "cpu-arm64/game_elf.py", self.elf], capture_output=True, text=True)

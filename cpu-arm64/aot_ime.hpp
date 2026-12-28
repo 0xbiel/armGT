@@ -29,11 +29,12 @@ struct Event {
     struct { uint32_t mode, index; int32_t length; } areas[4];
 };
 static_assert(sizeof(Param)==96 && offsetof(Param,buffer)==40 && sizeof(Event)==72);
+constexpr uint32_t number = 4; // Param::type of a field for digits only.
 struct Session {
     std::mutex mutex;
     Param param{};
     uint32_t serial{}, initialSize{};
-    bool opened{}, submitted{};
+    bool opened{}, shown{}, submitted{};
     std::atomic<bool> capture{}, drain{};
 };
 inline Session state;
@@ -81,13 +82,13 @@ inline bool open(ServiceCall& c) {
     auto* channel=text_input();
     std::lock_guard lock(state.mutex);
     if (!channel || !channel->available || state.capture || !accessible(p,sizeof(*p),VM_PROT_READ) ||
-        !p->handler || !p->limit || p->limit>TextInput::capacity || p->type>1 || (p->options & 4) ||
+        !p->handler || !p->limit || p->limit>TextInput::capacity || p->type>number || (p->options & 4) ||
         !accessible(p->buffer,(p->limit+1)*sizeof(char16_t),VM_PROT_READ|VM_PROT_WRITE)) {
         c.status(int32_t(0x80bc0001u));
         return true;
     }
     state.param=*p;
-    state.opened=state.submitted=false;
+    state.opened=state.shown=state.submitted=false;
     channel->limit=p->limit;
     // Wait for the first pad sample after open, then for release of Cross.
     channel->buttons=UINT32_MAX;
@@ -119,6 +120,17 @@ inline bool update(ServiceCall& c) {
     Event event{};
     if (!state.opened) {
         state.opened=true;
+    } else if (!state.shown) {
+        // The PS4 first reports the text already in the field. GT7 only syncs its widget with that
+        // event and ignores the caret, so a lone final update would leave the new text hidden.
+        state.shown=true;
+        uint32_t size=0;
+        while (size<p.limit && p.buffer[size]) ++size;
+        event.id=1;
+        event.text=p.buffer;
+        event.caret=size;
+        event.count=1;
+        event.areas[0]={1,0,0};
     } else if (channel->reply!=state.serial) {
         return true;
     } else if (!state.submitted) {
@@ -129,6 +141,11 @@ inline bool update(ServiceCall& c) {
         } else {
             auto* start=channel->result;
             auto size=uint32_t(std::find(start,start+p.limit,u'\0')-start);
+            if (p.type==number) {
+                size=uint32_t(std::remove_if(start,start+size,[](char16_t c) {
+                    return (c<u'0' || c>u'9') && c!=u'.' && c!=u',' && c!=u'-';
+                })-start);
+            }
             std::copy_n(start,size,p.buffer);
             p.buffer[size]=0;
             if (p.limit==62 && lan::network().enabled) room_name::submit(p.buffer,size);

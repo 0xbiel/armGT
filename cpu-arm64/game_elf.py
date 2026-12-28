@@ -20,6 +20,9 @@ ENCRYPTED, COMPRESSED, HAS_HEADER = 0x2, 0x8, 0x800  # SELF segment flags; the h
 SCE_VERSION = 0x6FFFFF01  # Its bytes follow the SELF instead of being one of its segments.
 MARKER, WORK = ".armgt-converted.json", ".armgt-new"
 LIMIT = 1 << 30
+VERSION = (1, 71)
+# Where the code of GT7 1.71 starts, and how much code it has. The game's description can be wrong, so this decides first.
+CODE = (0x80, 0x4F2AB2C)
 
 
 class Unusable(ValueError):
@@ -77,6 +80,58 @@ def unwrap(data, name):
             raise damaged
         put(index, length, high - low)
     return bytes(out)
+
+
+def code_layout(path):
+    """The entry point and code size of an ELF or SELF, or None."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(1 << 16)
+        at = 32 + struct.unpack_from("<H", head, 24)[0] * 32 if head[:4] == SELF else 0
+        if head[at:at + 4] != ELF:
+            return None
+        entry, table = struct.unpack_from("<QQ", head, at + 24)
+        for i in range(struct.unpack_from("<H", head, at + 56)[0]):
+            kind, flags, _, _, _, size = struct.unpack_from("<IIQQQQ", head, at + table + i * 56)
+            if kind == 1 and flags & 1:
+                return entry, size
+    except (OSError, struct.error):
+        pass
+    return None
+
+
+def game_version(game):
+    """The version in sce_sys/param.sfo, or None. An updated dump keeps 01.00 in one of the two fields, so the higher one counts."""
+    found = []
+    try:
+        data = (game / "sce_sys/param.sfo").read_bytes()
+        magic, _, keys, values, count = struct.unpack_from("<4sIIII", data)
+        if magic != b"\0PSF":
+            return None
+        for i in range(count):
+            key, _, length, _, value = struct.unpack_from("<HHIII", data, 20 + i * 16)
+            name = data[keys + key:].split(b"\0", 1)[0]
+            if name in (b"VERSION", b"APP_VER"):
+                text = data[values + value:values + value + length].split(b"\0", 1)[0].decode("ascii")
+                major, dot, minor = text.partition(".")
+                if dot and major.isdigit() and minor.isdigit():
+                    found.append((int(major), int(minor)))
+    except (OSError, struct.error, UnicodeDecodeError):
+        return None
+    return max(found, default=None)
+
+
+def check_version(elf):
+    """Refuse a game that is known to be another version. One that can't be identified is let through."""
+    supplied = elf / "eboot.bin"
+    own = supplied if supplied.is_file() and read_marker(elf) is None else elf.parent / "eboot.bin"
+    version = game_version(elf.parent)
+    if code_layout(own if own.is_file() else supplied) == CODE or version in (None, VERSION):
+        return
+    text = "%d.%02d" % version
+    if version < VERSION:
+        raise ValueError(f"This is GT7 {text}. armGT needs version 1.71, so use a dump of the game with that update installed.")
+    raise ValueError(f"This is GT7 {text}. armGT only works with version 1.71.")
 
 
 def sources(game):
@@ -183,6 +238,7 @@ def main():
         sys.exit(__doc__)
     elf = Path(sys.argv[1]).resolve()
     try:
+        check_version(elf)
         prepare(elf, lambda text: print(text, flush=True))
         check(elf)
     except (ValueError, OSError) as error:

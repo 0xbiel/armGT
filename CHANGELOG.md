@@ -1,5 +1,17 @@
 # armGT releases
 
+## 0.3.19 · December 28, 2026
+
+- **Livery Editor: saving works.** It could sit at 0% for minutes, or freeze the game for good. GT7 draws a livery on the GPU and reads it back, but got old memory instead. A painted car that took over a minute to save now takes a few seconds, and the design you saved is the one you get back. Needs shadGT.
+- **Liveries and paint stay on your car.** Leaving GT Auto failed with “Failed to save style data” (CE-210717) and dropped the changes. GT7 uploads a car’s look to its server and expects it back from there, so it could never work offline. armGT now keeps the look on your Mac and answers for it. Needs **Update runtime on Play**. Saving a named style with **Save Style** still doesn’t work offline, and menus still show the car in its original color.
+- **A car’s livery no longer goes missing when it first loads.** GT7 paints it once, and armGT could skip that while a shader was still being prepared.
+- **Decals land where you place them.** The first decal of a session went to the wrong side of the car, so it seemed to be missing.
+- **Text you type stays visible** in GT7’s input fields, such as a design’s name.
+- **Car numbers** can be typed in the Livery Editor’s Race Options.
+- Known problems: livery thumbnails still show the car in black, and a car can sometimes be completely black after a restart. Suits and helmets are kept the same way as cars, but haven’t been tested.
+- **Build Stage checks your game’s version first.** armGT needs GT7 1.71. With another version, such as 1.00, it now says so right away, instead of starting a long build that wouldn’t run.
+- You don’t need to rebuild your stage.
+
 ## 0.3.18 · December 26, 2026
 
 - **Build Stage no longer needs a prepared `elf` folder.** It converts `eboot.bin`, `sce_module` and GT7’s wheel driver from your own decrypted dump, and saves them in a new `elf` folder inside the game folder (about 110 MB). Your own files aren’t changed, and an `elf` folder you already have is still used as it is. armGT still can’t decrypt game files, but it now names the file that is encrypted or damaged.

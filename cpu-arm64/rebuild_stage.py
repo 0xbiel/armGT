@@ -48,6 +48,8 @@ def workers():
 
 def check(old, elf, new):
     """Everything that can be known before spending minutes on it."""
+    import game_elf
+    game_elf.check_version(elf)
     if new.exists() or new.is_symlink():
         raise ValueError(f"{new.name} already exists.")
     if not os.access(new.parent, os.W_OK):
@@ -59,7 +61,6 @@ def check(old, elf, new):
     import armgt_runtime_update as runtime
     if not runtime.FREETYPE.is_file():
         raise ValueError("Install FreeType first: run brew install freetype in Terminal.")
-    import game_elf
     game_elf.prepare(elf, lambda text: say(5, text))
     if not any((elf / "sce_module").glob("*.prx")):
         raise ValueError("The elf folder needs eboot.bin and sce_module with the game’s .prx files.")

@@ -56,6 +56,26 @@ inline bool NeedsHdrProducer(const MetalGuestDraw& draw) {
            ((target.info >> 8) & 7u) == number_float;
 }
 
+// The game reads some images on the CPU, once: liveries and thumbnails in large linear targets, and
+// the point under the crosshair from a tiny position and normal target. A skipped draw would be saved
+// to disk, or put a decal on the wrong side of the car, and nothing draws it again. It also paints a
+// car's skin just once, when the car loads: the body, then its decals, into large square textures.
+inline bool DrawnOnce(const MetalGuestDraw& draw) {
+    constexpr unsigned linear_aligned = 8, format16x4 = 12, number_float = 7;
+    for (std::size_t slot = 0; slot < kMetalColorTargetCount; ++slot) {
+        const auto& target = draw.state.ColorTarget(slot);
+        if (!(draw.state.color_target_mask & draw.state.color_export & (0xfu << (slot * 4))) || !target.IsBound()) continue;
+        const bool linear = (target.attrib & 31u) == linear_aligned;
+        if (linear && ((target.slice & 0x3fffffu) + 1) * 64u > 16384u) return true;
+        // The models fill a tiled image, and a quad copies it to a linear one for the CPU.
+        const auto width = target.extent & 0xffffu, height = target.extent >> 16;
+        if (width == height && width >= 1024) return true;
+        if ((linear || draw.count > 6) && width && height && width <= 32 && height <= 32 &&
+            ((target.info >> 2) & 31u) == format16x4 && ((target.info >> 8) & 7u) == number_float) return true;
+    }
+    return false;
+}
+
 // A program miss occurs before raster preparation can encode a load or clear.
 // Only skip geometry if all its destinations already have usable contents.
 template <typename ColorReady, typename DepthReady>
@@ -63,7 +83,7 @@ bool CanDeferGraphicsProgram(const MetalGuestDraw& draw, const ColorReady& color
                              const DepthReady& depth_ready) {
     const auto& state = draw.state;
     const auto color_mode = (state.shaders.color_control >> 4) & 7u;
-    if (NeedsHdrProducer(draw) || state.primitive == 17u || (draw.count < 6u && draw.count != 3u) ||
+    if (NeedsHdrProducer(draw) || DrawnOnce(draw) || state.primitive == 17u || (draw.count < 6u && draw.count != 3u) ||
         color_mode == 2u || color_mode == 3u)
         return false;
 

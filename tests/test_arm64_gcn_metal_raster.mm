@@ -1187,6 +1187,41 @@ void CheckAsyncGeometryTargets() {
     draw.count = 6;
     st.ColorTarget(0).info = 4;
     ARMGT_CHECK(!NeedsHdrProducer(draw) && can_defer());
+    // A large linear image is read by the CPU, so it may not miss a draw.
+    st.ColorTarget(1).attrib = 8;
+    st.ColorTarget(1).slice = 255;
+    ARMGT_CHECK(!DrawnOnce(draw) && can_defer());
+    st.ColorTarget(1).slice = 256;
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    st.ColorTarget(1).attrib = 13;
+    ARMGT_CHECK(!DrawnOnce(draw) && can_defer());
+    // So is the tiny position and normal image that places a decal.
+    st.ColorTarget(1).slice = 15;
+    st.ColorTarget(1).attrib = 14;
+    st.ColorTarget(1).info = 0x41730;
+    st.ColorTarget(1).extent = 0x200020;
+    draw.count = 1080;
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    draw.count = 4;
+    ARMGT_CHECK(!DrawnOnce(draw));
+    st.ColorTarget(1).attrib = 8;
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    draw.count = 1080;
+    st.ColorTarget(1).extent = 0x400040;
+    ARMGT_CHECK(!DrawnOnce(draw));
+    // A car's skin is painted once, into a large square texture.
+    st.ColorTarget(1).extent = 0x10001000;
+    st.ColorTarget(1).attrib = 14;
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    st.ColorTarget(1).extent = 0x08701000;
+    ARMGT_CHECK(!DrawnOnce(draw));
+    st.ColorTarget(1).attrib = 8;
+    st.ColorTarget(1).extent = 0;
+    ARMGT_CHECK(!DrawnOnce(draw));
+    draw.count = 6;
+    st.ColorTarget(1).info = 4;
+    st.ColorTarget(1).slice = 0;
+    st.ColorTarget(1).attrib = 0;
     st.ColorTarget(1).base = 1;
     ARMGT_CHECK(!can_defer());
     st.ColorTarget(1).base = 2;
@@ -2261,6 +2296,120 @@ void CheckCpuVisibleColorFence() {
     bool gpu_owned = true;
     ARMGT_CHECK(signal == 1 && memory.ReadSubresource(color, pixels.data(), sizeof(pixels), &gpu_owned));
     ARMGT_CHECK(!gpu_owned && pixels[8 * kExtent + 8] == 0xffbf0040u && pixels[8 * kExtent + 26] == 0);
+}
+
+// Large linear targets stay on the GPU. The guest's first read has to fault and fetch the image.
+void CheckTrappedColorRead() {
+    using namespace armgt;
+    GuestMemoryMap memory;
+    auto draw = PrepareProgramsFromGuestDraw(memory).dcb;
+    constexpr std::uint64_t color = 0xf400000000ull;
+    constexpr std::uint32_t pitch = 256, height = 128, bytes = pitch * height * 4;
+    char path[] = "/tmp/armgt-color-read.XXXXXX";
+    const int fd = mkstemp(path);
+    ARMGT_CHECK(fd >= 0 && ftruncate(fd, bytes) == 0);
+    ARMGT_CHECK(memory.MapRegion(1, color, bytes, 0, 3, path, false) == Status::Ok);
+    close(fd);
+    unlink(path);
+    const std::vector<std::uint32_t> stale(bytes / 4, 0x5a5a5a5au);
+    ARMGT_CHECK(memory.WriteDirect(color, stale.data(), bytes));
+    const auto cb = std::ranges::find(draw, 0x318u);
+    cb[1] = static_cast<std::uint32_t>(color >> 8);
+    cb[2] = pitch / 8 - 1;
+    cb[3] = pitch * height / 64 - 1;
+    cb[5] = 0x28u; // Linear RGBA8
+    draw.insert(draw.end() - 5, {0xc0016900u, 0x200u, 0u, 0xc0016900u, 0x202u, 0x00cc0010u,
+                                 0xc0026900u, 0x08eu, 0xfu, 0xfu});
+    constexpr auto fence = kGuestBase + 0x800;
+    draw.insert(draw.end(), {0xc0044700u, 0x528u, std::uint32_t(fence),
+                             std::uint32_t(fence >> 32) | 0x20000000u, 1u, 0u});
+    std::array<std::uint32_t, bytes / kPs4PageSize> access;
+    access.fill(3);
+    std::uint64_t seq = 0;
+    DirectMetalBackend backend;
+    MetalBackendConfig config{.create_window = false};
+    config.compile_graphics_programs.raster = CompileMetalRasterPrograms;
+    config.protect_guest_memory = [&](auto address, auto size, auto permissions) {
+        for (std::size_t i = 0; i < access.size(); ++i) {
+            const auto page = color + i * kPs4PageSize;
+            if (address <= page && page < address + size) access[i] = permissions;
+        }
+        return ++seq;
+    };
+    config.protect_ack_seq = [&] { return seq; };
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    for (int pass = 0; pass < 2; ++pass) {
+        draw[draw.size() - 2] = pass + 1;
+        backend.SubmitGfx(draw.data(), draw.size(), nullptr, 0);
+        std::uint32_t signal = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (signal != std::uint32_t(pass + 1) && std::chrono::steady_clock::now() < deadline) {
+            backend.PollCompletions();
+            ARMGT_CHECK(memory.ReadNonFaulting(fence, &signal, sizeof(signal)));
+        }
+        // The guest must not see the fence before the pages are closed.
+        ARMGT_CHECK(signal == std::uint32_t(pass + 1));
+        ARMGT_CHECK(std::ranges::all_of(access, [](auto a) { return a == 0; }));
+        ARMGT_CHECK(memory.IsRangeFullyGpuWritten(color, bytes));
+        // One fault, on any page, publishes the whole image and opens all of it.
+        backend.SynchronizeGuestMemoryRange(color + 3 * kPs4PageSize, kPs4PageSize, false);
+        backend.NotifyGuestRead(color + 3 * kPs4PageSize, kPs4PageSize);
+        ARMGT_CHECK(!memory.IsRangeGpuWritten(color, bytes));
+        ARMGT_CHECK(std::ranges::all_of(access, [](auto a) { return a == 3; }));
+        std::vector<std::uint32_t> pixels(bytes / 4);
+        ARMGT_CHECK(memory.ReadNonFaulting(color, pixels.data(), bytes));
+        // The triangle scales with the target, and covers its left half here.
+        ARMGT_CHECK(pixels[32 * pitch + 64] == 0xffbf0040u && pixels.back() == stale.back());
+        backend.NotifyGuestRead(color, kPs4PageSize); // Nothing left to fetch.
+    }
+    // Freeing part of the image publishes it first. The rest of it stays readable.
+    draw[draw.size() - 2] = 3;
+    backend.SubmitGfx(draw.data(), draw.size(), nullptr, 0);
+    for (std::uint32_t signal = 0; signal != 3;) {
+        backend.PollCompletions();
+        ARMGT_CHECK(memory.ReadNonFaulting(fence, &signal, sizeof(signal)));
+    }
+    ARMGT_CHECK(memory.IsRangeFullyGpuWritten(color, bytes));
+    ARMGT_CHECK(backend.LastError().empty());
+    // Still the current target here, so the renderer also rejects its next draws.
+    backend.SynchronizeGuestMemoryRange(color, kPs4PageSize, false);
+    backend.NotifyMemoryMappingChanged(color, kPs4PageSize);
+    ARMGT_CHECK(!memory.IsRangeGpuWritten(color, bytes));
+    std::uint32_t pixel = 0;
+    ARMGT_CHECK(memory.ReadNonFaulting(color + (32 * pitch + 64) * 4, &pixel, 4) && pixel == 0xffbf0040u);
+}
+
+// Bytes that no image owns any more must not block their readers forever.
+void CheckOrphanedImageRelease() {
+    using namespace armgt;
+    GuestMemoryMap memory;
+    constexpr std::uint64_t image = 0x8000000000ull;
+    constexpr std::uint32_t bytes = 16 * kPs4PageSize, small = 4096;
+    char path[] = "/tmp/armgt-orphan.XXXXXX";
+    const int fd = mkstemp(path);
+    ARMGT_CHECK(fd >= 0 && ftruncate(fd, bytes) == 0);
+    ARMGT_CHECK(memory.MapRegion(1, image, bytes, 0, 3, path, false) == Status::Ok);
+    close(fd);
+    unlink(path);
+    DirectMetalBackend backend;
+    MetalBackendConfig config{.create_window = false};
+    config.compile_graphics_programs.raster = CompileMetalRasterPrograms;
+    ARMGT_CHECK(backend.Initialize(config, &memory));
+    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(600)); };
+    // A small input may still get its writer, however long that takes.
+    memory.MarkGpuWritten(image, small);
+    backend.NotifyGuestRead(image, small);
+    wait();
+    backend.NotifyGuestRead(image, small);
+    ARMGT_CHECK(memory.IsRangeFullyGpuWritten(image, small));
+    memory.ClearSubresourceGpuWritten(image, small);
+    // GT7 reused the start of this image, and its texture is gone.
+    memory.MarkGpuWritten(image + 5 * kPs4PageSize, bytes - 5 * kPs4PageSize);
+    backend.NotifyGuestRead(image, bytes);
+    ARMGT_CHECK(memory.IsRangeGpuWritten(image, bytes));
+    wait();
+    backend.NotifyGuestRead(image, bytes);
+    ARMGT_CHECK(!memory.IsRangeGpuWritten(image, bytes));
 }
 
 void CheckCpuVisibleColorFenceWithUma() {
@@ -8684,6 +8833,8 @@ int main(int argc, char** argv) {
         CheckRasterSamplesComputeMips();
         CheckCpuVisibleColorFence();
         CheckCpuVisibleColorFenceWithUma();
+        CheckTrappedColorRead();
+        CheckOrphanedImageRelease();
         CheckRasterFeedbackCopies();
         CheckRasterImageBindings();
         CheckRasterVolumeOrdering();

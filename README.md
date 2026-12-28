@@ -91,6 +91,8 @@ Game/
 
 **Build Stage** converts these files to ELF by itself and saves them in a new `elf` folder inside the game folder (about 110 MB). Your own files aren’t changed. If you already have an `elf` folder with `eboot.bin` and `sce_module/*.prx`, armGT uses that instead.
 
+**Build Stage** also checks that your game is version 1.71. In `param.sfo`, an updated dump can show `01.00` as `APP_VER` and `01.71` as `VERSION`. That’s fine.
+
 armGT can’t decrypt game files. If it says that a file is still encrypted, you need a decrypted dump from your own console. This also applies to files from **Install from package**.
 
 1. Install Xcode command line tools with `xcode-select --install` and FreeType with `brew install freetype`.
@@ -119,7 +121,7 @@ Updating the app can’t change the game code that was compiled into your stage.
 
 This needs Xcode command line tools and Homebrew FreeType, as runtime updates do, but no source checkout. Your old stage, saves and shaders stay as they are. Once the new stage works, you can delete the old one. **Cancel** removes the unfinished stage. If it fails, see `stage.log` in the data folder.
 
-With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.18` and `prepare-stage.sh` with a new folder as its second argument.
+With a source checkout you can also run `git fetch --tags`, `git checkout v0.3.19` and `prepare-stage.sh` with a new folder as its second argument.
 
 **If XProtect blocks compilation**, stop and keep macOS security protections enabled. Do not run any partial output. Save the alert and the matching XProtect event from Console. In a bug report, include the macOS version and build, armGT revision, LLVM version, last build phase, timestamp and the name of the blocked process or file if shown. Redact personal paths and leave out game files. A clean scan from another tool cannot establish that the alert is a false positive.
 

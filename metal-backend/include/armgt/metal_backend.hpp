@@ -608,6 +608,8 @@ public:
     void SetDeferComputeFlush(bool defer);
     void NotifyMemoryMappingChanged(std::uint64_t address, std::uint64_t size);
     void NotifyGuestWrite(std::uint64_t address, std::uint64_t size);
+    // The guest CPU is about to read memory whose reads were trapped. Publish the GPU contents first.
+    void NotifyGuestRead(std::uint64_t address, std::uint64_t size);
     void MapComputeQueue(std::uint32_t pipe_id, std::uint32_t queue_id, std::uint64_t ring_base,
                          std::uint64_t read_ptr_addr, std::uint32_t ring_size_dw);
     void UnmapComputeQueue(std::uint32_t vqueue_id);

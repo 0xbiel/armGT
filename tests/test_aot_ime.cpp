@@ -1,6 +1,7 @@
 // Standalone service test. No renderer or game files needed.
 #include "aot_ime.hpp"
 #include "test_check.hpp"
+#include <tuple>
 #include <vector>
 using namespace armgt::aot;
 
@@ -69,6 +70,15 @@ int main() {
         ARMGT_CHECK(ime::update(c) && events.empty());
         cpu.gpr[DI] = 17;
         ARMGT_CHECK(ime::update(c) && events == std::vector<uint32_t>{0});
+        // The text already in the field comes next, before anything is typed.
+        const auto typed = expected;
+        const auto change = std::pair{delta, prefix};
+        expected = std::u16string(p.buffer);
+        delta = 0, prefix = 0;
+        ARMGT_CHECK(ime::update(c) && events == std::vector<uint32_t>({0,1}));
+        expected = typed;
+        std::tie(delta, prefix) = change;
+        ARMGT_CHECK(ime::update(c) && events.size() == 2);
     };
     openText();
     ARMGT_CHECK(ch->initial[0]==u'R' && ch->initial[3]==u'm' && !ch->initial[4]);
@@ -83,7 +93,7 @@ int main() {
     std::copy_n(u"Testing", 7, ch->result);
     ch->reply = ch->request.load();
     ARMGT_CHECK(ime::update(c) && ime::update(c) && ime::update(c));
-    ARMGT_CHECK(events == std::vector<uint32_t>({0,1,5}));
+    ARMGT_CHECK(events == std::vector<uint32_t>({0,1,1,5}));
     ARMGT_CHECK(ime::close(c) && !ch->request && field[5] == 123);
     events.clear();
     openText();
@@ -95,15 +105,30 @@ int main() {
     ARMGT_CHECK(ime::setText(c) && !cpu.gpr[AX] && ch->request!=old && ch->initial[0]==u'R');
     cpu.gpr[DI]=17;
     ch->reply=old;
-    ARMGT_CHECK(ime::update(c) && events.size()==1);
+    ARMGT_CHECK(ime::update(c) && events.size()==2);
     expected=u"Ra";
     delta=-2;
     prefix=2;
     std::copy_n(u"Ra",3,ch->result);
     ch->reply=ch->request.load();
     ARMGT_CHECK(ime::update(c) && ime::update(c));
-    ARMGT_CHECK(events == std::vector<uint32_t>({0,1,5}));
+    ARMGT_CHECK(events == std::vector<uint32_t>({0,1,1,5}));
     ARMGT_CHECK(ime::close(c) && !ch->initial[0] && field[5]==123);
+    // A number field takes digits only.
+    events.clear();
+    p.type = ime::number;
+    openText();
+    expected=u"27";
+    delta=0;
+    prefix=0;
+    std::copy_n(u"2a7",4,ch->result);
+    ch->reply=ch->request.load();
+    ARMGT_CHECK(ime::update(c) && ime::update(c) && std::u16string(field)==u"27");
+    ARMGT_CHECK(ime::close(c));
+    p.type = ime::number + 1;
+    cpu.gpr[DI] = Address(&p);
+    ARMGT_CHECK(ime::open(c) && cpu.gpr[AX] != 0 && !ch->request);
+    p.type = 0;
     p.options = 4;
     cpu.gpr[DI] = Address(&p);
     ARMGT_CHECK(ime::open(c) && cpu.gpr[AX] != 0 && !ch->request);

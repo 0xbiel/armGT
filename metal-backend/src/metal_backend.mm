@@ -3021,6 +3021,12 @@ bool NeedsCpuColorReadback(const GuestMemoryMap* memory, const MetalColorSurface
            (surface.address >= 0xe000000000ull || memory->IsFlexibleMemory(surface.address, bytes));
 }
 
+// Larger linear targets are too costly to copy every time. GT7 draws liveries and thumbnails into
+// them and reads the pixels on the CPU, so the first read has to fault and fetch the image.
+bool NeedsCpuReadFault(const MetalColorSurface& surface, std::uint64_t bytes) {
+    return bytes > 64u * 1024u && surface.tiling == MetalColorTiling::Linear;
+}
+
 id<MTLTexture> NewRasterTexture(id<MTLDevice> device, const MetalColorSurface& surface,
                                 MTLPixelFormat format, MTLTextureUsage usage,
                                 MTLStorageMode storage = MTLStorageModePrivate) {
@@ -5810,6 +5816,38 @@ struct DirectMetalBackend::Impl {
             if (run_end - kPs4PageSize >= last) break;
         }
     }
+
+    // GPU-owned pages normally stay readable, and only guest writes fault. Call after MarkGpuOwned,
+    // which adds the pages to gpu_protected_pages, so every path that publishes them lifts this too.
+    void TrapCpuReads(std::uint64_t address, std::uint64_t size) {
+        if (!config.protect_guest_memory || !size || address > UINT64_MAX - size) return;
+        // Leave shared edge pages readable. A fault there would not be about this image.
+        const std::uint64_t first = (address + kPs4PageMask) & ~kPs4PageMask;
+        const std::uint64_t last = (address + size) & ~kPs4PageMask;
+        if (first >= last) return;
+        const std::uint64_t seq = config.protect_guest_memory(first, last - first, 0u);
+        if (seq) gpu_protected_max_seq = std::max(gpu_protected_max_seq, seq);
+    }
+
+    // Addresses whose bytes have no owner, with the time of the first failed read.
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 8> orphans{};
+    std::size_t next_orphan = 0;
+    bool OrphanTimedOut(std::uint64_t address) {
+        constexpr std::uint64_t patience_ns = 500'000'000, forget_ns = 5'000'000'000;
+        const auto now = MonotonicNs();
+        for (auto& [known, since] : orphans) {
+            if (known != address || !since) continue;
+            const auto age = now - since;
+            if (age < patience_ns) return false;
+            since = 0;
+            if (age < forget_ns) return true;
+        }
+        orphans[next_orphan++ % orphans.size()] = {address, now};
+        return false;
+    }
+
+    // Publish GPU images that the guest CPU is about to read.
+    bool FetchCpuImage(std::uint64_t address, std::uint64_t size);
 
     // Only one repeatedly faulting page is tracked. The first texture layer
     // can share its page with an unrelated CPU allocation. Its saved bytes are
@@ -8902,6 +8940,7 @@ void DirectMetalBackend::Impl::PublishSingleColorWrites(
                 cpu_sampled_textures.Invalidate(address, slice_bytes);
             } else {
                 MarkGpuOwned(address, slice_bytes);
+                if (NeedsCpuReadFault(color.surface, color.guest_bytes)) TrapCpuReads(address, slice_bytes);
             }
         }
         InvalidateScanouts(address, slice_bytes);
@@ -11823,7 +11862,7 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             // A first draw still needs valid targets. A small, single-sample
             // offscreen pass can establish them before the shader is ready.
             const auto& draw = draws[draw_index];
-            if (IsDeferredMeshCandidate(draw) && !IsMetalPatchDraw(draw) && !IsMetalGeometryLineDraw(draw)) {
+            if (IsDeferredMeshCandidate(draw) && !DrawnOnce(draw) && !IsMetalPatchDraw(draw) && !IsMetalGeometryLineDraw(draw)) {
                 std::string ignored;
                 const auto colors = ResolveRasterColorSurfaces(draw.state, ignored);
                 const auto depth = ResolveMetalGuestDepth(draw.state.depth, ignored);
@@ -12017,7 +12056,8 @@ bool DirectMetalBackend::Impl::EncodeGraphicsSubmission(std::span<const MetalGue
             }
             // Check whether this batch is safely deferrable to async_pso_compiler.
             const bool can_async_pso = config.async_shader_compilation && async_pso_compiler &&
-                                       first_draw.state.primitive != 17u && !NeedsHdrProducer(first_draw);
+                                       first_draw.state.primitive != 17u && !NeedsHdrProducer(first_draw) &&
+                                       !DrawnOnce(first_draw);
             if (can_async_pso) {
                 const auto programs = RasterPrograms(verified, flip_y);
                 if (programs.guest_bindings &&
@@ -14365,7 +14405,7 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             const auto programs = RasterPrograms(verified, viewport->flip_vertex_y);
             bool can_defer_pso = config.async_shader_compilation && async_pso_compiler &&
                                  programs.guest_bindings && draws.front().state.primitive != 17u &&
-                                 !NeedsHdrProducer(draws.front()) &&
+                                 !NeedsHdrProducer(draws.front()) && !DrawnOnce(draws.front()) &&
                                  (!target->depth || target->depth_load != MetalRasterLoad::DontCare);
             std::size_t sync_reason = 6u;
             if (!config.async_shader_compilation || !async_pso_compiler || !programs.guest_bindings) {
@@ -17303,6 +17343,7 @@ bool DirectMetalBackend::Impl::EncodeTessellationSubmission(
         if (!pipeline) {
             const auto compiled_set = tessellation_shader_sets.Resolve(shader_set, config.verified_tessellation_programs);
             bool allow_defer = config.async_shader_compilation && async_tess_compiler &&
+                               !DrawnOnce(draw) &&
                                (!target->color || target->color_load != MetalRasterLoad::DontCare) &&
                                (!target->depth || target->depth_load != MetalRasterLoad::DontCare);
             bool defer_needs_clear = (target->color && target->color_load == MetalRasterLoad::Clear) ||
@@ -17649,6 +17690,7 @@ bool DirectMetalBackend::Impl::EncodeTessellationRun(
                     batch_meta.shader_set, config.verified_tessellation_programs);
                 bool tess_deferred = false;
                 const bool allow_defer = config.async_shader_compilation && async_tess_compiler &&
+                                         !DrawnOnce(draw) &&
                                          (!target->color || target->color_load != MetalRasterLoad::DontCare) &&
                                          (!target->depth || target->depth_load != MetalRasterLoad::DontCare);
                 entry.pipeline = TessellationPipeline({compiled_set, color_layout, depth_format,
@@ -18043,6 +18085,7 @@ bool DirectMetalBackend::Impl::PrecomputeTessellationPass(
                     batch_meta.shader_set, config.verified_tessellation_programs);
                 bool tess_deferred = false;
                 const bool allow_defer = config.async_shader_compilation && async_tess_compiler &&
+                                         !DrawnOnce(draw) &&
                                          (!target->color || target->color_load != MetalRasterLoad::DontCare) &&
                                          (!target->depth || target->depth_load != MetalRasterLoad::DontCare);
                 entry.pipeline = TessellationPipeline({compiled_set, color_layout, depth_format,
@@ -20942,11 +20985,48 @@ void DirectMetalBackend::NotifyGuestWrite(std::uint64_t address, std::uint64_t s
     }
 }
 
+bool DirectMetalBackend::Impl::FetchCpuImage(std::uint64_t address, std::uint64_t size) {
+    if (!memory_map || !memory_map->IsSubresourceGpuWritten(address, size)) return true;
+    // Fetch whole images, or the guest would fault again on every page of them.
+    std::uint64_t first = address, last = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+    for (const auto& retained : retained_float_colors) {
+        const auto& color = retained.attachment;
+        if (!color.Overlaps(address, size) || !NeedsCpuReadFault(color.surface, color.guest_bytes)) continue;
+        first = std::min(first, color.surface.address);
+        last = std::max(last, color.surface.address + color.guest_bytes);
+    }
+    const std::string saved_error = last_error;
+    if (DownloadComputeBacking(first, last - first, true, DepthReadback::Preserve)) return true;
+    static std::uint32_t logs = 0;
+    if (logs++ < 16) {
+        std::fprintf(stderr, "[armgt-metal] Could not fetch an image for a guest read at %#llx: %s\n",
+                     static_cast<unsigned long long>(address), last_error.c_str());
+    }
+    last_error = saved_error;
+    return false;
+}
+
+void DirectMetalBackend::NotifyGuestRead(std::uint64_t address, std::uint64_t size) {
+    auto lock = impl_->LockGuestAccess();
+    if (impl_->HasNativeGraphics()) (void)impl_->FetchCpuImage(address, size);
+}
+
 void DirectMetalBackend::NotifyMemoryMappingChanged(std::uint64_t address, std::uint64_t size) {
     auto lock = impl_->LockGuestAccess();
     if (!impl_->HasNativeGraphics()) {
         return;
     }
+    // GT7 frees the start of a mapping while a later image in it still waits to be read. Unmap
+    // notifications come before the old mapping goes, so that image can still be published.
+    std::vector<GuestMemoryRange> kept;
+    for (const auto& retained : impl_->retained_float_colors) {
+        const auto& color = retained.attachment;
+        const auto base = color.surface.address;
+        if (!NeedsCpuReadFault(color.surface, color.guest_bytes) || !color.Overlaps(address, size) ||
+            (base >= address && color.guest_bytes <= size - (base - address))) continue;
+        kept.push_back({base, color.guest_bytes});
+    }
+    for (const auto& range : kept) (void)impl_->FetchCpuImage(range.address, range.size);
     ++impl_->raster_uma_bind_gen;
     const bool touches_compute =
         impl_->pending_compute_batch.OverlapsAnyWritten(address, size) ||
@@ -24735,6 +24815,40 @@ bool DirectMetalBackend::Impl::DownloadComputeBackingImpl(std::uint64_t address,
     if (remaining.empty()) return true;
     // A hidden server skipped the draws that would have written this. Memory is all there is.
     if (is_server()) return true;
+    // Part of an image can lose its last owner, for example when GT7 reuses the memory in front of it.
+    // Nothing will ever supply these bytes, and every later frame that reads them would be rejected.
+    // Hand them back as they are in memory: a wrong picture for a moment beats a frozen game.
+    // Shader inputs and new images may only be waiting for their writer, so give that time first.
+    const auto* open_frame = std::get_if<NativeRasterFrame>(&pending_raster);
+    const bool orphaned = size > 64u * 1024u && std::ranges::none_of(remaining, [&](const GuestMemoryRange& range) {
+        const auto [at, bytes] = range;
+        return std::ranges::any_of(retained_float_colors, [&](const auto& entry) {
+                   return entry.Available() && entry.attachment.contents.Any() && entry.attachment.Overlaps(at, bytes);
+               }) ||
+               retained_compute_textures.Any(at, bytes, [&](const auto& entry) {
+                   return entry.Available() && entry.dirty_levels && entry.Overlaps(at, bytes);
+               }) ||
+               std::ranges::any_of(retained_compute_buffers, [&](const auto& entry) {
+                   return entry.Available() && entry.dirty && entry.Overlaps(at, bytes);
+               }) ||
+               OverlapsRetainedDepth(at, bytes) || OverlapsReboundDepth(at, bytes) ||
+               OverlapsReboundFloatColor(at, bytes) || OverlapsReboundComputeTexture(at, bytes) ||
+               (open_frame && (open_frame->OverlapsColor(at, bytes) || open_frame->OverlapsDepth(at, bytes)));
+    });
+    if (orphaned && OrphanTimedOut(remaining.front().address)) {
+        static std::uint32_t logs = 0;
+        for (const auto& range : remaining) {
+            if (logs++ < 16) {
+                std::fprintf(stderr, "[armgt-metal] Released %#llx+%#llx, which no image owns any more (read of %#llx+%#zx)\n",
+                             static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size),
+                             static_cast<unsigned long long>(address), size);
+            }
+            memory_map->ClearSubresourceGpuWritten(range.address, range.size);
+            UnprotectClearedGpuPages(range.address, range.size);
+            cpu_sampled_textures.Invalidate(range.address, range.size);
+        }
+        return true;
+    }
     const auto missing = remaining.front().address;
     const auto* retained = FindRetainedFloatColor(missing, 1);
     const auto* color = retained ? &retained->attachment : nullptr;

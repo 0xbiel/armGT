@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include "aot_local_players.hpp"
 #include "aot_ime.hpp"
+#include "aot_image_encode.hpp"
 
 namespace armgt::aot {
 
@@ -1358,6 +1359,7 @@ const bool registered = [] {
     register_nid_service("JPh3Zgg0Zwc", sceJpegDecCreate);
     register_nid_service("1kzQRoWEgSA", sceJpegDecDecode);
     register_nid_service("Hwh11+m5KoI", sceJpegDecDelete);
+    image_encode::registerServices();
     return true;
 }();
 

@@ -9,6 +9,7 @@
 #include <mach-o/loader.h>
 #include "aot_livery.hpp"
 #include "aot_local_shop.hpp"
+#include "aot_local_style.hpp"
 #include "aot_race_options.hpp"
 #include "aot_room_name.hpp"
 #include "aot_lan.hpp"
@@ -1413,6 +1414,28 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
                     if (!logged.test_and_set()) std::fprintf(stderr, "[armgt-shop] Loading local dealership stock\n");
                 }
                 original(s);
+            });
+        }
+    }
+    {
+        namespace style = armgt::aot::local_style;
+        static Runtime::TargetFn finished, inspected;
+        static const Address base = desc->executable_base;
+        const char* data = std::getenv("ARMGT_GUEST_DATA");
+        if (data && *data && runtime.lookup_fast_target(base + style::finished) &&
+            style::compatible(base)) {
+            static style::Store store{data};
+            static const auto call = [](Address function, uint64_t a, uint64_t b, uint64_t c) {
+                uint64_t ignored;
+                return armgt::aot::run_guest_callback(function, a, b, c, ignored);
+            };
+            inspected = runtime.override_fast_target(base + style::inspected, [](ThreadState* s) {
+                if (!style::approve(*s, base, store, call)) inspected(s);
+            });
+            finished = runtime.override_fast_target(base + style::finished, [](ThreadState* s) {
+                if (style::succeed(*s, base, store, call))
+                    std::fprintf(stderr, "[armgt-style] Kept a new look on this Mac.\n");
+                else finished(s);
             });
         }
     }

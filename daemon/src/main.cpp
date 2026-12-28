@@ -231,6 +231,7 @@ public:
     }
     void HandleGuestFault(std::uint64_t address, std::uint64_t size, bool is_write) override {
         if (is_write) metal_.NotifyGuestWrite(address, size);
+        else metal_.NotifyGuestRead(address, size);
     }
 
 private:

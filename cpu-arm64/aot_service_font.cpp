@@ -120,6 +120,21 @@ OrbisFontTextCharacter* NativeRenderStepCharacter(OrbisFontWriting* writing,
     return character;
 }
 
+// shadGT puts the pen position where a step has the size of its glyph. On one line that makes every
+// height 0, and GT7 leaves such letters out: text typed into a field took up space but stayed invisible.
+OrbisFontWritingRenderStep NativeRenderStep(OrbisFontWriting* writing) {
+    thread_local OrbisFontWritingStep fixed;
+    const auto* step = sceFontWritingRefersRenderStep(writing);
+    if (!step || !step->font || !step->glyphCode) return step;
+    OrbisFontGlyphMetrics glyph{};
+    if (sceFontGetRenderCharGlyphMetrics(step->font, step->glyphCode, &glyph) != 0 &&
+        sceFontGetCharGlyphMetrics(step->font, step->glyphCode, &glyph) != 0) return step;
+    fixed = *step;
+    fixed.GlyphMetrics.width = glyph.width;
+    fixed.GlyphMetrics.height = glyph.height;
+    return &fixed;
+}
+
 // Horizontal writing lines are composed of already shaped runs. GT7 supplies
 // their metrics and an opaque pointer to each run, then iterates the line on
 // the same thread. Keep those pointers borrowed only until Clear or Destroy.
@@ -232,6 +247,7 @@ const bool g_font_registered = [] {
     register_sysv_nid<&LineMetrics>("nlU2VnfpqTM");
     register_sysv_nid<&NextOrder>("+FYcYefsVX0");
     register_sysv_nid<&WriteOrder>("wyKFUOWdu3Q");
+    register_sysv_nid<&NativeRenderStep>("W-2WOXEHGck");
     register_sysv_nid<&NativeRenderStepCharacter>("f4Onl7efPEY");
     register_sysv_nid<&NativeSceFontCreateString>("MO24vDhmS4E");
     register_sysv_nid<&NativeSceFontMemoryInit>("whrS4oksXc4");
