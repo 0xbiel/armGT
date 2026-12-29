@@ -283,6 +283,7 @@ public:
                                    bool trusted_device = false,
                                    MetalRasterEncoderState* encoder_state = nullptr,
                                    MetalRasterWorker* worker = nullptr) const;
+    [[nodiscard]] std::string DescribeDraws(std::span<const MetalRasterDraw> draws, std::size_t limit) const;
     const MetalRasterColorFormats& ColorFormats() const { return color_formats_; }
     MTLPixelFormat DepthFormat() const { return depth_format_; }
     bool HasStencil() const { return stencil_; }
