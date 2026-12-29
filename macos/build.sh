@@ -83,7 +83,7 @@ if [[ -n ${ARMGT_SPARKLE_DIR:-} ]]; then
   updater=(-D ARMGT_UPDATES -F "$ARMGT_SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
 fi
 xcrun swiftc ${updater[@]+"${updater[@]}"} -O -j 1 -target arm64-apple-macosx14.0 -parse-as-library \
-  macos/Session.swift macos/StageBuild.swift macos/KeyMap.swift macos/Controls.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/Icon.swift macos/LANPage.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
+  macos/Session.swift macos/StageBuild.swift macos/KeyMap.swift macos/Controls.swift macos/ShaderCache.swift macos/PackageImport.swift macos/LANRelay.swift macos/Tracks.swift macos/Icon.swift macos/Style.swift macos/LANPage.swift macos/Launcher.swift -o "$app/Contents/MacOS/armGT"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 if [[ -e "$output/armGT.app" || -L "$output/armGT.app" ]]; then

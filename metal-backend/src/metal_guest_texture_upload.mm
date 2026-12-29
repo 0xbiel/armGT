@@ -5,8 +5,10 @@
 #include "armgt/guest_memory_map.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -827,6 +829,14 @@ id<MTLTexture> NewUnmappedR16Binding(id<MTLCommandBuffer> commands, std::uint64_
     return texture;
 }
 
+bool SupportsSparseDepth(id<MTLDevice> device) {
+    static const bool allowed = [] {
+        const char* value = std::getenv("ARMGT_METAL_SPARSE_DEPTH");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return allowed && [device supportsFamily:MTLGPUFamilyApple8];
+}
+
 id<MTLTexture> NewSparseR16Texture(id<MTLCommandBuffer> commands, MTLTextureDescriptor* desc,
                                     std::uint64_t base, NSUInteger pitch, std::span<const GuestMemoryRange> ranges,
                                     std::string& error) {
@@ -836,6 +846,13 @@ id<MTLTexture> NewSparseR16Texture(id<MTLCommandBuffer> commands, MTLTextureDesc
         return nil;
     }
     const auto device = commands.device;
+    if (desc.pixelFormat == MTLPixelFormatDepth16Unorm && !SupportsSparseDepth(device)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[armgt-metal] Shadow maps use full textures\n");
+        id<MTLTexture> full = [device newTextureWithDescriptor:desc];
+        if (!full) error = "Could not allocate a full D16 texture";
+        return full;
+    }
     const auto tile = [device sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat
                                                 sampleCount:1 sparsePageSize:MTLSparsePageSize64];
     if (tile.width != 256 || tile.height != 128 || tile.depth != 1 || !pitch || pitch % 256) {
@@ -977,7 +994,7 @@ id<MTLTexture> UploadSparseDepthSnapshot(id<MTLDevice> device, const MetalGuestT
         const bool tiled = std::ranges::all_of(resident, [](const auto& range) {
             return ((range.address | range.size) & 65535) == 0;
         });
-        id<MTLTexture> texture = tiled && [device supportsFamily:MTLGPUFamilyApple6]
+        id<MTLTexture> texture = tiled && SupportsSparseDepth(device)
             ? NewSparseR16Texture(commands, desc, image.address, mip.pitch_blocks, resident, error)
             : [device newTextureWithDescriptor:desc];
         if (!texture) return nil;

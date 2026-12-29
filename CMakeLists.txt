@@ -12,6 +12,11 @@ endif()
 # Release renderers can be tuned with a profile recorded during a race. See docs/RELEASING.md.
 set(ARMGT_PGO_RECORD "" CACHE PATH "Build an instrumented renderer that writes raw profiles to this folder")
 set(ARMGT_PGO_PROFILE "" CACHE FILEPATH "Optimize with this merged .profdata file and ThinLTO")
+if(ARMGT_PGO_RECORD OR ARMGT_PGO_PROFILE)
+    # Internal functions are recorded under their source path. Keep only the file name, or a
+    # profile silently stops matching them when the checkout is in another folder.
+    add_compile_options("SHELL:-mllvm -static-func-strip-dirname-prefix=99")
+endif()
 if(ARMGT_PGO_RECORD AND ARMGT_PGO_PROFILE)
     message(FATAL_ERROR "Set ARMGT_PGO_RECORD or ARMGT_PGO_PROFILE, not both")
 elseif(ARMGT_PGO_RECORD)

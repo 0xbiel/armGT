@@ -1469,6 +1469,69 @@ void MetalRasterWorker::Shutdown() {
     batch = {};
 }
 
+// What a draw gives the GPU: every buffer with its bound and remaining size, and the highest index.
+// Reads shared index buffers on the CPU, so only call this while looking for a fault.
+std::string MetalRasterPipeline::DescribeDraws(std::span<const MetalRasterDraw> draws, std::size_t limit) const {
+    std::string out;
+    char line[320];
+    const auto add = [&](const char* format, auto... values) {
+        std::snprintf(line, sizeof(line), format, values...);
+        out += line;
+    };
+    const auto ull = [](auto value) { return static_cast<unsigned long long>(value); };
+    for (std::size_t i = 0; i < std::min(draws.size(), limit); ++i) {
+        const auto& draw = draws[i];
+        if (const auto* list = std::get_if<MetalTriangleList>(&draw.geometry)) {
+            add("  draw %zu/%zu: vertices %u+%u instances %u\n", i + 1, draws.size(), list->first_vertex,
+                list->vertex_count, list->instance_count);
+        } else {
+            const auto& indices = std::get<MetalRasterIndexBuffer>(draw.geometry);
+            const bool wide = indices.draw.format != MetalIndexFormat::Uint16;
+            std::uint32_t low = UINT32_MAX, high = 0;
+            std::size_t cuts = 0;
+            const auto size = wide ? 4u : 2u;
+            const auto length = indices.buffer.length;
+            const std::size_t fits = indices.offset < length ? (length - indices.offset) / size : 0;
+            const std::size_t count = std::min<std::size_t>(indices.draw.count, fits);
+            if (!indices.indirect_buffer && indices.buffer.storageMode == MTLStorageModeShared) {
+                const auto* bytes = static_cast<const std::byte*>(indices.buffer.contents) + indices.offset;
+                for (std::size_t n = 0; n < count; ++n) {
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, bytes + n * size, size);
+                    if (value == (wide ? UINT32_MAX : 0xffffu)) { ++cuts; continue; }
+                    low = std::min(low, value);
+                    high = std::max(high, value);
+                }
+            }
+            add("  draw %zu/%zu: %s indices %u (%u..%u, %zu cuts) base %d instances %u+%u%s, index buffer +%llu of %llu\n",
+                i + 1, draws.size(), wide ? "32-bit" : "16-bit", indices.draw.count, low, high, cuts,
+                int(indices.draw.base_vertex), indices.draw.first_instance, indices.draw.instance_count,
+                indices.indirect_buffer ? " indirect" : "", ull(indices.offset), ull(length));
+        }
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            const auto& arguments = guest_stages_[stage].layout.arguments;
+            const auto values = draw.fast_resources[stage];
+            for (std::size_t a = 0; a < std::min(values.size(), arguments.size()); ++a) {
+                const auto& value = values[a];
+                const auto& argument = arguments[a];
+                using Tag = MetalFastResource::Tag;
+                if (value.tag == Tag::Buffer) {
+                    add("    %s buffer %llu: %llu bytes (guest %llu, shader needs %llu) at +%llu of %llu\n",
+                        stage ? "pixel" : "vertex", ull(argument.slot), ull(value.length), ull(value.guest_length),
+                        ull(argument.buffer_size), ull(value.offset), ull(value.buffer.length));
+                } else if (value.tag == Tag::Texture || value.tag == Tag::SampledTexture) {
+                    const id<MTLTexture> t = value.texture;
+                    add("    %s texture %llu: %llux%llux%llu type %llu format %llu mips %llu slices %llu samples %llu storage %llu\n",
+                        stage ? "pixel" : "vertex", ull(argument.slot), ull(t.width), ull(t.height), ull(t.depth),
+                        ull(t.textureType), ull(t.pixelFormat), ull(t.mipmapLevelCount), ull(t.arrayLength),
+                        ull(t.sampleCount), ull(t.storageMode));
+                }
+            }
+        }
+    }
+    return out;
+}
+
 bool MetalRasterPipeline::EncodeDraws(id<MTLRenderCommandEncoder> encoder,
                                       const MetalRasterTarget& target,
                                       MTLScissorRect pass_scissor,

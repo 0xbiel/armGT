@@ -13,7 +13,7 @@ struct ArmGT: App {
     var body: some Scene {
         Window("armGT", id: "launcher") { Launcher().environmentObject(app) }
             .windowStyle(.hiddenTitleBar)
-            .defaultSize(width: 940, height: 660)
+            .defaultSize(width: 988, height: 680)
             .windowResizability(.contentMinSize)
             #if ARMGT_UPDATES
             .commands {
@@ -40,6 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     #endif
     @Published var task: Process?
     @Published var notice: String?
+    /// When the running game was started.
+    @Published var playingSince: Date?
     @Published var stopping = false
     @Published var preparation: ShaderProgress?
     @Published var stageBuild: StageBuild?
@@ -293,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 let status = process.terminationStatus
                 Task { @MainActor in
                     self.task = nil
+                    self.playingSince = nil
                     if self.stopping || status == 0 { self.notice = "Session closed." }
                     else if status == 75 { self.notice = "Game files became unavailable. Reconnect your drive and check session.log." }
                     else { self.notice = "Session ended (\(status)). Check session.log and renderer.log in the data folder." }
@@ -304,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
             try proc.run()
             task = proc
+            playingSince = .now
             notice = nil
         } catch { notice = error.localizedDescription }
     }
@@ -327,6 +331,8 @@ struct Launcher: View {
     @AppStorage("sharedMemoryGB") private var sharedMemory = SharedMemory.standard
     @State private var profiles: [UUID?: DriverProfile] = [:]
     @State private var switching = false
+    @State private var seat: SwitchUser.Seat?
+    @State private var saves: [UUID?: Date] = [:]
     @State private var labels: [UUID?: String] = [:]
     @State private var driver = DriverProfile()
     @State private var lastSave: Date?
@@ -352,12 +358,14 @@ struct Launcher: View {
     @AppStorage("checkout") var checkout = ""
     @AppStorage("trustedPaths") var trustedPaths = Data()
     @State private var showTrust = false
+    @State private var trustOnly = false
     enum Page: String, CaseIterable {
-        case overview = "Overview", lan = "LAN Battle", files = "Game files", graphics = "Graphics", controls = "Controls", storage = "Storage"
+        case overview = "Overview", lan = "LAN Battle", profile = "Profile", graphics = "Graphics", controls = "Controls", files = "Game files", storage = "Storage"
         var symbol: String {
             switch self {
             case .overview: "square.grid.2x2"
             case .lan: "person.2.wave.2"
+            case .profile: "person.crop.circle"
             case .files: "folder"
             case .graphics: "display"
             case .controls: "keyboard"
@@ -368,6 +376,13 @@ struct Launcher: View {
     @State private var page = Page.overview
     @State private var validation: String? = "Checking your folders…"
     @State private var showGuide = false
+    @State private var choosingRenderer = false
+    @State private var openRequest = 0
+    @State private var roomButton = RoomButton()
+    @State private var showOptional = false
+    @State private var showInstaller = false
+    @State private var space: SpaceUse?
+    @Environment(\.controlActiveState) private var windowState
     @State private var showClear = false
     @State private var clearing = false
     @State private var reading = false
@@ -392,9 +407,9 @@ struct Launcher: View {
     }
     var upscalerDetail: String {
         switch upscaler {
-        case .off: "The game image is scaled to the output resolution without extra processing."
-        case .spatial: "Sharpens and upscales each frame on its own. Low cost and no ghosting."
-        case .temporal: "Combines several frames for a smoother, anti-aliased image. Motion is estimated from the image, so fast movement can ghost."
+        case .off: "armGT scales the image to the output resolution without sharpening it."
+        case .spatial: "MetalFX sharpens each frame as it scales it. This uses little GPU time and doesn’t cause ghosting."
+        case .temporal: "MetalFX combines several frames to smooth jagged edges. Fast movement can leave ghost trails."
         }
     }
     var graphicsOptions: GraphicsOptions {
@@ -411,7 +426,7 @@ struct Launcher: View {
         case .hd1080: return "GT7 uses its PS4 Pro graphics at 1920 × 1080."
         case .qhd, .qhdPlus:
             let size = resolution.size(screenPixels: screenPixels)
-            let detail = "GT7 uses its PS4 Pro graphics at \(proGraphics == .qhd ? "2560 × 1440" : "3200 × 1800"). Slower than standard graphics, and it needs more memory."
+            let detail = "GT7 uses its PS4 Pro graphics at \(proGraphics == .qhd ? "2560 × 1440" : "3200 × 1800"). This is slower than standard graphics and needs more memory."
             return size.height < proGraphics.rawValue
                 ? detail + " Your output resolution is \(size.width) × \(size.height), so the image is scaled down to fit." : detail
         }
@@ -447,6 +462,12 @@ struct Launcher: View {
         if validation != nil { return validation == "Checking your folders…" ? "Checking setup…" : "Setup needed" }
         return "Ready to play"
     }
+    private func trust() {
+        trustedPaths = selection
+        Session.clearQuarantine(config.daemon)
+        Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Helpers/armgt-fuse")
+        Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Resources/cpu")
+    }
     func play(confirmed: Bool = false) {
         guard !busy, validation == nil else { return }
         guard dataRoot.isEmpty || Session.folder(dataRoot) else { app.notice = "Reconnect your data drive first."; return }
@@ -454,13 +475,8 @@ struct Launcher: View {
             app.notice = "Load or save your local account before playing."
             return
         }
-        guard confirmed || trustedPaths == selection else { showTrust = true; return }
-        if confirmed {
-            trustedPaths = selection
-            Session.clearQuarantine(config.daemon)
-            Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Helpers/armgt-fuse")
-            Session.clearQuarantine(Bundle.main.bundlePath + "/Contents/Resources/cpu")
-        }
+        guard confirmed || trustedPaths == selection else { trustOnly = false; showTrust = true; return }
+        if confirmed { trust() }
         guard config.lan.enabled else { return app.play(config, autoPrepare: autoPrepare) }
         // Without its relay the game would start with LAN Battle missing. Say so instead.
         guard let endpoint = config.lan.endpoint else {
@@ -573,23 +589,26 @@ struct Launcher: View {
             }
         }
     }
-    func row(_ symbol: String, _ title: String, _ hint: String, _ value: Binding<String>, file: Bool = false, optional: Bool = false, importGame: Bool = false) -> some View {
+    func row(_ symbol: String, _ title: String, _ hint: String, _ value: Binding<String>, file: Bool = false, optional: Bool = false, importGame: Bool = false, about: String? = nil) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: symbol).frame(width: 24).font(.title3).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).fontWeight(.medium)
-                Text(value.wrappedValue.isEmpty ? hint : value.wrappedValue)
-                    .lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(.secondary)
+            Image(systemName: symbol).font(.system(size: 15)).frame(width: 24).foregroundStyle(Brand.muted)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(title).font(.system(size: 13, weight: .medium))
+                    if let about { Text(about).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1) }
+                }
+                Text(value.wrappedValue.isEmpty ? hint : (value.wrappedValue as NSString).abbreviatingWithTildeInPath)
+                    .lineLimit(1).truncationMode(.middle).font(.system(size: 12)).foregroundStyle(Brand.muted)
                     .help(value.wrappedValue.isEmpty ? hint : value.wrappedValue)
             }
             Spacer()
             if optional && !value.wrappedValue.isEmpty {
-                Button("Reset") { value.wrappedValue = "" }.buttonStyle(.borderless)
+                Button("Reset") { value.wrappedValue = "" }.accessibilityLabel("Reset \(title)")
             }
             Button(value.wrappedValue.isEmpty ? (importGame ? "Import…" : "Choose…") : "Change…") {
                 select(title, value, file: file, importGame: importGame)
             }.accessibilityLabel("Choose \(title)")
-        }.frame(minHeight: 40)
+        }.frame(minHeight: 38)
     }
     func revealData() {
         do {
@@ -602,15 +621,16 @@ struct Launcher: View {
         let cache = ShaderCache(root: root)
         let volume = dataRoot.isEmpty ? NSHomeDirectory() : dataRoot
         reading = true
-        let result = await Task.detached(priority: .utility) { () -> (ShaderCache.Usage?, String?, String?) in
+        let known = app.playingSince == nil ? nil : space, current = config
+        let result = await Task.detached(priority: .utility) { () -> (ShaderCache.Usage?, SpaceUse?, String?) in
             do {
-                let info = try FileManager.default.attributesOfFileSystem(forPath: volume)
-                let available = (info[.systemFreeSize] as? NSNumber).map { ByteCountFormatter.string(fromByteCount: $0.int64Value, countStyle: .file) }
-                return (try cache.measure(), available, nil)
+                let usage = try cache.measure()
+                return (usage, try SpaceUse.measure(current, root: cache.root, volume: volume, shaders: usage.bytes, known: known), nil)
             } catch { return (nil, nil, error.localizedDescription) }
         }.value
         guard !Task.isCancelled, root == cache.root else { return }
-        (usage, dataFree, cacheMessage) = result
+        (usage, space, cacheMessage) = result
+        dataFree = space.map { SpaceUse.text($0.free) }
         reading = false
     }
     func clearCache() {
@@ -628,59 +648,71 @@ struct Launcher: View {
     }
     private var dashboard: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 202)
+            sidebar.frame(width: 212)
             VStack(spacing: 0) {
-                toolbar
-                Divider().opacity(0.55)
+                if page != .overview {
+                    toolbar
+                    Divider().opacity(0.6)
+                }
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 17) {
-                        if let progress = app.preparation {
-                            VStack(alignment: .leading, spacing: 9) {
-                                HStack {
-                                    Label(progress.title, systemImage: "cpu").font(.headline)
-                                    Spacer()
-                                    Text(progress.detail).monospacedDigit().foregroundStyle(.secondary)
-                                }
-                                if let fraction = progress.fraction { ProgressView(value: fraction) }
-                                else { ProgressView().controlSize(.small) }
-                                Text(progress.message).font(.callout).foregroundStyle(.secondary)
-                            }.panel()
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let notice = app.notice { noticeBar(notice) }
+                        if page != .overview, let problem = setupProblem, page != setupPage {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Brand.warning)
+                                Text(problem).fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button("Set Up") { page = setupPage }
+                            }.font(.system(size: 13)).panel()
                         }
-                        if let notice = app.notice {
-                            HStack { Text(notice).font(.callout); Spacer(); Button { app.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Dismiss") }.panel()
-                        }
-                        if let validation, app.task == nil, validation != "Checking your folders…" {
-                            HStack { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange); Text(validation); Spacer(); Button("Set up") { page = validation.contains("data drive") ? .storage : .files } }.font(.callout).panel()
-                        }
+                        if busy, page == .graphics || page == .controls || page == .profile { LockNote(text: lockReason) }
                         switch page {
                         case .overview: overview
                         case .lan: lanPage
+                        case .profile: profilePage
                         case .files: files
                         case .graphics: graphics
                         case .controls:
                             heading("Controls", "Changes apply the next time you press Play. Controllers and wheels aren’t affected.")
                             if renderer != .main {
-                                Label("These keys need the shadGT renderer. Direct uses the default keys.", systemImage: "info.circle").font(.callout).panel()
+                                Label("These keys need the shadGT renderer. Direct uses the default keys.", systemImage: "info.circle").font(.system(size: 13)).panel()
                             }
                             ControlsEditor(text: $keyMap).disabled(busy)
                         case .storage: storage
                         }
-                    }.padding(26).frame(maxWidth: 850).frame(maxWidth: .infinity)
+                    }.buttonStyle(QuietAction()).padding(.horizontal, 24).padding(.vertical, 20)
+                    .frame(maxWidth: 900).frame(maxWidth: .infinity)
                     .dropDestination(for: URL.self) { urls, _ in
                         guard page == .files, !busy, urls.count == 1, let url = urls.first, url.isFileURL else { return false }
                         useGame(url); return true
                     }
                 }.id(page)
             }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.separator.opacity(0.28)))
-            .padding(9)
+            .background(Brand.base).clipShape(RoundedRectangle(cornerRadius: Brand.Radius.window))
+            .overlay(RoundedRectangle(cornerRadius: Brand.Radius.window).strokeBorder(Brand.border))
+            .padding(8)
         }
+        .task(id: app.task != nil) {
+            codeProgress = nil
+            while app.task != nil, !Task.isCancelled {
+                codeProgress = (try? String(contentsOf: config.progressFile, encoding: .utf8)).flatMap { Int($0) }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+    private func noticeBar(_ notice: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "info.circle").foregroundStyle(Brand.link)
+            Text(notice).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer()
+            Button { app.notice = nil } label: { Image(systemName: "xmark").frame(width: 20, height: 20).contentShape(Rectangle()) }
+                .buttonStyle(.plain).foregroundStyle(Brand.muted).accessibilityLabel("Dismiss")
+        }.font(.system(size: 13)).panel()
     }
     var body: some View {
         dashboard
-        .frame(minWidth: 850, minHeight: 580)
-        .background(Color(nsColor: .windowBackgroundColor)).ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 900, minHeight: 600)
+        .ignoresSafeArea(.container, edges: .top).background(Brand.ink).tint(Brand.link)
         .onAppear {
             // A packaged app owns both helpers. Keep user-selected standalone builds.
             for choice in Renderer.allCases {
@@ -701,7 +733,7 @@ struct Launcher: View {
         }
         .alert("Trust these programs?", isPresented: $showTrust) {
             Button("Cancel", role: .cancel) {}
-            Button("Trust and Play") { play(confirmed: true) }
+            Button(trustOnly ? "Trust" : "Trust and Play") { if trustOnly { trust() } else { play(confirmed: true) } }
         } message: { Text("Only continue if you trust these locations. They can contain native code.\n\n" + launchPaths.joined(separator: "\n\n")) }
         .alert("Run the shadGT renderer?", isPresented: $confirmPreparation) {
             Button("Cancel", role: .cancel) {}
@@ -743,7 +775,8 @@ struct Launcher: View {
             if !Task.isCancelled { validation = result }
         }
         .task(id: refreshID) { await updateCache() }
-        .onChange(of: dataRoot) { usage = nil; cacheMessage = nil; dataFree = nil; refreshID += 1 }
+        .onChange(of: dataRoot) { usage = nil; cacheMessage = nil; dataFree = nil; space = nil; refreshID += 1 }
+        .onChange(of: [game, stage]) { refreshID += 1 }
         .onChange(of: page) { if page == .storage && !clearing { refreshID += 1 } }
         .onChange(of: app.task == nil) { refreshID += 1 }
         .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
@@ -756,19 +789,19 @@ struct Launcher: View {
     }
 
     private var switchUserButton: some View {
-        Button { showUsers() } label: {
+        Button { showUsers(.first) } label: {
             HStack(spacing: 9) {
                 portrait
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(labels[players.primary] ?? "armGT").fontWeight(.medium).lineLimit(1)
-                    Text(renderer == .main && players.mode != .solo ? "Split screen" : "Switch User").font(.caption).foregroundStyle(.secondary)
+                    Text(labels[players.primary] ?? "armGT").font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(renderer == .main && players.mode != .solo ? "Split screen" : "Switch profile").font(.system(size: 11)).foregroundStyle(Brand.muted)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
-            }.padding(7).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-        }.buttonStyle(.plain).disabled(busy || driverFolder != config.data)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(Brand.muted)
+            }.padding(7).background(Brand.field, in: RoundedRectangle(cornerRadius: Brand.Radius.panel)).contentShape(Rectangle())
+        }.buttonStyle(BareAction()).disabled(busy || driverFolder != config.data)
             .popover(isPresented: $switching, arrowEdge: .trailing) {
-                SwitchUser(players: players, profiles: profiles, multiplayer: renderer == .main, cancel: { switching = false }, remove: { id in
+                SwitchUser(players: players, profiles: profiles, multiplayer: renderer == .main, start: seat, saves: saves, cancel: { switching = false }, remove: { id in
                     switching = false
                     deletingProfile = id
                 }) { user, profile, mode in
@@ -795,7 +828,7 @@ struct Launcher: View {
     }
 
     var sidebar: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Canvas { context, size in
                 context.withCGContext { cg in
                     let scale = size.width / 81
@@ -804,123 +837,312 @@ struct Launcher: View {
                     drawWorksMark(cg, lightInk: context.environment.colorScheme == .dark)
                 }
             }
-            .frame(width: 89, height: 46)
+            .frame(width: 76, height: 39)
             .accessibilityLabel("armGT")
-            .padding(.top, 40).padding(.bottom, 10).padding(.leading, 11)
-            switchUserButton
+            .padding(.top, 48).padding(.bottom, 20).padding(.leading, 6)
             ForEach(Page.allCases, id: \.self) { item in
-                if item == .overview || item == .graphics {
-                    Text(item == .overview ? "WORKSPACE" : "SETTINGS").tracking(1).font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary).padding(.leading, 11).padding(.top, 16).padding(.bottom, 3)
-                }
                 Button { page = item } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: item.symbol).frame(width: 18).foregroundStyle(.secondary)
-                        Text(item.rawValue).fontWeight(item == page ? .medium : .regular)
-                        Spacer()
-                    }.padding(10).background(Color.primary.opacity(page == item ? 0.075 : 0), in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
+                        Image(systemName: item.symbol).frame(width: 20).foregroundStyle(item == page ? Brand.link : Brand.muted)
+                        Text(item.rawValue).font(.system(size: 14, weight: item == page ? .medium : .regular))
+                        Spacer(minLength: 0)
+                        if item == .lan, app.relay != nil { Badge(text: "Room", tint: Brand.ready) }
+                        if item == setupPage, setupProblem != nil {
+                            Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(Brand.warning).accessibilityLabel("Setup needed")
+                        }
+                    }.padding(.horizontal, 10).frame(height: 35)
+                        .background(item == page ? Brand.selection : .clear, in: RoundedRectangle(cornerRadius: Brand.Radius.control)).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityAddTraits(page == item ? .isSelected : [])
             }
-            Spacer()
-            VStack(alignment: .leading, spacing: 13) {
+            Spacer(minLength: 12)
+            VStack(alignment: .leading, spacing: 2) {
                 #if ARMGT_UPDATES
-                Button("Check for Updates…", systemImage: "arrow.triangle.2.circlepath") { app.checkUpdates() }
-                    .buttonStyle(.plain).disabled(busy)
+                Button { app.checkUpdates() } label: { footer("Check for updates", "arrow.triangle.2.circlepath") }.disabled(busy)
                 #endif
-                Button("Setup guide", systemImage: "book") { showGuide = true }.buttonStyle(.plain)
-                Divider()
-                Label(renderer.rawValue, systemImage: "cpu").fontWeight(.medium)
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")  ·  Apple Silicon").foregroundStyle(.secondary).font(.caption)
-            }.padding(10).padding(.bottom, 12)
+                Button { showGuide = true } label: { footer("Setup guide", "book") }
+            }.buttonStyle(.plain)
+            Divider().padding(.vertical, 6)
+            switchUserButton
+            Text("armGT \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")").foregroundStyle(Brand.muted).font(.system(size: 11))
+                .padding(.leading, 8).padding(.top, 6).padding(.bottom, 14)
         }.padding(.horizontal, 12)
+    }
+    private func footer(_ title: String, _ symbol: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).frame(width: 20).foregroundStyle(Brand.muted)
+            Text(title).font(.system(size: 13))
+            Spacer(minLength: 0)
+        }.padding(.horizontal, 10).frame(height: 30).contentShape(Rectangle())
+    }
+
+    /// Why the game can't start yet, once the folders have been checked.
+    private var setupProblem: String? {
+        guard app.task == nil, let validation, validation != "Checking your folders…" else { return nil }
+        return validation
+    }
+    private var setupPage: Page { validation?.contains("data drive") == true ? .storage : .files }
+    private var statusTint: Color { app.task != nil || busy ? Brand.link : setupProblem != nil ? Brand.warning : validation == nil ? Brand.ready : Brand.muted }
+    private var statusSymbol: String {
+        if app.playingSince != nil { return "flag.checkered.circle.fill" }
+        if busy { return "clock.fill" }
+        return setupProblem != nil ? "exclamationmark.circle.fill" : validation == nil ? "checkmark.circle.fill" : "ellipsis.circle.fill"
+    }
+    /// The running step, for the bar in the status card. Nil when its length isn't known.
+    private var progress: Double? {
+        if let codeProgress, app.playingSince != nil { return Double(codeProgress) / 100 }
+        return app.preparation?.fraction ?? app.stageBuild?.fraction ?? job?.progress?.fraction
+    }
+    private var progressDetail: String? {
+        if let preparation = app.preparation { return preparation.title + " · " + preparation.detail }
+        if let build = app.stageBuild { return build.phase + (build.remaining().map { " · " + $0 } ?? "") }
+        return job?.title
+    }
+
+    @ViewBuilder private func playButton(large: Bool) -> some View {
+        let width: CGFloat? = large ? 200 : nil
+        if app.task != nil {
+            Button(role: .destructive) { app.stop() } label: {
+                Label(app.preparation == nil && app.stageBuild == nil ? "Stop" : "Cancel", systemImage: "stop.fill").frame(width: width)
+            }.buttonStyle(QuietAction(large: large)).disabled(app.stopping)
+        } else if large && setupProblem != nil {
+            Button { nextStep() } label: { Text(needsGame ? "Choose Game…" : "Finish Setup").frame(width: width) }
+                .buttonStyle(PrimaryAction(large: true)).keyboardShortcut(.defaultAction)
+        } else {
+            Button { play() } label: { Label("Play", systemImage: "play.fill").frame(width: width) }
+                .buttonStyle(PrimaryAction(large: large)).keyboardShortcut(.defaultAction).disabled(validation != nil || busy)
+        }
     }
     var toolbar: some View {
         HStack(spacing: 8) {
-            Circle().fill(busy || validation == nil ? Color.mint : Color.orange).frame(width: 7, height: 7)
-            Text(status).font(.system(size: 12, weight: .medium))
-                .task(id: app.task != nil) {
-                    codeProgress = nil
-                    while app.task != nil, !Task.isCancelled {
-                        codeProgress = (try? String(contentsOf: config.progressFile, encoding: .utf8)).flatMap { Int($0) }
-                        try? await Task.sleep(for: .seconds(1))
-                    }
-                }
+            let confirm = page == .lan && lanMode != .off && validation == nil && !busy && trustedPaths != selection
+            let unopened = page == .lan && lanMode == .host && app.relay == nil && app.task == nil && validation == nil && !busy
+            Circle().fill(confirm || unopened ? Brand.warning : statusTint).frame(width: 7, height: 7)
+            Text(confirm ? "Confirm your game files" : unopened ? "Your room isn’t open yet" : status).font(.system(size: 13, weight: .medium)).monospacedDigit()
             Spacer()
-            Button("Open Data", systemImage: "folder") { revealData() }.buttonStyle(.borderless).foregroundStyle(.secondary)
-            if app.task == nil {
-                Button("Play", systemImage: "play.fill") { play() }
-                    .buttonStyle(.borderedProminent).tint(Color(red: 0.08, green: 0.39, blue: 0.96))
-                    .keyboardShortcut(.defaultAction).disabled(validation != nil || busy)
-            } else {
-                Button(app.preparation == nil && app.stageBuild == nil ? "Stop" : "Cancel", systemImage: "stop.fill", role: .destructive) { app.stop() }.disabled(app.stopping)
-            }
-        }.padding(.horizontal, 20).frame(height: 52)
+            if page == .lan && lanMode == .host && app.server == nil && app.task == nil && (confirm || unopened || roomButton.opening) {
+                Button(roomButton.opening ? "Opening…" : "Open Room") { openRequest += 1 }.buttonStyle(PrimaryAction()).disabled(!roomButton.ready)
+            } else if !confirm && !unopened { playButton(large: false) }
+        }.padding(.horizontal, 24).frame(height: 48)
     }
-    func heading(_ title: String, _ detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 25, weight: .semibold))
-            Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    @ViewBuilder var overview: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "flag.checkered")
-                Text("ARMGT")
-                Text("/").foregroundStyle(.white.opacity(0.65))
-                Text("PS4").foregroundStyle(CircuitArt.red)
-            }.tracking(1.3).font(.system(size: 10, weight: .semibold)).foregroundStyle(CircuitArt.blue)
-            Text("Gran Turismo 7").font(.system(size: 30, weight: .semibold))
-            Text(graphicsOptions.summary).font(.callout).foregroundStyle(.white.opacity(0.75))
-            Button { page = .files } label: {
-                HStack { Text(game.isEmpty ? "Import game" : "Game files"); Image(systemName: "arrow.up.right") }.font(.callout.weight(.medium))
-            }.buttonStyle(.plain).padding(.top, 7)
-        }.foregroundStyle(.white).padding(24).frame(maxWidth: .infinity, alignment: .leading)
-            .background { CircuitArt() }.clipShape(RoundedRectangle(cornerRadius: 14))
-        rendererPicker.disabled(busy)
-        driverPanel
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 13) {
-                CardHeader(title: "Graphics", symbol: "display", link: "Edit") { page = .graphics }
-                Divider()
-                fact("Resolution", "\(String(graphicsOptions.width)) × \(String(graphicsOptions.height))")
-                fact("PS4 Pro graphics", graphicsOptions.pro.label)
-                fact("Upscaling", upscaler.label)
-                fact("Shader workers", workerLabel(workers))
-                HStack {
-                    Text("Metal HUD").foregroundStyle(.secondary)
-                    Spacer()
-                    Toggle("Metal HUD", isOn: $hud).labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(busy)
+    func heading(_ title: String, _ detail: String, symbol: String? = nil) -> some View { PageHeading(symbol: symbol ?? page.symbol, title: title, detail: detail) {} }
+
+    private var hero: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Gran Turismo 7").font(.system(size: 14, weight: .medium)).foregroundStyle(Brand.muted)
+                HStack(spacing: 11) {
+                    Image(systemName: statusSymbol).font(.system(size: 27)).foregroundStyle(statusTint)
+                    Text(status).font(.system(size: 30, weight: .semibold)).tracking(-0.8).lineLimit(1).minimumScaleFactor(0.6).monospacedDigit()
+                    if let since = app.playingSince { Text(since, style: .timer).font(.system(size: 14, design: .monospaced)).foregroundStyle(Brand.muted) }
+                }.padding(.top, 6)
+                Text(setupProblem != nil ? needsGame ? "Choose your game to get started." : "One more step before you can play." : progressDetail ?? heroDetail)
+                    .font(.system(size: 13)).foregroundStyle(Brand.muted).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 7)
+                if progress != nil || (busy && app.playingSince == nil) {
+                    Group {
+                        if let progress { ProgressView(value: min(1, max(0, progress))) } else { ProgressView().progressViewStyle(.linear) }
+                    }.frame(width: 244).padding(.top, 10)
                 }
-            }.panel(fill: true)
-            VStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 13) {
-                    CardHeader(title: "Shader cache", symbol: "square.stack.3d.up", link: "Manage") { page = .storage }
-                    Divider()
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(usage?.formatted ?? (cacheMessage == nil ? "Measuring…" : "Unavailable"))
-                            .font(.title2.weight(.semibold)).monospacedDigit()
-                        Spacer()
-                        if let dataFree { Text("\(dataFree) free").font(.callout).foregroundStyle(.secondary).monospacedDigit() }
-                    }
-                }.panel(fill: true)
-                VStack(alignment: .leading, spacing: 13) {
-                    CardHeader(title: "LAN Battle", symbol: "network", link: app.relay == nil ? "Host or join" : "Manage") { page = .lan }
-                    Divider()
-                    Text(app.relay == nil ? "Race friends on your network, without PSN." :
-                         app.server == nil ? "Hosting from your own game." :
-                         app.serverState == .open ? "Your room is open: \(app.serverPhase.label.lowercased())." : app.serverState.label)
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }.panel(fill: true)
+                playButton(large: true).padding(.top, 22)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            CircuitArt(moving: windowState != .inactive && app.playingSince == nil).frame(width: 300, height: 184).padding(.vertical, -8).padding(.trailing, -6)
+        }
+        .padding(.horizontal, 28).padding(.vertical, 20)
+        .background { Dither(kind: .backdrop) }
+        .background(Brand.hero).clipShape(RoundedRectangle(cornerRadius: Brand.Radius.panel))
+        .overlay(RoundedRectangle(cornerRadius: Brand.Radius.panel).strokeBorder(Brand.border))
+    }
+    private var heroDetail: String {
+        if app.playingSince != nil { return "You can change settings and players after GT7 closes." }
+        if let lastSave { return "Last save " + lastSave.formatted(date: .abbreviated, time: .shortened) }
+        return "No save yet. GT7 creates one the first time you play."
+    }
+
+    private var needsGame: Bool { !Session.readable(game + "/sce_sys/param.sfo") }
+    private func nextStep() {
+        if needsGame, setupPage == .files { select("Game folder", $game, importGame: true) } else { page = setupPage }
+    }
+    private var setupSteps: some View {
+        let hasGame = Session.readable(game + "/sce_sys/param.sfo"), hasStage = Session.executable(stage + "/armgt-game")
+        let hasRenderer = Session.executable(config.daemonBinary)
+        return VStack(alignment: .leading, spacing: 10) {
+            CardHeader(title: "Setup steps", link: "Setup guide") { showGuide = true }
+            SetupStep(number: 1, title: "Choose your game", detail: "Choose the extracted folder or the .pkg of your GT7 v1.71.", done: hasGame, note: "Needed", button: "Choose…", action: nextStep)
+            Divider()
+            SetupStep(number: 2, title: "Build it for this Mac", detail: hasStage ? hasGame ? "armGT has translated the game’s code for your Mac." : "armGT found a build that you made earlier." : "armGT translates the game’s code for your Mac. This takes 10 to 40 minutes, and you only do it once.", done: hasStage, note: hasGame ? nil : "After step 1", button: "Build…") { page = .files }
+            Divider()
+            SetupStep(number: 3, title: "Renderer", detail: "The renderer draws the game. It comes with armGT.", done: hasRenderer, button: "Choose…") { page = .files }
+            if hasGame, hasStage, hasRenderer, let setupProblem {
+                Divider()
+                SetupStep(number: 4, title: "One more thing", detail: setupProblem, done: false, button: "Show") { page = setupPage }
             }
+        }.panel()
+    }
+    private var lockReason: String {
+        app.playingSince != nil ? "Locked while GT7 is running" : "Locked until this finishes"
+    }
+    private var proStop: Binding<Int> {
+        Binding(get: { ProGraphics.allCases.firstIndex(of: proGraphics) ?? 0 }, set: { proGraphics = ProGraphics.allCases[$0] })
+    }
+    private func resolutionLabel(_ value: OutputResolution) -> String {
+        guard value == .display else { return value.label }
+        let size = value.size(screenPixels: screenPixels)
+        return "Match display · \(String(size.width)) × \(String(size.height))"
+    }
+    private func detail(_ value: Renderer) -> String {
+        value == .main ? "Recommended. It saves compiled shaders, so later sessions stutter less." : "It compiles shaders again in every session. Some effects and scenery are missing."
+    }
+    private func rendererRow(_ value: Renderer) -> some View {
+        PickRow(symbol: value == .main ? "cube" : "bolt", title: value.rawValue, badge: value == .direct ? "Experimental" : nil, detail: detail(value),
+                selected: renderer == value) { renderer = value }
+    }
+    /// The renderer and output size in one place.
+    private var rendererSelector: some View {
+        Button { choosingRenderer.toggle() } label: {
+            HStack(spacing: 11) {
+                Image(systemName: renderer == .main ? "cube" : "bolt").font(.system(size: 16)).frame(width: 24).foregroundStyle(Brand.link)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(renderer.rawValue).font(.system(size: 13, weight: .semibold))
+                    Text((resolution == .display ? "Match display · " : "Output · ") + "\(String(graphicsOptions.width)) × \(String(graphicsOptions.height))").font(.system(size: 12)).foregroundStyle(Brand.muted).monospacedDigit()
+                }
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Brand.muted)
+            }.padding(.horizontal, 12).frame(height: 50).background { Dither(kind: .backdrop) }.background(Brand.field)
+                .clipShape(RoundedRectangle(cornerRadius: Brand.Radius.control))
+                .overlay(RoundedRectangle(cornerRadius: Brand.Radius.control).strokeBorder(Color.primary.opacity(0.11))).contentShape(Rectangle())
+        }.buttonStyle(BareAction())
+            .accessibilityLabel("Renderer and output resolution").accessibilityValue("\(renderer.rawValue), \(resolutionLabel(resolution))")
+            .popover(isPresented: $choosingRenderer, arrowEdge: .bottom) { rendererChoices }
+    }
+    private var rendererChoices: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            PopoverHeader(symbol: renderer == .main ? "cube" : "bolt", title: renderer.rawValue,
+                          detail: "\(String(graphicsOptions.width)) × \(String(graphicsOptions.height)) output") {}
+                .padding(.horizontal, -10).padding(.top, -10).padding(.bottom, 6)
+            caption("Renderer")
+            ForEach(Renderer.allCases, id: \.self) { rendererRow($0) }
+            separateSaves.padding(.horizontal, 10).padding(.top, 6)
+            Divider().padding(.vertical, 6)
+            caption("Output resolution")
+            ForEach(OutputResolution.allCases) { value in
+                let size = value.size(screenPixels: screenPixels)
+                PickRow(title: value == .display ? "Match display" : value.rawValue, value: "\(String(size.width)) × \(String(size.height))", selected: resolution == value) { resolution = value }
+            }
+        }.padding(10).frame(width: 350).background(Brand.base)
+    }
+    private var separateSaves: some View {
+        Label("Each renderer has its own GT7 saves.", systemImage: "info.circle").font(.system(size: 12)).foregroundStyle(Brand.muted)
+    }
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.muted).padding(.horizontal, 10).padding(.vertical, 4)
+    }
+
+    @ViewBuilder var overview: some View {
+        hero
+        if setupProblem != nil { setupSteps }
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 17) {
+                HStack {
+                    CardHeader(title: "Graphics", link: busy ? nil : "All settings") { page = .graphics }
+                    if busy { LockNote(text: "Locked") }
+                }
+                Group {
+                rendererSelector
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("PS4 Pro render resolution").font(.system(size: 13, weight: .medium)).lineLimit(1)
+                        Badge(text: "Experimental", tint: Brand.muted)
+                    }.opacity(busy ? 0.65 : 1)
+                    StopSlider(title: "PS4 Pro graphics", stops: ProGraphics.allCases.map(\.label), selection: proStop).disabled(!proAvailable)
+                    Text(proSummary).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                }.padding(.top, 2)
+                Divider()
+                SettingRow(title: "Upscaling") {
+                    ChoiceMenu(title: "Upscaling", options: Upscaler.allCases, selection: $upscaler) { $0.label }
+                }
+                SettingRow(title: "Frame generation", badge: "Experimental") {
+                    Toggle("Frame generation", isOn: $frameGeneration).disabled(!GraphicsOptions.frameGenerationAvailable)
+                }
+                SettingRow(title: "Metal HUD") { Toggle("Metal HUD", isOn: $hud) }
+                }.disabled(busy)
+            }.panel(fill: true)
+            VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    CardHeader(title: "Players", link: renderer == .main && !busy ? "Change" : nil, action: { showUsers() })
+                    if busy { LockNote(text: "Locked") }
+                }
+                playerRow(profiles[players.primary] ?? DriverProfile(), players.primary, name: labels[players.primary] ?? "armGT", detail: "Player 1")
+                if renderer == .main && players.mode != .solo {
+                    playerRow(partner.profile, partner.id, name: partner.name, detail: "Player 2 · Split screen")
+                } else if renderer == .main {
+                    Button { showUsers(.second) } label: {
+                        HStack(spacing: 11) {
+                            Image(systemName: "plus").font(.system(size: 13, weight: .medium)).frame(width: 36, height: 36)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), style: StrokeStyle(dash: [3, 3])))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Add Player 2").font(.system(size: 13, weight: .medium)).foregroundStyle(Color.primary)
+                                Text("Split screen on this Mac").font(.system(size: 12))
+                            }
+                            Spacer(minLength: 0)
+                        }.foregroundStyle(Brand.muted).contentShape(Rectangle())
+                    }.buttonStyle(BareAction()).disabled(busy)
+                }
+                Divider()
+                DetailRow(symbol: "person.2.wave.2", title: "LAN Battle", value: lanSummary, tint: app.relay == nil ? Brand.muted : Brand.ready) { page = .lan }
+                    .padding(.vertical, -5)
+            }.panel()
+            VStack(alignment: .leading, spacing: 8) {
+                CardHeader(title: "Storage", link: "Manage") { page = .storage }
+                if let space {
+                    SpaceBar(space: space).frame(height: 10)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6, alignment: .leading), count: 3), alignment: .leading, spacing: 12) {
+                        ForEach(space.items) { SpaceFigure(tint: $0.kind.tint, name: $0.kind.short, bytes: $0.bytes) }
+                        SpaceFigure(tint: Color.primary.opacity(0.34), name: "Other", bytes: space.other)
+                        SpaceFigure(tint: Color.primary.opacity(0.12), name: "Free", bytes: space.free)
+                    }.padding(.vertical, 3)
+                } else {
+                    Text(cacheMessage ?? "Measuring…").font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
+                }
+                Spacer(minLength: 0)
+                Divider()
+                DetailRow(symbol: "folder", title: "Saves and logs", value: "Show") { revealData() }.padding(.vertical, -4)
+            }.panel(fill: true)
+            }.frame(width: 300)
         }.fixedSize(horizontal: false, vertical: true)
     }
-    private func fact(_ name: String, _ value: String) -> some View {
-        HStack {
-            Text(name).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).monospacedDigit().lineLimit(1)
+    private var proSummary: String {
+        if !proAvailable { return proDetail }
+        let cost = switch proGraphics {
+        case .off: "This is the standard PS4 version."
+        case .hd1080: "This adds the extra detail of a PS4 Pro."
+        case .qhd: "This is slower and needs more memory."
+        case .qhdPlus: "This is the slowest and needs the most memory."
         }
+        let lines = max(1080, proGraphics.rawValue)
+        return "Renders at \(String(lines * 16 / 9))\u{A0}×\u{A0}\(String(lines)), then scales to \(String(graphicsOptions.width))\u{A0}×\u{A0}\(String(graphicsOptions.height)). \(cost)"
+    }
+    private var lanSummary: String {
+        if app.relay == nil { return lanMode == .join ? "Joining" : "Off" }
+        return app.server == nil ? "Hosting" : app.serverState == .open ? app.serverPhase.label : app.serverState.label
+    }
+    private var partner: (profile: DriverProfile, id: UUID?, name: String) {
+        switch players.secondary {
+        case .guest: return (DriverProfile(name: "Guest"), nil, "Guest")
+        case .original: return (profiles[nil] ?? DriverProfile(), nil, labels[nil] ?? "armGT")
+        case .account(let id): return (profiles[id] ?? DriverProfile(), id, labels[id] ?? "armGT")
+        }
+    }
+    private func playerRow(_ profile: DriverProfile, _ id: UUID?, name: String, detail: String) -> some View {
+        HStack(spacing: 11) {
+            DriverPortrait(profile: profile, index: id.flatMap { players.accounts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+                .scaleEffect(0.28).frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: Brand.Radius.control))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Text(detail).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            }
+            Spacer(minLength: 0)
+        }.accessibilityElement(children: .combine)
     }
     private func loadPlayers(_ next: LocalPlayers) throws {
         let profiles = try next.profiles(in: config.data)
@@ -946,9 +1168,15 @@ struct Launcher: View {
         } catch { app.notice = error.localizedDescription; return false }
     }
 
-    private func showUsers() {
+    private func showUsers(_ next: SwitchUser.Seat? = nil) {
         guard driver == savedDriver else { app.notice = "Save or undo your profile edits first."; return }
         guard !busy, driverFolder == config.data else { return }
+        seat = next
+        saves = [:]
+        for id in [nil] + players.accounts.map(Optional.some) {
+            let file = LocalPlayers.folder(id, in: config.data).appendingPathComponent("saves/download0/gt7save.bin")
+            saves[id] = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
         switching = true
     }
 
@@ -993,21 +1221,26 @@ struct Launcher: View {
         } catch { app.notice = error.localizedDescription }
     }
 
-    private var driverPanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
+    @ViewBuilder private var profilePage: some View {
+        heading("Profile", "Each profile has its own name, photo and GT7 save.")
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 13) {
                 Button(action: choosePhoto) {
                     DriverPortrait(profile: driver, index: players.primary.flatMap { players.accounts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
-                        .scaleEffect(0.37).frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 10))
+                        .scaleEffect(0.40).frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: Brand.Radius.panel))
                 }.buttonStyle(.plain).help("Choose a photo").accessibilityLabel("Choose photo")
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "camera.fill").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 20, height: 20).background(Brand.blue, in: Circle()).overlay(Circle().strokeBorder(Brand.panel, lineWidth: 2)).offset(x: 5, y: 5).allowsHitTesting(false)
+                    }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(labels[players.primary] ?? "armGT").font(.title3.weight(.semibold)).lineLimit(1)
-                    Text(lastSave.map { "Last save: " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "No GT7 save yet")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text(labels[players.primary] ?? "armGT").font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    Text(lastSave.map { "Last save " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "No GT7 save yet")
+                        .font(.system(size: 13)).foregroundStyle(Brand.muted)
                 }
                 Spacer()
                 if renderer == .main {
-                    Button("Players and Controllers…", action: showUsers).disabled(driver != savedDriver)
+                    Button("Players and Controllers…", action: { showUsers() }).disabled(driver != savedDriver)
                 }
                 Menu {
                     Button("Choose Photo…", action: choosePhoto)
@@ -1016,53 +1249,49 @@ struct Launcher: View {
                         Divider()
                         Button("Delete Profile…", role: .destructive) { deletingProfile = id }.disabled(driver != savedDriver)
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("More profile options")
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.button).buttonStyle(QuietAction()).menuIndicator(.hidden).fixedSize().accessibilityLabel("More profile options")
             }
             Divider()
-            SettingRow(title: "Username", detail: driver.valid ? nil : "Use up to 16 letters, numbers or symbols, without accents or spaces around them.", warning: true) {
-                TextField("armGT", text: $driver.name).textFieldStyle(.roundedBorder).frame(width: 230).accessibilityLabel("Username")
+            SettingRow(title: "Name", detail: driver.valid ? nil : "Use up to 16 letters, numbers or symbols, without accents or spaces around them.", warning: true) {
+                TextField("armGT", text: $driver.name).fieldSurface().frame(width: 230).accessibilityLabel("Profile name")
             }
             SettingRow(title: "Flag") {
-                Picker("Flag", selection: $driver.country) {
-                    Text("No flag").tag("")
-                    ForEach(DriverProfile.regions, id: \.self) { code in
-                        Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
-                    }
-                }.fixedSize().frame(width: 230, alignment: .trailing)
-            }
-            SettingRow(title: "Allow Debug Settings", detail: "On supported stages, shows GT7’s debug menu and gives a new save free cars. Existing cars and progress stay either way.") {
-                Toggle("Allow Debug Settings", isOn: $driver.allowDebugSettings)
-            }
-            if driver != savedDriver {
-                HStack {
-                    Text("Unsaved changes").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Undo") { driver = savedDriver }
-                    Button("Save", action: saveProfile).buttonStyle(.borderedProminent).disabled(!driver.valid)
+                ChoiceMenu(title: "Flag", options: [""] + DriverProfile.regions, selection: $driver.country, width: 230) { code in
+                    code.isEmpty ? "No flag" : DriverProfile(country: code).flag + " " + DriverProfile.title(code)
                 }
             }
-            Divider()
-            SettingRow(title: "Game language", detail: autoRuntimeUpdates ? "For every profile, from the next time you press Play."
-                                                                         : "Turn on Update runtime on Play under Game files to use this.") {
-                Picker("Game language", selection: $gameLanguage) {
-                    Text("Same as Mac").tag("")
-                    Divider()
-                    ForEach(GameLanguage.all, id: \.code) { Text($0.title).tag($0.code) }
-                }.fixedSize().frame(width: 230, alignment: .trailing)
+            SettingRow(title: "Allow debug settings", detail: "Shows GT7’s debug menu and gives new saves free cars. Some builds of the game don’t support it. Your existing cars and progress don’t change.") {
+                Toggle("Allow debug settings", isOn: $driver.allowDebugSettings)
             }
-            SettingRow(title: "Units", detail: autoRuntimeUpdates ? "For speed and distance, from the next time you press Play. GT7 uses miles in English."
-                                                                 : "Turn on Update runtime on Play under Game files to use this.") {
-                Picker("Units", selection: $speedUnit) {
-                    ForEach(SpeedUnit.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.fixedSize().frame(width: 230, alignment: .trailing)
+            if driver != savedDriver {
+                Divider()
+                HStack {
+                    Text("Unsaved changes").font(.system(size: 13)).foregroundStyle(Brand.muted)
+                    Spacer()
+                    Button("Undo") { driver = savedDriver }
+                    Button("Save", action: saveProfile).buttonStyle(PrimaryAction()).disabled(!driver.valid)
+                }
             }
         }.panel().disabled(busy || driverFolder != config.data)
-            // macOS selects the first text field when the window opens.
+            // macOS selects the first text field when the page opens.
             .task {
                 try? await Task.sleep(for: .milliseconds(200))
                 for window in NSApp.windows where window.firstResponder is NSText { window.makeFirstResponder(nil) }
             }
+        VStack(alignment: .leading, spacing: 14) {
+            CardHeader(title: "For every profile")
+            SettingRow(title: "Game language", detail: autoRuntimeUpdates ? "Changes the next time you press Play."
+                                                                         : "Turn on Update runtime on Play under Game files → Advanced to use this.") {
+                ChoiceMenu(title: "Game language", options: [""] + GameLanguage.all.map(\.code), selection: $gameLanguage, width: 230) { code in
+                    code.isEmpty ? "Same as Mac" : GameLanguage.all.first { $0.code == code }?.title ?? code
+                }
+            }
+            SettingRow(title: "Units", detail: autoRuntimeUpdates ? "Changes speed and distance the next time you press Play. In English, GT7 uses miles unless you choose kilometers."
+                                                                 : "Turn on Update runtime on Play under Game files → Advanced to use this.") {
+                ChoiceMenu(title: "Units", options: SpeedUnit.allCases, selection: $speedUnit, width: 230) { $0.title }
+            }
+        }.panel().disabled(busy)
     }
     @ViewBuilder var lanPage: some View {
         if renderer == .main && players.mode == .solo {
@@ -1073,9 +1302,10 @@ struct Launcher: View {
                         lan = PrivateLAN(enabled: next != .off)
                     }), invite: $lan.invite,
                     problem: validation != nil ? "Finish setting up your game files first." :
-                        trustedPaths != selection ? "Press Play once first to confirm your game files." : nil,
+                        trustedPaths != selection ? "armGT runs native code from your game folders. Confirm them once before you host or join." : nil,
+                    fix: (validation != nil ? "Set Up" : "Confirm Files…", { if validation != nil { page = setupPage } else { trustOnly = true; showTrust = true } }),
                     busy: busy, serverFolder: root.appendingPathComponent("server"),
-                    openServer: openServer, play: { play() })
+                    openServer: openServer, openRequest: openRequest, room: $roomButton, play: { play() })
         } else {
             heading("LAN Battle", "Race friends on your network, without PSN.")
             VStack(alignment: .leading, spacing: 10) {
@@ -1100,51 +1330,57 @@ struct Launcher: View {
         if app.server == nil { app.startServer(session, info) } else { app.reopenServer(session, info) }
     }
     var rendererPicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Renderer").font(.headline)
-            Picker("Renderer", selection: $renderer) {
-                Text("shadGT").tag(Renderer.main)
-                Text("Direct · Experimental").tag(Renderer.direct)
-            }.pickerStyle(.segmented).labelsHidden()
-            Text(renderer == .main ? "Recommended for gameplay. Compiled shaders are saved between sessions." : "Direct compiles shaders in memory. Some effects and scenery are incomplete.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "Renderer", link: "Renderer app file") { page = .files }
+            VStack(spacing: 3) { ForEach(Renderer.allCases, id: \.self) { rendererRow($0) } }.padding(.horizontal, -6)
+            separateSaves
         }.panel()
     }
     @ViewBuilder var files: some View {
-        heading("Game files", "Choose the files for your copy of CUSA24769 v1.71. They stay where they are.")
+        heading("Game files", "armGT needs Gran Turismo 7 v1.71. It reads your files where they are and doesn’t move them.")
+        Label("Drop your game folder or .pkg here", systemImage: "square.and.arrow.down")
+            .font(.system(size: 13)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity).frame(height: 52)
+            .overlay(RoundedRectangle(cornerRadius: Brand.Radius.panel).strokeBorder(Color.primary.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
         VStack(alignment: .leading, spacing: 14) {
-            row("gamecontroller", "Game folder", "Choose a folder or drop it here", $game, importGame: true).disabled(busy)
+            row("gamecontroller", "Game folder", "Choose a folder or drop it here", $game, importGame: true, about: "Gran Turismo 7 v1.71").disabled(busy)
             Divider()
-            row("cpu", "Native stage", "The folder containing armgt-game and runtime/", $stage).disabled(busy)
+            row("cpu", "Native stage", "The folder containing armgt-game and runtime/", $stage, about: "The game’s code, translated for your Mac").disabled(busy)
             if GameTools.bundled != nil {
                 StageRow(stage: stage, build: app.stageBuild, stopping: app.stopping, ready: !busy && app.server == nil && Session.folder(game),
                          start: buildStage, cancel: app.stop)
             }
-            Divider()
+            if hasRuntimeUpdate && hasGameCodeTools {
+                Divider()
+                    SettingRow(title: "Faster game code", symbol: "gauge.with.dots.needle.67percent", detail: "The game uses less CPU in races. The first time you press Play with this on, armGT spends a few minutes building the code from your game files. It needs about 2.5 GB of free space next to the stage. Turn it off to go back to the original code.") {
+                        Toggle("Faster game code", isOn: $fasterGameCode).disabled(busy || !autoRuntimeUpdates)
+                    }
+            }
+        }.panel()
+        packagePanel
+        VStack(alignment: .leading, spacing: 14) {
+            Button { showOptional.toggle() } label: {
+                HStack(spacing: 8) {
+                    Text("Advanced").font(.system(size: 15, weight: .semibold))
+                    Text("Renderer app, runtime updates, fonts and compiler").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted).rotationEffect(.degrees(showOptional ? 90 : 0))
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityValue(showOptional ? "Expanded" : "Collapsed")
+            if showOptional || !Session.executable(config.daemonBinary) {
             if hasRuntimeUpdate {
-                SettingRow(title: "Update runtime on Play", detail: "Uses the runtime included with this launcher. Keeps the previous library as a backup and leaves the compiled game untouched. Requires Xcode command line tools and FreeType.") {
+                SettingRow(title: "Update runtime on Play", symbol: "arrow.triangle.2.circlepath", detail: "When you press Play, armGT installs its newest runtime in your stage and keeps the old one as a backup. This needs Xcode command line tools and FreeType.") {
                     Toggle("Update runtime on Play", isOn: $autoRuntimeUpdates).disabled(busy)
                 }
                 Divider()
-                if hasGameCodeTools {
-                    SettingRow(title: "Faster game code", detail: "Optional. Lowers how much CPU the game needs in races. The next Play takes a few minutes, once, to build it from your own game files. The original code stays in the stage, and turning this off restores it on the next Play. Needs about 2.5 GB free next to the stage.") {
-                        Toggle("Faster game code", isOn: $fasterGameCode).disabled(busy || !autoRuntimeUpdates)
-                    }
-                    Divider()
-                }
             }
-            row("display", "\(renderer.rawValue) renderer", "armGT Renderer.app or armgt-daemon", renderer == .main ? $mainPath : $directPath, file: true).disabled(busy)
-        }.panel()
-        Label("Drop an extracted game folder, its param.sfo or your .pkg here.", systemImage: "square.and.arrow.down")
-            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        packagePanel
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Optional files").font(.headline)
+            row("display", "\(renderer.rawValue) renderer", "armGT Renderer.app or armgt-daemon", renderer == .main ? $mainPath : $directPath, file: true, about: "Draws the game").disabled(busy)
+            Divider()
             row("hammer", "Compiler checkout", GameTools.bundled == nil ? "Trusted armGT source folder for on-demand compilation" : "Not needed. For developers testing their own compiler", $checkout, optional: true)
             Divider()
             row("textformat", "Fonts", "Use the stage’s fallback fonts", $fonts, optional: true)
             Divider()
             row("shippingbox", "System modules", "No system folder required", $modules, optional: true)
+            }
         }.panel().disabled(busy)
     }
     private func buildStage() {
@@ -1157,18 +1393,29 @@ struct Launcher: View {
     }
     var packagePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Install from package", systemImage: "shippingbox").font(.headline)
-            Text("Extract a .pkg dumped from your own console. armGT runs the package tool you choose and doesn’t include one, or any keys.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            let open = showInstaller || needsGame || job != nil
+            Button { showInstaller.toggle() } label: {
+                HStack(spacing: 8) {
+                    Text("Install from package").font(.system(size: 15, weight: .semibold))
+                    if !open { Text("Extract a .pkg or apply an update").font(.system(size: 12)).foregroundStyle(Brand.muted) }
+                    Spacer()
+                    if !needsGame && job == nil {
+                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted).rotationEffect(.degrees(open ? 90 : 0))
+                    }
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(needsGame || job != nil).accessibilityValue(open ? "Expanded" : "Collapsed")
+            if open {
+            Text("armGT can extract a .pkg that you dumped from your own console. You need to choose a package tool, because armGT doesn’t include one. It doesn’t include any keys either.")
+                .font(.system(size: 13)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             Group {
                 row("wrench.and.screwdriver", "Package tool", "PkgTool.Core from LibOrbisPkg", $pkgTool, file: true)
                 Divider()
                 HStack(spacing: 12) {
-                    Image(systemName: "key").frame(width: 24).font(.title3).foregroundStyle(.secondary)
-                    Text("Passcode").fontWeight(.medium)
+                    Image(systemName: "key").font(.system(size: 15)).frame(width: 24).foregroundStyle(Brand.muted)
+                    Text("Passcode").font(.system(size: 13, weight: .medium))
                     Spacer()
                     TextField("Optional · 32 characters", text: $passcode)
-                        .textFieldStyle(.roundedBorder).font(.system(.callout, design: .monospaced)).frame(maxWidth: 320)
+                        .font(.system(size: 12, design: .monospaced)).fieldSurface().frame(maxWidth: 320)
                         .autocorrectionDisabled().accessibilityLabel("Package passcode")
                 }
             }.disabled(busy)
@@ -1176,7 +1423,7 @@ struct Launcher: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(job.phase).fontWeight(.medium)
-                        Text(job.title).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Text(job.title).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Button("Cancel") { app.installing?.cancel() }.disabled(job.phase == "Applying update…")
                     }
@@ -1186,7 +1433,7 @@ struct Launcher: View {
                             Text("\(ByteCountFormatter.string(fromByteCount: p.done, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: p.total, countStyle: .file))")
                             Spacer()
                             Text(p.fraction.formatted(.percent.precision(.fractionLength(0))))
-                        }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }.font(.caption).monospacedDigit().foregroundStyle(Brand.muted)
                         if !p.file.isEmpty {
                             Text(p.file).font(.caption).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                         }
@@ -1201,8 +1448,9 @@ struct Launcher: View {
                         .disabled(!Session.folder(game))
                     Spacer()
                 }.disabled(busy)
-                Text("Interrupted installs resume where they stopped. Updates such as v1.71 are applied over the game folder.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("If an install stops halfway, start it again and it continues. Apply Update replaces the older files in your game folder.")
+                    .font(.caption).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
             }
         }.panel()
     }
@@ -1212,200 +1460,112 @@ struct Launcher: View {
     @ViewBuilder var graphics: some View {
         heading("Graphics", "Settings apply the next time you press Play.")
         rendererPicker.disabled(busy)
-        VStack(alignment: .leading, spacing: 16) {
-            CardHeader(title: "Display", symbol: "display")
-            SettingRow(title: "Output resolution") { Picker("Output resolution", selection: $resolution) {
-                ForEach(OutputResolution.allCases) { r in
-                    if r == .display {
-                        Text("Match display (\(String(r.size(screenPixels: screenPixels).width)) × \(String(r.size(screenPixels: screenPixels).height)))").tag(r)
-                    } else {
-                        Text(r.label).tag(r)
-                    }
-                }
-            }.fixedSize() }
-            Text("GT7 renders at 1920 × 1080 unless you choose a higher PS4 Pro setting, and always runs fullscreen. Higher output resolutions are filled in by the upscaler, or by plain scaling when upscaling is off.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Divider()
-            Text("PS4 Pro graphics · Experimental").font(.headline)
-            Picker("PS4 Pro graphics", selection: $proGraphics) {
-                ForEach(ProGraphics.allCases) { Text($0.label).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(!proAvailable)
-            Text(proDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if proAvailable && proGraphics != .off {
-                Text("The first time you visit a track or scene, some objects can be black until their new shaders are ready.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 12) {
+            CardHeader(title: "PS4 Pro render resolution", badge: "Experimental")
+            StopSlider(title: "PS4 Pro graphics", stops: ProGraphics.allCases.map(\.label), selection: proStop).disabled(!proAvailable)
+            Text(proDetail + (proAvailable && proGraphics != .off ? " On your first visit to a track, some objects can be black until armGT has built their shaders." : ""))
+                .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+        }.panel().disabled(busy)
+        VStack(alignment: .leading, spacing: 14) {
+            CardHeader(title: "Display")
+            SettingRow(title: "Upscaling", detail: upscalerDetail) {
+                ChoiceMenu(title: "Upscaling", options: Upscaler.allCases, selection: $upscaler) { $0.label }
             }
             Divider()
-            Text("Upscaling").font(.headline)
-            Picker("Upscaling", selection: $upscaler) {
-                ForEach(Upscaler.allCases) { Text($0.label).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
-            Text(upscalerDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            SettingRow(title: "Output resolution", detail: "The size of the final image on your screen. GT7 always runs fullscreen.") {
+                ChoiceMenu(title: "Output resolution", options: OutputResolution.allCases, selection: $resolution, label: resolutionLabel)
+            }
             Divider()
-            SettingRow(title: "Frame generation · Experimental", detail: GraphicsOptions.frameGenerationAvailable
-                 ? "MetalFX Frame Interpolation adds a generated frame between real ones whenever the game drops below about 55 FPS. Motion is estimated from the image, so fast scenes can show artifacts, and it adds a little input latency."
+            SettingRow(title: "Frame generation", badge: "Experimental", detail: GraphicsOptions.frameGenerationAvailable
+                 ? "MetalFX adds a generated frame between real ones when the game drops below about 55 FPS. Fast scenes can look wrong, and the controls react a little later."
                  : "Frame generation requires macOS 26 or newer.") {
                 Toggle("Frame generation", isOn: $frameGeneration).disabled(!GraphicsOptions.frameGenerationAvailable)
             }
         }.panel().disabled(busy)
-        VStack(alignment: .leading, spacing: 16) {
-            CardHeader(title: "Performance", symbol: "gauge.with.dots.needle.67percent", link: renderer == .main ? "Prepare shaders" : nil) { page = .storage }
-            SettingRow(title: "Metal performance HUD", detail: "Shows the frame rate and GPU use over the game.") { Toggle("Metal performance HUD", isOn: $hud) }
+        VStack(alignment: .leading, spacing: 14) {
+            CardHeader(title: "Performance", link: renderer == .main ? "Prepare shaders" : nil) { page = .storage }
+            SettingRow(title: "Metal HUD", detail: "Shows the frame rate and GPU use over the game.") { Toggle("Metal performance HUD", isOn: $hud) }
             if renderer == .main {
                 Divider()
-                SettingRow(title: "Wait for shaders", detail: "Reduces flicker from missing effects by waiting for new shaders. First visits to a track or scene can pause for a while.") {
+                SettingRow(title: "Wait for shaders", detail: "The game pauses until new shaders are ready, so effects don’t flicker. The first visit to a track can pause for a while.") {
                     Toggle("Wait for shaders", isOn: $waitForShaders)
                 }
             }
             Divider()
-            SettingRow(title: "Shader workers", detail: config.synchronousShaders ? "Only the parallel workers run while waiting for shaders." : "For parallel and background compilation. Lower the count if other apps slow down.") {
-                Picker("Shader workers", selection: $workers) {
-                    ForEach([2,4,6], id: \.self) { n in Text(workerLabel(n)).tag(n) }
-                }.pickerStyle(.segmented).fixedSize()
+            SettingRow(title: "Shader workers", detail: config.synchronousShaders ? "Only the parallel workers run while waiting for shaders." : "How many shaders armGT compiles at once. Choose a lower number if other apps slow down.") {
+                ChoiceStrip(title: "Shader workers", options: [2, 4, 6], selection: $workers, label: workerLabel).fixedSize()
             }
         }.panel().disabled(busy)
-        Button("Choose renderer app…") { page = .files }.buttonStyle(.borderless)
     }
     @ViewBuilder var storage: some View {
         heading("Storage", "Saves and logs are separate for each renderer.")
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Prepare shadGT shaders").font(.headline)
-                Spacer()
+        if let space {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(SpaceUse.text(space.items.reduce(0) { $0 + $1.bytes })).font(.system(size: 28, weight: .semibold)).tracking(-0.7).monospacedDigit()
+                    Text("Used by GT7 and armGT").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                }
+                SpaceBar(space: space).frame(height: 20)
+                VStack(spacing: 0) {
+                    ForEach(space.items) { item in
+                        SpaceRow(item: item)
+                        Divider()
+                    }
+                    SpaceRow(tint: Color.primary.opacity(0.34), name: "Everything else", detail: "Other files on \(space.drive)", bytes: space.other)
+                    Divider()
+                    SpaceRow(tint: Color.primary.opacity(0.12), name: "Free", detail: "Available on \(space.drive)", bytes: space.free)
+                }
+            }.panel()
+        }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    CardHeader(title: "shadGT shader cache")
+                    Text(usage.map { "\($0.formatted) in \($0.files.formatted()) \($0.files == 1 ? "file" : "files")" } ?? (cacheMessage == nil ? "Measuring…" : "Unavailable"))
+                        .font(.system(size: 13)).monospacedDigit().foregroundStyle(Brand.muted)
+                        .help(usage.map { "\($0.libraries.formatted()) Metal libraries and \($0.blocks.formatted()) pipeline blocks" } ?? "")
+                }
+                Button { refreshID += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(reading || clearing).help("Measure again").accessibilityLabel("Measure storage again")
+                Button("Clear Cache…", role: .destructive) { showClear = true }
+                    .disabled(busy || reading || (usage?.files ?? 0) == 0)
                 Button("Prepare Now") {
                     if trustedPaths == selection { app.prepare(config) } else { confirmPreparation = true }
                 }.disabled(busy || renderer != .main || mainPath.isEmpty || (usage?.files ?? 0) == 0)
             }
-            if let usage {
-                Text("\(usage.libraries.formatted()) Metal libraries  ·  \(usage.blocks.formatted()) pipeline blocks")
-                    .monospacedDigit().foregroundStyle(.secondary)
+            if let progress = app.preparation {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(progress.title).font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        Text(progress.detail).font(.system(size: 12)).monospacedDigit().foregroundStyle(Brand.muted)
+                    }
+                    if let fraction = progress.fraction { ProgressView(value: fraction) } else { ProgressView().progressViewStyle(.linear) }
+                    Text(progress.message).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                }
             }
-            SettingRow(title: "Prepare automatically after playing with shadGT") {
-                Toggle("Prepare automatically", isOn: $autoPrepare).disabled(busy)
+            Text(cacheMessage ?? (app.playingSince != nil ? "Stop the session before clearing the cache." : "Clearing the cache doesn’t touch your saves. The next session can stutter while armGT builds the shaders again."))
+                .font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            SettingRow(title: "Prepare after playing", detail: renderer == .main ? "After you close GT7, armGT builds the shaders it recorded, using Xcode’s Metal tools. If you cancel, it keeps the ones it finished." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.") {
+                Toggle("Prepare after playing with shadGT", isOn: $autoPrepare).disabled(busy)
             }
-            Text(renderer == .main ? "Builds shaders and pipelines recorded during previous sessions with Xcode’s Metal tools. New effects can still compile during play. Cancelling keeps completed work." : "Switch to shadGT to prepare shaders. Direct uses a separate renderer.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.panel()
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("shadGT shader cache", systemImage: "square.stack.3d.up").font(.headline)
-                Spacer()
-                Button { refreshID += 1 } label: { Image(systemName: "arrow.clockwise") }
-                    .disabled(reading || clearing).help("Refresh size").accessibilityLabel("Refresh cache size")
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(usage?.formatted ?? (cacheMessage == nil ? "Measuring…" : "Unavailable")).font(.system(size: 28, weight: .semibold)).monospacedDigit()
-                if let usage { Text("on disk  ·  \(usage.files.formatted()) \(usage.files == 1 ? "file" : "files")").foregroundStyle(.secondary) }
-                Spacer()
-                Button("Clear Cache…", role: .destructive) { showClear = true }
-                    .disabled(busy || reading || (usage?.files ?? 0) == 0)
-            }
-            Text(cacheMessage ?? (app.task != nil ? "Stop the session before clearing the cache." : "Clearing removes compiled shaders and pipelines, not saves. Direct uses memory only."))
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text(ShaderCache(root: root).directory.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
         }.panel()
         VStack(alignment: .leading, spacing: 14) {
+            CardHeader(title: "Data", link: "Open \(renderer.rawValue) data folder", action: revealData)
             row("externaldrive", "Data location", "Application Support", $dataRoot, optional: true).disabled(busy)
-            Divider()
-            HStack { Text("Available on data drive"); Spacer(); Text(dataFree ?? "—").monospacedDigit() }
-            Text("Changing the location won’t move existing saves or caches.").font(.callout).foregroundStyle(.secondary)
+            Text("If you change the location, your existing saves and caches stay in the old one.").font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.leading, 36)
         }.panel()
-        Button("Open \(renderer.rawValue) data folder", systemImage: "folder", action: revealData)
     }
     var guide: some View {
         VStack(alignment: .leading, spacing: 16) {
-            heading("Set up armGT", "Use your own game files. No full PS4 system folder is needed.")
+            heading("Set up armGT", "Use your own game files. No full PS4 system folder is needed.", symbol: "book")
             Text("1. In Game files, choose the extracted game folder containing sce_sys/param.sfo. To install from your own .pkg, choose PkgTool.Core (LibOrbisPkg) under Install from package, then Install Game and Apply Update.")
             Text("2. Choose Build Stage under Game files, or select a stage you already have. It needs Xcode command line tools and FreeType, which you can install in Terminal:")
             Text("xcode-select --install\nbrew install freetype").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             Text("3. Pick shadGT or Direct in Graphics. Release builds include both renderers. Only use stages and renderers you trust.")
-            HStack { Spacer(); Button("Done") { showGuide = false }.keyboardShortcut(.defaultAction) }
+            HStack { Spacer(); Button("Done") { showGuide = false }.buttonStyle(PrimaryAction()).keyboardShortcut(.defaultAction) }
         }.padding(26).frame(width: 490)
-    }
-}
-
-/// One setting: its name and explanation on the left, its control on the right.
-struct SettingRow<Control: View>: View {
-    let title: String
-    var detail: String?
-    var warning = false
-    @ViewBuilder let control: Control
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 20) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                if let detail {
-                    Text(detail).font(.callout).foregroundStyle(warning ? Color.orange : Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            control.labelsHidden().toggleStyle(.switch).controlSize(.regular)
-        }.frame(minHeight: 28)
-    }
-}
-
-/// The title of a card, with an optional link to its page.
-struct CardHeader: View {
-    let title: String
-    let symbol: String
-    var link: String?
-    var action: () -> Void = {}
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
-            Text(title).font(.headline)
-            Spacer()
-            if let link { Button(link, action: action).buttonStyle(.link) }
-        }
-    }
-}
-
-extension View {
-    /// `fill` stretches a card to the height of the one beside it.
-    func panel(fill: Bool = false) -> some View {
-        padding(18).frame(maxWidth: .infinity, maxHeight: fill ? .infinity : nil, alignment: .topLeading)
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.16)))
-    }
-}
-
-/// An original abstract circuit, independent of any game artwork or track data.
-private struct CircuitArt: View {
-    static let blue = Color(red: 0.31, green: 0.67, blue: 1)
-    static let red = Color(red: 1, green: 0.36, blue: 0.41)
-
-    var body: some View {
-        Canvas { context, size in
-            let unit = min(size.width * 0.42 / 240, size.height / 155)
-            context.translateBy(x: size.width * 0.76, y: size.height / 2)
-            context.scaleBy(x: unit, y: unit)
-            var route = Path()
-            route.move(to: CGPoint(x: -92, y: 30))
-            route.addCurve(to: CGPoint(x: 80, y: -56), control1: CGPoint(x: -63, y: 15), control2: CGPoint(x: 60, y: -55))
-            route.addCurve(to: CGPoint(x: 86, y: -9), control1: CGPoint(x: 116, y: -60), control2: CGPoint(x: 116, y: -12))
-            route.addCurve(to: CGPoint(x: 38, y: 45), control1: CGPoint(x: 39, y: -4), control2: CGPoint(x: 70, y: 35))
-            route.addCurve(to: CGPoint(x: -30, y: 36), control1: CGPoint(x: 4, y: 58), control2: CGPoint(x: -2, y: 27))
-            route.addLine(to: CGPoint(x: -78, y: 55))
-            route.addCurve(to: CGPoint(x: -92, y: 30), control1: CGPoint(x: -106, y: 65), control2: CGPoint(x: -112, y: 40))
-            let livery = Gradient(stops: [
-                .init(color: Self.blue, location: 0), .init(color: .blue, location: 0.48),
-                .init(color: .red, location: 0.52), .init(color: Self.red, location: 1)
-            ])
-            let ink = GraphicsContext.Shading.linearGradient(livery, startPoint: CGPoint(x: -85, y: -42), endPoint: CGPoint(x: 85, y: 42))
-            context.opacity = 0.42
-            for i in 1...14 {
-                let scale = 1 + CGFloat(i) * 0.115
-                let line = route.applying(.init(scaleX: scale, y: scale))
-                context.stroke(line, with: ink, lineWidth: 0.65)
-            }
-            context.stroke(route, with: ink, lineWidth: 10)
-            context.opacity = 1
-            context.stroke(route, with: .color(.white), lineWidth: 3)
-            context.fill(Path(ellipseIn: CGRect(x: 76, y: -60, width: 8, height: 8)), with: .color(.red))
-        }.background(LinearGradient(colors: [Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.06, green: 0.14, blue: 0.31), Color(red: 0.30, green: 0.065, blue: 0.12)], startPoint: .leading, endPoint: .trailing))
-        .accessibilityHidden(true)
     }
 }
 
@@ -1420,9 +1580,13 @@ private struct DriverPortrait: View {
             } else {
                 let colors: [Color] = [.blue, .red, .green, .pink]
                 let tint = colors[index % colors.count]
-                Circle().fill(tint.opacity(0.13))
-                Image(systemName: index == 0 ? "face.smiling" : "person.fill")
-                    .resizable().scaledToFit().padding(28).foregroundStyle(tint)
+                Rectangle().fill(LinearGradient(colors: [tint, tint.opacity(0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Path { p in
+                    p.addLines([CGPoint(x: 74, y: 128), CGPoint(x: 118, y: 0), CGPoint(x: 144, y: 0), CGPoint(x: 100, y: 128)])
+                    p.addLines([CGPoint(x: 108, y: 128), CGPoint(x: 152, y: 0), CGPoint(x: 160, y: 0), CGPoint(x: 116, y: 128)])
+                }.fill(.white.opacity(0.22))
+                Text((profile.name.first.map(String.init) ?? "A").uppercased())
+                    .font(.system(size: 66, weight: .heavy)).italic().foregroundStyle(.white)
             }
         }.frame(width: 128, height: 128).clipShape(Circle())
     }
@@ -1433,7 +1597,11 @@ private struct SwitchUser: View {
     typealias Mode = LocalPlayers.Mode
     let players: LocalPlayers
     let profiles: [UUID?: DriverProfile]
+    enum Seat { case first, second }
     let multiplayer: Bool
+    /// Opens on this player’s choices instead of the list of both.
+    let start: Seat?
+    let saves: [UUID?: Date]
     let cancel: () -> Void
     let remove: (UUID) -> Void
     let select: (Partner, DriverProfile?, Mode?) -> Void
@@ -1441,6 +1609,7 @@ private struct SwitchUser: View {
     private enum Page { case seats, primary, partner }
     @State private var page: Page = .seats
     @State private var cursor = 0
+    @State private var steering = false
     @State private var mode: Mode = .controller
     @State private var creating = false
     @State private var draft = DriverProfile()
@@ -1503,15 +1672,16 @@ private struct SwitchUser: View {
         focused = true
     }
     private func back() {
-        if page == .seats || !multiplayer { cancel(); return }
+        if page == .seats || !multiplayer || start != nil { cancel(); return }
         cursor = page == .partner ? 1 : 0
         page = .seats
         focused = true
     }
     private func move(_ step: Int) {
+        steering = true
         cursor = min(page == .seats ? 1 : choices.count, max(0, cursor + step))
     }
-    private func vertical(_ step: Int) {
+    private func horizontal(_ step: Int) {
         if page == .partner, let index = devices.firstIndex(of: mode) {
             mode = devices[(index + step + devices.count) % devices.count]
         } else { move(step) }
@@ -1548,10 +1718,10 @@ private struct SwitchUser: View {
         let pressed = buttons & ~previous
         if pressed & 8 != 0 { back() }
         else if pressed & 4 != 0 { choose() }
-        else if pressed & 1 != 0 { move(-1) }
-        else if pressed & 2 != 0 { move(1) }
-        else if pressed & 16 != 0 { vertical(-1) }
-        else if pressed & 32 != 0 { vertical(1) }
+        else if pressed & 1 != 0 { horizontal(-1) }
+        else if pressed & 2 != 0 { horizontal(1) }
+        else if pressed & 16 != 0 { move(-1) }
+        else if pressed & 32 != 0 { move(1) }
     }
 
     private func light(_ controllers: [GCController]) {
@@ -1579,7 +1749,6 @@ private struct SwitchUser: View {
         let index = (user == .original ? 0 : players.accounts.firstIndex { .account($0) == user }.map { $0 + 1 }) ?? 1
         return DriverPortrait(profile: profile(user), index: index)
             .scaleEffect(size / 128).frame(width: size, height: size)
-            .overlay(alignment: .bottomTrailing) { Text(profile(user).flag).font(.system(size: 13)).offset(x: 4, y: 1) }
     }
     private func seat(_ second: Bool) -> some View {
         let empty = second && !paired
@@ -1587,13 +1756,13 @@ private struct SwitchUser: View {
         let input = second ? device(players.mode) : primaryDevice
         return HStack(spacing: 12) {
             if empty {
-                Image(systemName: "person.fill").foregroundStyle(.secondary).frame(width: 38, height: 38)
+                Image(systemName: "person.fill").foregroundStyle(Brand.muted).frame(width: 38, height: 38)
                     .overlay { Circle().strokeBorder(.secondary.opacity(0.5), style: StrokeStyle(dash: [3, 3])) }
             } else { portrait(user, size: 38) }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     tag(second)
-                    Text(empty ? "Player 2" : name(user)).fontWeight(.semibold).lineLimit(1)
+                    Text(empty ? "Player 2" : (profile(user).flag.isEmpty ? "" : profile(user).flag + " ") + name(user)).fontWeight(.semibold).lineLimit(1)
                 }
                 HStack(spacing: 5) {
                     if !empty {
@@ -1601,43 +1770,48 @@ private struct SwitchUser: View {
                             .foregroundStyle(second ? Color.red : Color.blue)
                     }
                     Text(input).lineLimit(1).help(input)
-                }.font(.caption).foregroundStyle(.secondary)
+                }.font(.caption).foregroundStyle(Brand.muted)
             }
             Spacer(minLength: 0)
             Button { open(second) } label: {
-                if empty { Label("Add controller", systemImage: "plus") }
-                else { Text(second ? "Change" : "Switch user") }
-            }.focusable(false)
-                .overlay { if cursor == (second ? 1 : 0) { RoundedRectangle(cornerRadius: 7).stroke(.tint.opacity(0.65)) } }
+                if empty { Label("Add Player 2", systemImage: "plus") }
+                else { Text("Switch profile") }
+            }.buttonStyle(QuietAction()).focusable(false)
+                .overlay { if steering && cursor == (second ? 1 : 0) { RoundedRectangle(cornerRadius: 7).stroke(.tint.opacity(0.65)) } }
         }.frame(height: 65).contentShape(Rectangle()).onTapGesture { open(second) }
     }
 
+    private func subtitle(_ user: Partner?) -> String {
+        let id: UUID?
+        switch user {
+        case nil: return "Starts a new GT7 save"
+        case .guest: return "Temporary, for Player 2 only"
+        case .original: id = nil
+        case .account(let account): id = account
+        }
+        return saves[id].map { "Last save " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "No GT7 save yet"
+    }
     private func tile(_ i: Int) -> some View {
         let user = choices.indices.contains(i) ? choices[i] : nil
-        let title = user.map(name) ?? "New User"
+        let title = user.map { (profile($0).flag.isEmpty ? "" : profile($0).flag + " ") + name($0) } ?? "New profile"
         let active = cursor == i
-        let tint: Color = page == .partner ? .red : .blue
+        let current = user != nil && user == (page == .partner ? (paired ? players.secondary : nil) : primary)
         return Button {
             cursor = i
             choose()
         } label: {
-            VStack(spacing: 5) {
-                if let user { portrait(user, size: 42) }
-                else {
-                    Image(systemName: "plus").font(.system(size: 19, weight: .medium))
-                        .frame(width: 42, height: 42).foregroundStyle(.secondary)
-                        .background(.primary.opacity(0.06), in: Circle())
+            HStack(spacing: 11) {
+                if let user { portrait(user, size: 34) }
+                else { Image(systemName: "plus").font(.system(size: 14, weight: .medium)).frame(width: 34, height: 34).foregroundStyle(Brand.muted).background(Brand.field, in: Circle()) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(subtitle(user)).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1)
                 }
-                Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                if user == primary { tag(false) }
-                else if paired && user == players.secondary { tag(true) }
-                else {
-                    Text(user == nil ? "Create" : user == .original ? "Original" : user == .guest ? "Temporary" : "Local user")
-                        .foregroundStyle(.secondary).font(.caption)
-                }
-            }.padding(.horizontal, 4).frame(width: 93, height: 102)
-                .background(.primary.opacity(active ? 0.075 : 0.035), in: RoundedRectangle(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(active ? tint : Color.primary.opacity(0.06), lineWidth: active ? 1.5 : 1) }
+                Spacer(minLength: 8)
+                if user == primary { tag(false) } else if paired && user == players.secondary { tag(true) }
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Brand.link).opacity(current ? 1 : 0)
+            }.padding(.horizontal, 10).frame(height: 50)
+                .background(active ? Brand.selection : .clear, in: RoundedRectangle(cornerRadius: Brand.Radius.control))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).focusable(false)
             .accessibilityLabel(title).accessibilityAddTraits(active ? .isSelected : [])
@@ -1652,27 +1826,26 @@ private struct SwitchUser: View {
         VStack(alignment: .leading, spacing: 12) {
             if page == .partner {
                 HStack {
-                    Picker("Controls", selection: $mode) {
-                        ForEach(devices, id: \.self) { item in Text(device(item)).tag(item) }
-                    }.focusable(false)
+                    Text("Controls").font(.system(size: 13))
+                    ChoiceMenu(title: "Controls", options: devices, selection: $mode, label: device).focusable(false)
                     Spacer(minLength: 0)
-                    Image(systemName: "arrow.up.arrow.down").font(.caption).foregroundStyle(.secondary)
-                        .help("Use Up and Down to change controls")
+                    Image(systemName: "arrow.left.arrow.right").font(.caption).foregroundStyle(Brand.muted)
+                        .help("Use Left and Right to change controls")
                 }
             }
             ScrollViewReader { reader in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
+                ScrollView {
+                    VStack(spacing: 3) {
                         ForEach(0...choices.count, id: \.self) { i in tile(i).id(i) }
-                    }.padding(.bottom, 5)
+                    }
                 }.onChange(of: cursor, initial: true) {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { reader.scrollTo(cursor, anchor: .center) }
                 }
-            }.frame(height: 109)
+            }.frame(height: min(265, CGFloat(choices.count + 1) * 53 - 3)).padding(.horizontal, -6)
             HStack {
-                Text(page == .primary ? "Choose a user to switch saves." :
-                    mode == .mirror ? "P1 controls both cars." : "Choose a user to assign these controls.")
-                    .foregroundStyle(.secondary).font(.caption)
+                Text(page == .primary ? "Saves are also separate for each renderer." :
+                    mode == .mirror ? "P1 controls both cars." : "Choose who uses these controls.")
+                    .foregroundStyle(Brand.muted).font(.caption)
                 Spacer()
                 if page == .partner && paired {
                     Button("Remove P2", role: .destructive) { select(.guest, nil, .solo) }
@@ -1684,21 +1857,25 @@ private struct SwitchUser: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 7) {
-                if page != .seats && multiplayer {
+            if page == .seats {
+                PopoverHeader(symbol: "gamecontroller", title: "Players", detail: paired ? "Two players · Split screen" : "One player") {}
+                    .padding(.horizontal, -16).padding(.top, -16)
+            } else { HStack(spacing: 7) {
+                if start != nil || !multiplayer {
+                    Image(systemName: page == .partner ? "gamecontroller" : "person.crop.circle").font(.system(size: 20)).foregroundStyle(Brand.link).frame(width: 30).padding(.trailing, 5)
+                }
+                if page != .seats && multiplayer && start == nil {
                     Button(action: back) { Image(systemName: "chevron.left") }
                         .buttonStyle(.plain).accessibilityLabel("Back")
                     tag(page == .partner)
                 }
-                Text(page == .seats ? "Switch User" : "Who’s playing?").font(.headline)
-                Spacer()
-                if page == .seats {
-                    Text(paired ? "Split screen" : "Solo").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Button(action: cancel) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).accessibilityLabel("Close")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(page == .partner ? "Player 2" : "Switch profile").font(.system(size: 17, weight: .semibold)).tracking(-0.3)
+                    Text(page == .partner ? "Split screen" : "Each profile has its own GT7 save").font(.system(size: 12)).foregroundStyle(Brand.muted)
                 }
-            }
+                Spacer()
+            }.padding(.horizontal, 16).frame(height: 68).background { Dither(kind: .header) }.background(Brand.panel)
+                .overlay(alignment: .bottom) { Divider() }.padding(.horizontal, -16).padding(.top, -16) }
             if page == .seats {
                 seat(false)
                 Divider()
@@ -1706,44 +1883,44 @@ private struct SwitchUser: View {
                 if paired {
                     Divider()
                     Text("Only P1’s save is loaded. Select split screen in GT7.")
-                        .font(.caption).foregroundStyle(.secondary).padding(.top, 10)
+                        .font(.caption).foregroundStyle(Brand.muted).padding(.top, 10)
                 }
             } else { chooser }
         }.padding(16).frame(width: 430)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Brand.base)
         .onDisappear { light([]) }
         .focusable().focusEffectDisabled().focused($focused)
-        .onAppear { poll(); if !multiplayer { open(false) }; focused = true }
-        .onKeyPress(.leftArrow) { move(-1); return .handled }
-        .onKeyPress(.rightArrow) { move(1); return .handled }
-        .onKeyPress(.upArrow) { vertical(-1); return .handled }
-        .onKeyPress(.downArrow) { vertical(1); return .handled }
+        .onAppear { poll(); if !multiplayer { open(false) } else if let start { open(start == .second) }; focused = true }
+        .onKeyPress(.leftArrow) { horizontal(-1); return .handled }
+        .onKeyPress(.rightArrow) { horizontal(1); return .handled }
+        .onKeyPress(.upArrow) { move(-1); return .handled }
+        .onKeyPress(.downArrow) { move(1); return .handled }
         .onKeyPress(.return) { choose(); return .handled }
         .onKeyPress(.escape) { back(); return .handled }
         .onReceive(Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()) { _ in poll() }
         .sheet(isPresented: $creating, onDismiss: { focused = true }) {
             VStack(alignment: .leading, spacing: 16) {
-                Text("New User").font(.title2)
-                TextField("Username", text: $draft.name).textFieldStyle(.roundedBorder)
+                Text("New profile").font(.system(size: 17, weight: .semibold))
+                TextField("Name", text: $draft.name).fieldSurface()
                 Picker("Flag", selection: $draft.country) {
                     Text("No flag").tag("")
                     ForEach(DriverProfile.regions, id: \.self) { code in
                         Text(DriverProfile(country: code).flag + " " + DriverProfile.title(code)).tag(code)
                     }
                 }
-                Toggle("Allow Debug Settings", isOn: $draft.allowDebugSettings)
-                    .toggleStyle(.switch).controlSize(.small)
+                Toggle("Allow debug settings", isOn: $draft.allowDebugSettings)
+                    .toggleStyle(.switch).tint(Brand.blue).controlSize(.small)
                 Text(draft.valid && !draft.name.isEmpty
-                     ? (draft.allowDebugSettings ? "This stage may give the new user all cars at startup." : "Start a new save without the free cars on supported stages.")
+                     ? (draft.allowDebugSettings ? "This stage may give the new profile all cars at startup." : "Start a new save without the free cars on supported stages.")
                      : "Enter 1–16 printable ASCII characters without outer spaces.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Brand.muted)
                 HStack {
                     Spacer()
-                    Button("Cancel") { creating = false }.keyboardShortcut(.cancelAction)
+                    Button("Cancel") { creating = false }.buttonStyle(QuietAction()).keyboardShortcut(.cancelAction)
                     Button("Create") {
                         creating = false
                         select(.guest, draft, page == .partner ? mode : nil)
-                    }.keyboardShortcut(.defaultAction).disabled(!draft.valid || draft.name.isEmpty)
+                    }.buttonStyle(PrimaryAction()).keyboardShortcut(.defaultAction).disabled(!draft.valid || draft.name.isEmpty)
                 }
             }.padding(24).frame(width: 380)
         }
@@ -1770,11 +1947,11 @@ struct StageRow: View {
                     }
                     ProgressView(value: build.fraction)
                     Text(build.remaining() ?? "You can keep using your Mac. It may feel slower.")
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.caption).monospacedDigit().foregroundStyle(Brand.muted)
                 }
             } else if stage.isEmpty || Session.executable(stage + "/armgt-game") {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(detail).font(.system(size: 13)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Button(stage.isEmpty ? "Build Stage…" : "Rebuild Stage…") { confirm = true }.disabled(!ready || !missing.isEmpty)
                 }
@@ -1809,7 +1986,7 @@ struct MissingToolsNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(missing.count == 1 ? "Install \(missing[0].name) to build a stage" : "Install these to build a stage", systemImage: "exclamationmark.triangle.fill")
-                .fontWeight(.medium).foregroundStyle(.orange)
+                .fontWeight(.medium).foregroundStyle(Brand.warning)
             ForEach(missing, id: \.self) { tool in
                 VStack(alignment: .leading, spacing: 4) {
                     if missing.count > 1 { Text(tool.name).font(.callout) }
@@ -1822,14 +1999,14 @@ struct MissingToolsNote: View {
                         }.accessibilityLabel("Copy the command for \(tool.name)")
                     }
                     if tool == .freeType && !Session.executable(MissingTool.homebrew) {
-                        Text("This needs Homebrew. Install it from [brew.sh](https://brew.sh) first.").font(.caption).foregroundStyle(.secondary)
+                        Text("This needs Homebrew. Install it from [brew.sh](https://brew.sh) first.").font(.caption).foregroundStyle(Brand.muted)
                     }
                 }
             }
             Text("Paste \(missing.count == 1 ? "the command" : "each command") into Terminal and wait for it to finish. armGT checks again when you come back.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.caption).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .background(Brand.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: Brand.Radius.panel))
     }
 }

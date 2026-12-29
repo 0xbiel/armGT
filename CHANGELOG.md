@@ -1,5 +1,18 @@
 # armGT releases
 
+## 0.3.22 · December 29, 2026
+
+- **Races work on M1 Macs.** armGT made GT7’s shadow maps in a way that needs an M2 or newer. On an M1, M1 Pro, M1 Max or M1 Ultra that could cause GPU errors, glitches, freezes and crashes when a race started. These Macs now get normal, full shadow maps. A player with an M1 Pro finished several races and license events with it. Needs shadGT.
+- **A new launcher.** The **Overview** page shows if the game is ready, a large **Play** button, the main graphics settings, your players and how much space everything takes. It has a dark and a light look and follows your Mac.
+- **Setup steps.** If something is missing, **Overview** shows what is done and what comes next.
+- **Profile page.** Your name, photo, flag, game language and units are here now. Click your name in the sidebar to switch profiles and see when each one was last saved.
+- **Storage** lists the size of the game, the native stage, the shader cache and your saves.
+- **LAN Battle:** you can confirm your game files on that page. Before, you had to press **Play** once first.
+- **Controls shows the default keys again.** With the default keys, every button said “Not set”.
+- **Another try before an object goes missing.** When armGT finds a shader that causes GPU errors, it now first draws it from a copy of GT7’s memory. It only leaves the shader out if that fails too. Tested by imitating the errors. Needs shadGT.
+- **renderer.log says more about GPU errors:** what the failing object was drawing, and whether the copy helped.
+- You don’t need to rebuild your stage.
+
 ## 0.3.21 · December 28, 2026
 
 - **Races no longer break for good after one unlucky moment.** If GT7 was just changing a shader’s data while armGT prepared that shader, armGT could save it incomplete. Every later race that needed it then stayed black or froze, even after a restart. armGT no longer saves such shaders, and it replaces the ones already saved. You don’t need to clear anything. Needs shadGT.

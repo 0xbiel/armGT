@@ -33,6 +33,10 @@ id<MTLTexture> NewUnmappedR16Binding(id<MTLCommandBuffer> commands, std::uint64_
                                      NSUInteger width, NSUInteger height, NSUInteger pitch,
                                      bool write_only, std::size_t& remaining_bytes, std::string& error);
 
+// Metal backs sparse depth textures with automatic heaps from Apple8 (M2) on. On an M1 a draw into one
+// ends in a GPU address fault, so depth gets an ordinary texture there. Its caller fills the whole slice.
+bool SupportsSparseDepth(id<MTLDevice> device);
+
 id<MTLTexture> NewSparseR16Texture(id<MTLCommandBuffer> commands, MTLTextureDescriptor* desc,
                                    std::uint64_t base, NSUInteger pitch, std::span<const GuestMemoryRange> ranges,
                                    std::string& error);

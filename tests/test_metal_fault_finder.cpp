@@ -12,12 +12,15 @@ int main() {
     f.Update();
     assert(!f.Active() && !f.Skip(bad) && !f.Alone(a));
 
+    bool copies_help = false;
     // Runs frames until the culprit is found, the way the renderer splits them.
     const auto frame = [&](std::initializer_list<FaultItem> draws) {
         std::vector<FaultItem> shared;
         for (const auto& draw : draws) {
             if (f.Skip(draw)) continue;
-            if (f.Alone(draw)) f.Completed({draw}, draw == bad);
+            auto run = draw;
+            run.copied = f.Copy(draw);
+            if (f.Alone(draw)) f.Completed({run}, draw == bad && !(copies_help && run.copied));
             else shared.push_back(draw);
         }
         if (!shared.empty()) f.Completed(shared, std::ranges::find(shared, bad) != shared.end());
@@ -28,7 +31,14 @@ int main() {
     frame({a, b, a, bad, c});
     assert(!f.Skip(bad) && f.Alone(bad));  // one fault can be a coincidence
     frame({a, b, a, bad, c});
-    assert(f.Skip(bad) && !f.Alone(bad) && f.Alone(b) && f.Searching());
+    assert(f.Copy(bad) && f.Alone(bad) && !f.Skip(bad) && !f.Copy(b));  // copies come first
+    f.Completed({bad}, true);
+    f.Completed({bad}, true);
+    f.Update();
+    assert(!f.Skip(bad));  // these were submitted before it got copies
+    frame({a, b, a, bad, c});
+    frame({a, b, a, bad, c});
+    assert(f.Skip(bad) && !f.Copy(b) && !f.Alone(bad) && f.Searching() == f.Alone(b));
     for (int i = 0; i < 4; ++i) frame({a, b, a, bad, c});
     assert(f.Active() && !f.Searching() && f.Skip(bad) && !f.Alone(a) && !f.Skip(a));
 
@@ -65,5 +75,40 @@ int main() {
     assert(!f.Skip(c) && f.Alone(c));
     f.Completed({c}, true);
     f.Update();
+    assert(f.Copy(c) && !f.Skip(c));
+    auto copied = c;
+    copied.copied = true;
+    f.Completed({copied}, true);
+    f.Completed({copied}, true);
+    f.Update();
     assert(f.Skip(c) && f.Skip(bad) && !f.Skip(b));
+
+    // Copies cure a shader for good. Only a few get them, as copies are slow.
+    FaultFinder g;
+    const auto cure = [&](FaultItem item) {
+        g.Completed({item}, true);
+        g.Completed({item}, true);
+        g.Update();
+        assert(g.Copy(item) && g.Alone(item));
+        item.copied = true;
+        for (int i = 0; i < 4; ++i) g.Completed({item}, false);
+        g.Update();
+        assert(g.Copy(item) && !g.Alone(item) && !g.Skip(item) && !g.Searching() && g.Active());
+    };
+    cure(a);
+    cure(b);
+    cure(c);
+    cure(bad);
+    const FaultItem late{'R', 11, 12};
+    g.Completed({late}, true);
+    g.Completed({late}, true);
+    g.Update();
+    assert(!g.Copy(late) && g.Skip(late) && !g.Copy(compute));
+    // A cured shader that faults again is left out.
+    copied = a;
+    copied.copied = true;
+    g.Completed({copied}, true);
+    g.Completed({copied}, true);
+    g.Update();
+    assert(g.Skip(a) && !g.Skip(b));
 }

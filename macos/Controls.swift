@@ -29,26 +29,36 @@ struct ControlsEditor: View {
     @Binding var text: String
     @State private var waiting: KeyMap.Action?
     @State private var moved: String?
+    @State private var hovered: KeyMap.Action?
     @State private var monitor: Any?
 
-    private var map: KeyMap { KeyMap(rawValue: text) ?? .standard }
+    private static let directions: [KeyMap.Action] = [.stickup, .stickdown, .up, .down, .left, .right]
+    private enum Preset: String, CaseIterable { case standard = "Default", wasd = "WASD driving", custom = "Custom" }
+    private var preset: Preset { map == .standard ? .standard : map == .wasd ? .wasd : .custom }
+    private var summary: String {
+        switch preset {
+        case .standard: "Throttle is on Shift, brake on Option and steering on A and D."
+        case .wasd: "Throttle is on W, brake on S and steering on A and D. Use the arrow keys in menus."
+        case .custom: "These are your own keys. Choose Default or WASD to go back to a preset."
+        }
+    }
+    private var map: KeyMap { text.isEmpty ? .standard : KeyMap(rawValue: text) ?? .standard }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Mac keyboard").font(.headline)
+                HStack(spacing: 8) {
+                    Text("Mac keyboard").font(.system(size: 15, weight: .semibold))
                     Spacer()
-                    Button("Reset to Default") { use(.standard) }.disabled(map == .standard)
-                    Button("Use WASD Driving") { use(.wasd) }.disabled(map == .wasd)
+                    ChoiceStrip(title: "Key preset", options: preset == .custom ? Preset.allCases : [.standard, .wasd],
+                                selection: Binding(get: { preset }, set: { if $0 != .custom { use($0 == .wasd ? .wasd : .standard) } })) { $0.rawValue }.fixedSize()
                 }
-                Text("WASD driving puts the throttle on W, the brake on S and steering on A and D. Use the arrow keys in menus.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(waiting.map { "Press a key for \($0.label), or click it again to cancel." } ?? moved ?? "Click a control, then press the key you want for it.")
-                    .font(.callout).foregroundStyle(waiting == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                Text(waiting.map { "Press a key for \($0.label), or click it again to cancel." } ?? moved ?? "To change a key, click it and press the new one. If a button shows several keys, each one works. " + summary)
+                    .font(.system(size: 13)).foregroundStyle(waiting == nil ? Brand.muted : Brand.warning).fixedSize(horizontal: false, vertical: true)
             }.panel()
             group("Driving", KeyMap.driving)
-            group("Buttons", KeyMap.Action.allCases.filter { !KeyMap.driving.contains($0) })
+            group("Left stick and D-pad", Self.directions)
+            group("Buttons", KeyMap.Action.allCases.filter { !KeyMap.driving.contains($0) && !Self.directions.contains($0) })
         }
         .onDisappear(perform: stop)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in stop() }
@@ -56,26 +66,30 @@ struct ControlsEditor: View {
 
     private func group(_ title: String, _ actions: [KeyMap.Action]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 28), GridItem(.flexible())], spacing: 8) {
+            Text(title).font(.system(size: 15, weight: .semibold))
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 44), GridItem(.flexible())], spacing: 8) {
                 ForEach(actions, id: \.self, content: row)
             }
+                .background { Rectangle().fill(Brand.border).frame(width: 1) }
         }.panel()
     }
 
     private func row(_ action: KeyMap.Action) -> some View {
         HStack(spacing: 6) {
-            Text(action.label)
-            if !action.button.isEmpty { Text(action.button).font(.caption).foregroundStyle(.secondary) }
+            Text(action.label).font(.system(size: 13))
+            if !action.button.isEmpty { Text(action.button).font(.caption).foregroundStyle(Brand.muted) }
             Spacer(minLength: 4)
+            Button { stop(); change { $0.clear(action) } } label: { Image(systemName: "xmark.circle.fill").frame(width: 24, height: 28).contentShape(Rectangle()) }
+                .buttonStyle(.plain).foregroundStyle(Brand.muted).opacity(map[action].isEmpty ? 0 : hovered == action ? 1 : 0.004).disabled(map[action].isEmpty)
+                .accessibilityLabel("Clear \(action.label)").help("Clear \(action.label)")
             Button { waiting == action ? stop() : listen(for: action) } label: {
-                Text(waiting == action ? "Press a key…" : map[action].isEmpty ? "Not set" : map[action].map(KeyMap.name).joined(separator: " · "))
-                    .lineLimit(1).foregroundStyle(map[action].isEmpty && waiting != action ? .secondary : .primary)
-            }.accessibilityLabel("Key for \(action.label)")
-            Button { stop(); change { $0.clear(action) } } label: { Image(systemName: "xmark.circle.fill") }
-                .buttonStyle(.plain).foregroundStyle(.tertiary).opacity(map[action].isEmpty ? 0 : 1).disabled(map[action].isEmpty)
-                .accessibilityLabel("Clear \(action.label)")
-        }
+                HStack(spacing: 4) {
+                    if waiting == action { Keycap(text: "Press a key…", active: true) }
+                    else if map[action].isEmpty { Text("Not set").font(.system(size: 12)).foregroundStyle(Brand.muted) }
+                    else { ForEach(map[action], id: \.self) { Keycap(text: KeyMap.name($0)) } }
+                }.frame(minHeight: 28).contentShape(Rectangle())
+            }.buttonStyle(BareAction()).accessibilityValue(map[action].map(KeyMap.name).joined(separator: ", ")).accessibilityLabel("Key for \(action.label)")
+        }.contentShape(Rectangle()).onHover { hovered = $0 ? action : hovered == action ? nil : hovered }
     }
 
     private func use(_ preset: KeyMap) { stop(); moved = nil; text = preset == .standard ? "" : preset.rawValue }

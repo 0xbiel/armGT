@@ -3,6 +3,8 @@ import SwiftUI
 
 enum LANMode: String, CaseIterable { case off = "Off", host = "Host", join = "Join" }
 
+struct RoomButton: Equatable { var ready = false, opening = false }
+
 /// The LAN Battle page: open a room on this Mac or join one on the network.
 struct LANPage: View {
     @EnvironmentObject var app: AppDelegate
@@ -10,9 +12,14 @@ struct LANPage: View {
     @Binding var invite: String
     /// Why GT7 can't start from here yet, if anything.
     let problem: String?
+    /// The button that solves it.
+    let fix: (title: String, action: () -> Void)
     let busy: Bool
     let serverFolder: URL
     let openServer: (LANServer) -> Void
+    /// The top bar holds the Open Room button. It counts up when pressed, and learns here if it can be.
+    let openRequest: Int
+    @Binding var room: RoomButton
     let play: () -> Void
 
     @StateObject private var nearby = LANRooms()
@@ -27,35 +34,66 @@ struct LANPage: View {
     @State private var connected = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("LAN Battle").font(.system(size: 25, weight: .semibold))
-            Text("Race friends on your network, without PSN.").font(.callout).foregroundStyle(.secondary)
+        PageHeading(symbol: "person.2.wave.2", title: "LAN Battle", detail: "Race friends on your network, without PSN.") {
+            if mode != .off {
+                ChoiceStrip(title: "LAN Battle", options: LANMode.allCases, selection: $mode) { $0.rawValue }.fixedSize()
+                    .disabled(busy || opening || app.server != nil)
+            }
         }
-        Picker("LAN Battle", selection: $mode) {
-            ForEach(LANMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(busy || opening || app.server != nil)
+        .onChange(of: RoomButton(ready: canOpen, opening: opening), initial: true) { _, next in room = next }
+        .onChange(of: openRequest) { if canOpen { start() } }
+        if let problem, mode != .off {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Brand.warning)
+                Text(problem).font(.system(size: 13))
+                Spacer()
+                Button(fix.title, action: fix.action).buttonStyle(PrimaryAction())
+            }.panel()
+        }
         switch mode {
         case .off:
-            VStack(alignment: .leading, spacing: 10) {
-                choice("antenna.radiowaves.left.and.right", "Host a race", "This Mac runs the room in the background, and you can drive in it too.", .host)
-                Divider()
-                choice("person.2", "Join a race", "See the rooms on your network and join with one click.", .join)
-            }.lanCard()
+            HStack(spacing: 14) {
+                choice("antenna.radiowaves.left.and.right", "Host a race", "Your Mac runs the room in the background. You can drive in the race too.", .host)
+                choice("person.2", "Join a race", "Find a room on your network and join it.", .join)
+            }.fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("How it works").font(.system(size: 15, weight: .semibold))
+                step(1, "One Mac hosts", "Choose the circuit and rules, then open the room. It takes two to three minutes.")
+                step(2, "Everyone joins", "Press Join next to the room. In GT7, open Multiplayer → LAN Battle → Search Session.")
+                step(3, "The host starts the race", "Press Start Race when everyone is on the track.")
+            }.panel()
         case .host: host
         case .join: join
         }
     }
 
     private func choice(_ symbol: String, _ title: String, _ detail: String, _ next: LANMode) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.title3).foregroundStyle(.secondary).frame(width: 28)
+        Button { mode = next } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 11) {
+                    Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(Brand.link)
+                        .frame(width: 38, height: 38).background(Brand.link.opacity(0.12), in: RoundedRectangle(cornerRadius: Brand.Radius.control))
+                    Text(title).font(.system(size: 17, weight: .semibold)).tracking(-0.3)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.muted)
+                }
+                Text(detail).font(.system(size: 13)).foregroundStyle(Brand.muted).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background { Dither(kind: .backdrop) }.background(Brand.panel).clipShape(RoundedRectangle(cornerRadius: Brand.Radius.panel))
+                .overlay(RoundedRectangle(cornerRadius: Brand.Radius.panel).strokeBorder(Color.primary.opacity(0.11))).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(busy).accessibilityLabel(title)
+    }
+
+    private func step(_ number: Int, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)").font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(Brand.link)
+                .frame(width: 24, height: 24).background(Brand.link.opacity(0.14), in: RoundedRectangle(cornerRadius: Brand.Radius.control))
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text(detail).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            Button(next.rawValue) { mode = next }.disabled(busy)
-        }
+        }.accessibilityElement(children: .combine)
     }
 
     // MARK: Host
@@ -67,8 +105,8 @@ struct LANPage: View {
     }
 
     private var tint: Color {
-        guard app.server != nil, app.serverState == .open else { return .orange }
-        return app.serverPhase == .racing ? .red : .green
+        guard app.server != nil, app.serverState == .open else { return Brand.warning }
+        return app.serverPhase == .racing ? Brand.danger : Brand.ready
     }
     private var headline: String {
         guard app.server != nil else { return "Hosting from your own game" }
@@ -97,20 +135,20 @@ struct LANPage: View {
                 Text(headline).font(.title3.weight(.semibold))
                 if app.server != nil && app.serverState != .open && app.serverState != .help { ProgressView().controlSize(.small) }
                 Spacer()
-                Text(connected == 1 ? "1 game connected" : "\(connected) games connected").font(.callout).foregroundStyle(.secondary)
+                Text(connected == 1 ? "1 game connected" : "\(connected) games connected").font(.system(size: 13)).foregroundStyle(Brand.muted)
             }
             if let info = app.serverInfo {
                 Label(info.room + " · " + Track.name(info.race.track) + " · " + RaceSetup.lapText(info.race.laps), systemImage: "flag.checkered")
-                    .font(.callout)
+                    .font(.system(size: 13))
             }
-            Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(hint).font(.system(size: 13)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 if app.server != nil {
                     if app.serverPhase == .starting || app.serverPhase == .racing {
                         Button("End Race", systemImage: "stop.fill") { app.ask(.cancel) }
                             .disabled(app.serverPhase != .racing || app.serverAsked)
                     } else {
-                        Button("Start Race", systemImage: "flag.checkered") { app.ask(.race) }.buttonStyle(.borderedProminent)
+                        Button("Start Race", systemImage: "flag.checkered") { app.ask(.race) }.buttonStyle(PrimaryAction())
                             .disabled(app.serverState != .open || app.serverPhase != .practice || app.serverAsked)
                     }
                 }
@@ -125,8 +163,8 @@ struct LANPage: View {
                         .disabled(app.serverState == .starting)
                 }
                 Button("Close Room", role: .destructive) { app.stopHosting(); invite = ""; copied = false }
-            }.controlSize(.large)
-        }.lanCard()
+            }
+        }.panel()
             .task(id: app.relay == nil) {
                 while !Task.isCancelled, let relay = app.relay {
                     connected = relay.players
@@ -142,149 +180,112 @@ struct LANPage: View {
     }
     private var raceCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Race").font(.headline)
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 13) {
-                GridRow {
-                    label("Circuit")
-                    Picker("Circuit", selection: circuit) {
-                        ForEach(Track.groups, id: \.name) { Text($0.name).tag($0.name) }
-                    }.labelsHidden().frame(maxWidth: 320, alignment: .leading)
-                }
-                if let layouts = Track.group(of: race.track)?.layouts, layouts.count > 1 {
-                    GridRow {
-                        label("Layout")
-                        Picker("Layout", selection: $race.track) {
-                            ForEach(layouts) { Text($0.title).tag($0.id) }
-                        }.labelsHidden().frame(maxWidth: 320, alignment: .leading)
-                    }
-                }
-                GridRow {
-                    label("Laps")
-                    HStack(spacing: 6) {
-                        TextField("Laps", value: $race.laps, format: .number).textFieldStyle(.roundedBorder)
-                            .multilineTextAlignment(.trailing).frame(width: 54).labelsHidden()
-                        Stepper("Laps", value: $race.laps, in: RaceSetup.lapRange).labelsHidden()
-                        if !RaceSetup.lapRange.contains(race.laps) { Text("Choose 1 to 200.").font(.callout).foregroundStyle(.orange) }
-                    }
-                }
-                GridRow {
-                    label("Time of day")
-                    HStack(spacing: 10) {
-                        Image(systemName: (6...19).contains(race.hour) ? "sun.max" : "moon.stars").foregroundStyle(.secondary).frame(width: 18)
-                        Slider(value: Binding(get: { Double(race.hour) }, set: { race.hour = Int($0.rounded()) }), in: 0...23)
-                            .frame(width: 210).accessibilityLabel("Time of day")
-                        Text(String(format: "%02d:00", race.hour)).monospacedDigit()
-                    }
-                }
-                GridRow {
-                    label("Damage")
-                    Picker("Damage", selection: $race.damage) {
-                        ForEach(RaceSetup.Damage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                }
-                GridRow {
-                    label("Tire wear")
-                    rate("Tire wear", $race.tireWear, [0, 1, 2, 3, 4, 5, 8, 10, 15, 20, 30, 50])
-                }
-                GridRow {
-                    label("Fuel use")
-                    rate("Fuel use", $race.fuel, [0, 1, 2, 3, 4, 5, 8, 10, 15, 20])
+            Text("Race").font(.system(size: 15, weight: .semibold))
+            SettingRow(title: "Circuit") {
+                ChoiceMenu(title: "Circuit", options: Track.groups.map(\.name), selection: circuit, width: 320) { $0 }
+            }
+            if let layouts = Track.group(of: race.track)?.layouts, layouts.count > 1 {
+                SettingRow(title: "Layout") {
+                    ChoiceMenu(title: "Layout", options: layouts.map(\.id), selection: $race.track, width: 320) { id in layouts.first { $0.id == id }?.title ?? "" }
                 }
             }
+            SettingRow(title: "Laps", detail: RaceSetup.lapRange.contains(race.laps) ? nil : "Choose 1 to 200.", warning: true) {
+                HStack(spacing: 6) {
+                    TextField("Laps", value: $race.laps, format: .number).multilineTextAlignment(.trailing).fieldSurface().frame(width: 58)
+                    Stepper("Laps", value: $race.laps, in: RaceSetup.lapRange).labelsHidden()
+                }
+            }
+            VStack(spacing: 7) {
+                SettingRow(title: "Time of day") {
+                    Label(hours[race.hour], systemImage: (6...19).contains(race.hour) ? "sun.max" : "moon.stars").labelStyle(.titleAndIcon)
+                        .font(.system(size: 13, weight: .medium)).monospacedDigit()
+                }
+                StopSlider(title: "Time of day", stops: hours, selection: $race.hour, labels: false)
+                GeometryReader { geometry in
+                    ForEach([0, 6, 12, 18, 23], id: \.self) { hour in
+                        Text(hours[hour]).font(.system(size: 11)).monospacedDigit().foregroundStyle(Brand.muted).fixedSize()
+                            .position(x: hour == 0 ? 16 : hour == 23 ? geometry.size.width - 16 : 10 + CGFloat(hour) * (geometry.size.width - 20) / 23, y: 7)
+                    }
+                }.frame(height: 14).accessibilityHidden(true)
+            }
+            Divider()
+            SettingRow(title: "Damage") {
+                ChoiceStrip(title: "Damage", options: RaceSetup.Damage.allCases, selection: $race.damage) { $0.rawValue }.fixedSize()
+            }
+            SettingRow(title: "Tire wear") { rate("Tire wear", $race.tireWear, [0, 1, 2, 3, 4, 5, 8, 10, 15, 20, 30, 50]) }
+            SettingRow(title: "Fuel use") { rate("Fuel use", $race.fuel, [0, 1, 2, 3, 4, 5, 8, 10, 15, 20]) }
             if let info = app.serverInfo, info.race != race {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("The open room still uses its old race").font(.callout.weight(.medium))
                         Text(app.task != nil ? "Close your game to reopen the room." : "Reopening takes two to three minutes. Everyone joins again.")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(.system(size: 13)).foregroundStyle(Brand.muted)
                     }
                     Spacer()
                     Button("Undo") { race = info.race }
-                    Button("Reopen Room") { start() }.buttonStyle(.borderedProminent).disabled(app.task != nil || !race.valid)
+                    Button("Reopen Room") { start() }.buttonStyle(PrimaryAction()).disabled(app.task != nil || !race.valid)
                 }
             }
-        }.lanCard()
+        }.panel()
             .onAppear { if let saved = try? JSONDecoder().decode(RaceSetup.self, from: savedRace), saved.valid { race = saved } }
             .onChange(of: race) { _, next in if next.valid { savedRace = (try? JSONEncoder().encode(next)) ?? savedRace } }
     }
-    private func label(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary).frame(width: 92, alignment: .leading)
-    }
+    private let hours = (0..<24).map { String(format: "%02d:00", $0) }
     private func rate(_ title: String, _ value: Binding<Int>, _ steps: [Int]) -> some View {
-        Picker(title, selection: value) {
-            ForEach(steps.contains(value.wrappedValue) ? steps : (steps + [value.wrappedValue]).sorted(), id: \.self) {
-                Text($0 == 0 ? "Off" : "\($0)×").tag($0)
-            }
-        }.labelsHidden().fixedSize()
+        ChoiceMenu(title: title, options: steps.contains(value.wrappedValue) ? steps : (steps + [value.wrappedValue]).sorted(), selection: value) {
+            $0 == 0 ? "Off" : "\($0)×"
+        }
     }
 
     private var roomCard: some View {
         let networks = LANRelay.addresses()
         return VStack(alignment: .leading, spacing: 14) {
-            Text("Room").font(.headline)
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 18, verticalSpacing: 13) {
-                GridRow {
-                    label("Name")
-                    HStack(spacing: 10) {
-                        TextField("Room name", text: Binding(get: { roomName }, set: { roomName = LANServer.typed($0) }))
-                            .textFieldStyle(.roundedBorder).frame(width: 190).disabled(app.server != nil).labelsHidden()
-                        Text(app.server != nil ? "Close the room to rename it." : "\(roomName.count) of \(LANServer.nameLimit)")
-                            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                GridRow {
-                    label("Visibility")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Toggle("Show on this network", isOn: $announce)
-                        Text(announce ? "Anyone on this network can join without an invite." : "Only people with the invite can join.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-                GridRow {
-                    label("Memory limit")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Picker("Memory limit", selection: $sharedMemory) {
-                            ForEach(SharedMemory.choices(), id: \.self) { Text($0 == 0 ? "No limit" : "\($0) GB").tag($0) }
-                        }.labelsHidden().fixedSize().disabled(app.task != nil)
-                        Text("For the room and your game together. Above it, your game closes and the room stays open.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if networks.count > 1 && app.relay == nil {
-                    GridRow {
-                        label("Network")
-                        Picker("Network", selection: Binding(get: { host(in: networks) }, set: { address = $0 })) {
-                            ForEach(networks) { Text($0.label).tag($0.ip) }
-                        }.labelsHidden().fixedSize()
+            Text("Room").font(.system(size: 15, weight: .semibold))
+            SettingRow(title: "Name", detail: app.server != nil ? "Close the room to rename it." : "\(roomName.count) of \(LANServer.nameLimit) characters") {
+                TextField("Room name", text: Binding(get: { roomName }, set: { roomName = LANServer.typed($0) }))
+                    .fieldSurface().frame(width: 230).disabled(app.server != nil)
+            }
+            SettingRow(title: "Show on this network", detail: announce ? "Anyone on this network can join without an invite." : "Only people with the invite can join.") {
+                Toggle("Show on this network", isOn: $announce)
+            }
+            SettingRow(title: "Memory limit", detail: "If the room and your game use more than this together, armGT closes your game and keeps the room open.") {
+                ChoiceMenu(title: "Memory limit", options: SharedMemory.choices(), selection: $sharedMemory) { $0 == 0 ? "No limit" : "\($0) GB" }
+                    .disabled(app.task != nil)
+            }
+            if networks.count > 1 && app.relay == nil {
+                SettingRow(title: "Network") {
+                    ChoiceMenu(title: "Network", options: networks.map(\.ip), selection: Binding(get: { host(in: networks) }, set: { address = $0 })) { ip in
+                        networks.first { $0.ip == ip }?.label ?? ip
                     }
                 }
             }
             if app.server == nil {
                 Divider()
                 HStack(spacing: 12) {
-                    Button { start() } label: {
-                        HStack { if opening { ProgressView().controlSize(.small) }; Text(opening ? "Opening…" : "Open Room") }.frame(minWidth: 110)
-                    }.buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(busy || opening || problem != nil || networks.isEmpty || !race.valid || !LANServer.valid(name))
-                    Text(problem ?? (!LANServer.valid(name) ? "Give the room a name first." : networks.isEmpty ? "Connect to your home network first." :
-                         "Runs in the background without a window or sound. Uses about 4 GB of memory."))
-                        .font(.callout).foregroundStyle(problem != nil || networks.isEmpty || !LANServer.valid(name) ? Color.orange : Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if problem == nil {
+                        Text(!LANServer.valid(name) ? "Give the room a name first." : networks.isEmpty ? "Connect to your home network first." :
+                             "The room runs without a window or sound and uses about 4 GB of memory.")
+                            .font(.system(size: 13)).foregroundStyle(networks.isEmpty || !LANServer.valid(name) ? Brand.warning : Brand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Spacer(minLength: 0)
                     if app.relay == nil {
-                        Menu("More") {
+                        Menu("Other options") {
                             Button("Host from My Own Game Instead") { start(ownGame: true) }
                         }.menuStyle(.borderlessButton).fixedSize().disabled(busy || opening || networks.isEmpty)
                             .help("You control the room inside GT7. The host can’t drive.")
                     }
                 }
             }
-        }.lanCard()
+        }.panel()
     }
     private var name: String { roomName.trimmingCharacters(in: .whitespaces) }
     private func host(in networks: [LANRelay.Address]) -> String {
         networks.contains { $0.ip == address } ? address : networks.first?.ip ?? ""
+    }
+    private var canOpen: Bool {
+        mode == .host && app.server == nil && !busy && !opening && problem == nil && race.valid && LANServer.valid(name) && !LANRelay.addresses().isEmpty
     }
     private func start(ownGame: Bool = false) {
         guard !opening else { return }
@@ -305,33 +306,32 @@ struct LANPage: View {
     @ViewBuilder private var join: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Rooms on this network").font(.headline)
+                Text("Rooms on this network").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 if nearby.rooms.isEmpty && !nearby.blocked { ProgressView().controlSize(.small) }
             }
             if nearby.blocked {
                 Text("Allow armGT under System Settings → Privacy & Security → Local Network, then reopen it.")
-                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 13)).foregroundStyle(Brand.warning).fixedSize(horizontal: false, vertical: true)
             } else if nearby.rooms.isEmpty {
                 Text("Looking for rooms. They appear here when a friend on the same network opens one.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 13)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
             RoomList(rooms: nearby.rooms, disabled: busy || problem != nil) { invite = $0; play() }
-            if let problem { Text(problem).font(.callout).foregroundStyle(.orange) }
-            else if !nearby.rooms.isEmpty {
-                Text("Join starts GT7. Then open Multiplayer → LAN Battle → Search Session.").font(.callout).foregroundStyle(.secondary)
+            if !nearby.rooms.isEmpty {
+                Text("Join starts GT7. Then open Multiplayer → LAN Battle → Search Session.").font(.system(size: 13)).foregroundStyle(Brand.muted)
             }
-        }.lanCard().onAppear { nearby.start() }.onDisappear { nearby.stop() }
+        }.panel().onAppear { nearby.start() }.onDisappear { nearby.stop() }
         DisclosureGroup("Join with an invite") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    TextField("Paste your friend’s invite", text: $invite).textFieldStyle(.roundedBorder)
+                    TextField("Paste your friend’s invite", text: $invite).fieldSurface()
                     Button("Join") { play() }.disabled(busy || problem != nil || endpoint == nil)
                 }
                 Text(invite.isEmpty || endpoint != nil ? "For a hidden room, or a friend on a private VPN." : "That invite isn’t complete. Copy the whole line again.")
-                    .foregroundStyle(invite.isEmpty || endpoint != nil ? Color.secondary : Color.orange)
+                    .foregroundStyle(invite.isEmpty || endpoint != nil ? Brand.muted : Brand.warning)
             }.padding(.top, 8).disabled(busy)
-        }.font(.callout).lanCard()
+        }.font(.system(size: 13)).panel()
     }
     private var endpoint: String? { PrivateLAN(enabled: true, invite: invite).endpoint }
 }
@@ -343,24 +343,16 @@ struct RoomList: View {
     var body: some View {
         ForEach(rooms) { room in
             HStack(spacing: 12) {
-                Image(systemName: "flag.checkered").font(.title3).foregroundStyle(.secondary).frame(width: 28)
+                Image(systemName: "flag.checkered").font(.title3).foregroundStyle(Brand.muted).frame(width: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     // Another Mac wrote these. Show them as they are.
                     Text(verbatim: room.title).fontWeight(.medium)
-                    if !room.detail.isEmpty { Text(verbatim: room.detail).font(.callout).foregroundStyle(.secondary) }
+                    if !room.detail.isEmpty { Text(verbatim: room.detail).font(.system(size: 13)).foregroundStyle(Brand.muted) }
                 }
                 Spacer()
-                if room.open { Button("Join") { join(room.invite) }.buttonStyle(.borderedProminent).disabled(disabled) }
-                else { Text("Opening…").font(.callout).foregroundStyle(.secondary) }
-            }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                if room.open { Button("Join") { join(room.invite) }.buttonStyle(PrimaryAction()).disabled(disabled) }
+                else { Text("Opening…").font(.system(size: 13)).foregroundStyle(Brand.muted) }
+            }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: Brand.Radius.control))
         }
-    }
-}
-
-private extension View {
-    func lanCard() -> some View {
-        padding(18).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.16)))
     }
 }

@@ -12,8 +12,8 @@ struct KeyMap: Equatable, RawRepresentable {
             case .l2: "Brake"
             case .stickleft: "Steer left"
             case .stickright: "Steer right"
-            case .stickup: "Stick up"
-            case .stickdown: "Stick down"
+            case .stickup: "Left stick up"
+            case .stickdown: "Left stick down"
             case .up: "Up"
             case .down: "Down"
             case .left: "Left"
@@ -34,7 +34,7 @@ struct KeyMap: Equatable, RawRepresentable {
             switch self {
             case .r2: "R2"
             case .l2: "L2"
-            case .stickleft, .stickright, .stickup, .stickdown: "Left stick"
+            case .stickleft, .stickright: "Left stick"
             case .up, .down, .left, .right: "D-pad"
             default: ""
             }

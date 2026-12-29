@@ -274,7 +274,7 @@ struct LocalPlayers: Codable, Equatable {
 
     mutating func setPartner(_ partner: Partner, mode: Mode) throws {
         guard mode == .solo || partner != Partner(primary) else {
-            throw LaunchError("Choose a different user for Player 2.")
+            throw LaunchError("Choose a different profile for Player 2.")
         }
         secondary = mode == .solo ? .guest : partner
         self.mode = mode
