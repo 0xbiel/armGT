@@ -1,5 +1,11 @@
 # armGT releases
 
+## 0.3.22 · test version
+
+- **Full shadow maps on M1 Macs.** armGT made GT7’s shadow maps in a way that needs an M2 or newer. In logs from an M1 Pro, every draw that caused a GPU error on its own used one of them. M1 Macs now get normal, full shadow maps. Tested by forcing them on an M3 Pro; not yet tested on an M1. Needs shadGT.
+- **Another try before an object goes missing.** On some Macs with an M1 Pro, GT7’s races cause GPU errors. When armGT finds a shader that causes them, it now first draws it from a copy of GT7’s memory. It only leaves the shader out if that fails too. Tested by imitating the errors; whether it helps on those Macs isn’t known yet. Needs shadGT.
+- **renderer.log says more about GPU errors:** what the failing object was drawing, and whether the copy helped.
+
 ## 0.3.21 · December 28, 2026
 
 - **Races no longer break for good after one unlucky moment.** If GT7 was just changing a shader’s data while armGT prepared that shader, armGT could save it incomplete. Every later race that needed it then stayed black or froze, even after a restart. armGT no longer saves such shaders, and it replaces the ones already saved. You don’t need to clear anything. Needs shadGT.

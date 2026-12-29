@@ -815,13 +815,35 @@ void NoteRefusedQueue(id<MTLCommandBuffer> commands) {
     }
 }
 metal::FaultFinder g_fault_finder;
-// ARMGT_TEST_GPU_FAULT_SHADER=HASH treats command buffers with this shader as faulted. Tests only.
+// ARMGT_TEST_GPU_FAULT_SHADER=HASH treats command buffers with this shader as faulted, with
+// ARMGT_TEST_GPU_FAULT_COPY=1 only until it draws from copies. Tests only.
 bool TestFaultShader(const std::vector<metal::FaultItem>& items) {
     static const std::uint64_t hash = [] {
         const char* env = std::getenv("ARMGT_TEST_GPU_FAULT_SHADER");
         return env ? std::strtoull(env, nullptr, 0) : 0ull;
     }();
-    return hash && std::ranges::any_of(items, [](const auto& item) { return item.first == hash || item.second == hash; });
+    static const bool copies_help = std::getenv("ARMGT_TEST_GPU_FAULT_COPY") != nullptr;
+    return hash && std::ranges::any_of(items, [](const auto& item) {
+        return (item.first == hash || item.second == hash) && !(copies_help && item.copied);
+    });
+}
+
+// ARMGT_TRACE_DRAWS=HASH[,HASH..] describes the first batches with these vertex shaders.
+bool TraceDrawsOf(std::uint64_t hash) {
+    static std::unordered_map<std::uint64_t, unsigned> left = [] {
+        std::unordered_map<std::uint64_t, unsigned> out;
+        for (const char* p = std::getenv("ARMGT_TRACE_DRAWS"); p && *p;) {
+            char* end = nullptr;
+            const auto value = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            out[value] = 12;
+            p = *end ? end + 1 : end;
+        }
+        return out;
+    }();
+    if (left.empty()) return false;
+    const auto it = left.find(hash);
+    return it != left.end() && it->second && it->second--;
 }
 
 // Copies of an attachment can outlive its original frame or move to the rebound list.
@@ -1158,6 +1180,7 @@ struct NativeRasterFrame {
     // The shaders in `commands`. One batch can continue in the next command buffer.
     std::vector<metal::FaultItem> fault_items;
     std::optional<metal::FaultItem> fault_current;
+    std::string fault_draws;  // the draws of a suspect that runs alone
     std::uint32_t retired_raster_error = 0;
 
     void NoteShader(const metal::FaultItem& item) {
@@ -2709,6 +2732,8 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
     const auto submitted = frame.submitted_commands;
     const auto writers = frame.color_seed_writers;
     const auto fault_items = frame.fault_items;
+    const auto fault_draws = std::move(frame.fault_draws);
+    frame.fault_draws.clear();
     MarkTestFault(frame.commands);
     [frame.commands addCompletedHandler:^(id<MTLCommandBuffer> commands) {
         // A failed command buffer never wrote its draws' status, so only read that of completed ones.
@@ -2724,7 +2749,15 @@ std::shared_ptr<AttachmentProducer> TrackRasterSubmission(
         if (faulted) g_gpu_faults.fetch_add(1, std::memory_order_relaxed);
         NoteRefusedQueue(commands);
         if (commands.status == MTLCommandBufferStatusCompleted || CausedFault(commands)) {
-            g_fault_finder.Completed(fault_items, faulted ? CausedFault(commands) : TestFaultShader(fault_items));
+            const bool guilty = faulted ? CausedFault(commands) : TestFaultShader(fault_items);
+            g_fault_finder.Completed(fault_items, guilty);
+            static std::atomic<unsigned> described{0};
+            if (guilty && fault_items.size() == 1 && !fault_draws.empty() && described.fetch_add(1) < 24) {
+                std::fprintf(stderr, "[armgt-gpu-fault] %c %#llx %#llx faulted alone%s:\n%s", fault_items.front().kind,
+                             static_cast<unsigned long long>(fault_items.front().first),
+                             static_cast<unsigned long long>(fault_items.front().second),
+                             fault_items.front().copied ? " with copies" : "", fault_draws.c_str());
+            }
         }
         if (faulted || seed_err || geom_err || sub_err) {
             const char* err_desc = commands.error ? [[commands.error localizedDescription] UTF8String] : "(none)";
@@ -6910,6 +6943,12 @@ struct DirectMetalBackend::Impl {
     class FaultScope {
         Impl& impl_;
         const bool alone_;
+        const bool zero_copy_;
+        void ZeroCopy(bool enabled) {
+            if (impl_.uma_graphics == enabled) return;
+            impl_.uma_graphics = enabled;
+            ++impl_.raster_uma_bind_gen;  // forget the buffers bound in the other mode
+        }
         void Split() {
             // The shader ends here and must not continue in the next command buffer.
             if (auto* frame = std::get_if<NativeRasterFrame>(&impl_.pending_raster)) frame->fault_current.reset();
@@ -6917,13 +6956,17 @@ struct DirectMetalBackend::Impl {
         }
 
     public:
-        FaultScope(Impl& impl, const metal::FaultItem& item) : impl_(impl), alone_(g_fault_finder.Alone(item)) {
+        FaultScope(Impl& impl, metal::FaultItem item)
+            : impl_(impl), alone_(g_fault_finder.Alone(item)), zero_copy_(impl.uma_graphics) {
             if (alone_) Split();
+            item.copied = g_fault_finder.Copy(item) || !zero_copy_;
+            if (item.copied) ZeroCopy(false);
             auto& frame = impl_.BeginRasterFrame();
             frame.fault_current = item;
             frame.NoteShader(item);
         }
         ~FaultScope() {
+            ZeroCopy(zero_copy_);
             if (alone_) Split();
         }
         FaultScope(const FaultScope&) = delete;
@@ -15082,6 +15125,29 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
             auto bounds = pass.pass_scissor;
             if (target->render_width) bounds.width = std::min<NSUInteger>(bounds.width, target->render_width);
             if (target->render_height) bounds.height = std::min<NSUInteger>(bounds.height, target->render_height);
+            if (const auto item = pending.fault_current; item && g_fault_finder.Alone(*item)) {
+                const auto describe = [&](const char* name, id<MTLTexture> t, std::uint32_t first, std::uint32_t count, int load) {
+                    char line[256];
+                    if (!t) return;
+                    std::snprintf(line, sizeof(line), "  %s %lux%lu type %lu format %lu slices %u+%u of %lu samples %lu storage %lu%s%s load %d\n",
+                                  name, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.textureType,
+                                  (unsigned long)t.pixelFormat, first, count, (unsigned long)t.arrayLength, (unsigned long)t.sampleCount,
+                                  (unsigned long)t.storageMode, t.heap ? " heap" : "", t.parentTexture ? " view" : "", load);
+                    pending.fault_draws += line;
+                };
+                describe("depth", target->depth, target->depth_slices.first, target->depth_slices.count, int(target->depth_load));
+                describe("stencil", target->stencil, target->stencil_slices.first, target->stencil_slices.count, 0);
+                for (std::size_t slot = 0; slot < kMetalColorAttachments; ++slot) {
+                    const auto ca = target->ColorAttachmentView(slot);
+                    describe("color", ca.texture, ca.slices.first, ca.slices.count, int(ca.load));
+                }
+                pending.fault_draws += p.DescribeDraws(batch, 6);
+            }
+            if (TraceDrawsOf(verified.vertex.program.orb_hash.value_or(0))) {
+                std::fprintf(stderr, "[armgt-draws] %#llx %#llx\n%s",
+                             static_cast<unsigned long long>(verified.vertex.program.orb_hash.value_or(0)),
+                             static_cast<unsigned long long>(verified.FragmentHash()), p.DescribeDraws(batch, 40).c_str());
+            }
             if (!p.EncodeDraws(pass.encoder, *target, bounds, batch, last_error,
                                true, &pass.encoder_state, pass.worker)) {
                 pending.EndActiveRenderPass();
