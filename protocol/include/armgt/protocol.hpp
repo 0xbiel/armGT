@@ -214,12 +214,15 @@ struct alignas(8) VideoOutRegisterPayload {
 };
 static_assert(sizeof(VideoOutRegisterPayload) == 160);
 
+// CommandPacket::flags of a flip: GT7 is photographing a car for a menu picture, so nothing may be
+// left out of the next frames while its shader is prepared.
+inline constexpr std::uint32_t kFlipTakingPhoto = 1u;
 struct alignas(8) VideoOutFlipPayload {
     std::uint32_t handle = 0;
     std::int32_t buffer_index = -1;
     std::int64_t flip_arg = 0;
     std::uint32_t is_eop = 0;
-    std::uint32_t reserved = 0;
+    std::uint32_t game_tick = 0;  // The 60 Hz tick this frame shows, or 0 when the guest doesn't say.
 };
 static_assert(sizeof(VideoOutFlipPayload) == 24);
 

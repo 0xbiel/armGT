@@ -1,5 +1,13 @@
 # armGT releases
 
+## 0.3.24 · December 30, 2026
+
+- **Smoother motion.** GT7 moves everything in steps of 1/60 second, but armGT showed each frame the moment it was ready. A frame that moved 17 ms could stay on screen for 37 ms, so races looked uneven even at a good frame rate. Frames now stay on screen for as long as the time they moved. This doesn’t raise the frame rate, and it adds about 10 ms before a frame appears. It’s off when **Frame generation** is on. Needs shadGT.
+- **Fewer missing details.** GT7 leaves old data in texture slots that it doesn’t use. For one kind of it, armGT couldn’t prepare a shader and left out what it draws. It now treats that slot as empty. Needs shadGT.
+- **Your own cars in the garage.** After you change a car in GT Auto, the garage and the bar at the top show a photo of it with its paint, wheels and parts, instead of the factory picture. Cars that you changed earlier get theirs the next time you change something on them there. Needs shadGT.
+- **Pictures in the livery editor.** Saved liveries showed a black or garbled car. They now show the car as you painted it. Needs shadGT.
+- You don’t need to rebuild your stage.
+
 ## 0.3.23 · December 30, 2026
 
 - **The 3D trophies after an event no longer blink.** GT7 leaves old data in parts of memory that the trophy doesn’t use. armGT took it for real data and left the trophy out while it prepared yet another shader. It now draws the trophy with a finished shader until the new one is ready. The first time a trophy appears, it can still come up to 2 seconds late. Needs shadGT.

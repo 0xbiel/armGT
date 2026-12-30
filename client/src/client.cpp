@@ -522,16 +522,20 @@ Status Client::VideoOutRegisterBuffers(std::uint32_t handle,
 Status Client::VideoOutSubmitFlip(std::uint32_t handle,
                                   std::int32_t buffer_index,
                                   std::int64_t flip_arg,
-                                  bool is_eop) {
+                                  bool is_eop,
+                                  std::uint32_t game_tick,
+                                  bool taking_photo) {
     std::scoped_lock lock(tx_mutex_);
     CommandPacket pkt{};
     pkt.opcode = Opcode::VideoOutSubmitFlip;
+    pkt.flags = taking_photo ? kFlipTakingPhoto : 0u;
     pkt.seq = next_seq_++;
     pkt.timestamp_ns = MonotonicNowNs();
     pkt.payload.video_flip.handle = handle;
     pkt.payload.video_flip.buffer_index = buffer_index;
     pkt.payload.video_flip.flip_arg = flip_arg;
     pkt.payload.video_flip.is_eop = is_eop ? 1u : 0u;
+    pkt.payload.video_flip.game_tick = game_tick;
     return PushRingBlocking(pkt);
 }
 

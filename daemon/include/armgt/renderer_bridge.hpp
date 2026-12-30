@@ -55,6 +55,7 @@ struct IRendererTarget {
                                         std::uint32_t tiling_mode) = 0;
     virtual bool VideoOutSubmitFlip(int handle, int buffer_index, std::int64_t flip_arg,
                                     bool is_eop) = 0;
+    virtual void SetTakingPhoto(bool) {}
     virtual std::optional<Status> QueueVideoOutFlip(const VideoOutFlipPayload&) { return std::nullopt; }
     virtual void HandleGuestFault(std::uint64_t guest_vaddr, std::uint64_t size,
                                   bool is_write) = 0;

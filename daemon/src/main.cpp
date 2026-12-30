@@ -226,6 +226,7 @@ public:
                             bool is_eop) override {
         return metal_.VideoOutSubmitFlip(handle, buffer_index, flip_arg, is_eop);
     }
+    void SetTakingPhoto(bool taking) override { metal_.SetTakingPhoto(taking); }
     std::optional<armgt::Status> QueueVideoOutFlip(const armgt::VideoOutFlipPayload& flip) override {
         return metal_.QueueVideoOutFlip(flip);
     }

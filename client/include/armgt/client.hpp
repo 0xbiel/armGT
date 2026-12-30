@@ -89,7 +89,9 @@ public:
     Status VideoOutSubmitFlip(std::uint32_t handle,
                               std::int32_t buffer_index,
                               std::int64_t flip_arg,
-                              bool is_eop);
+                              bool is_eop,
+                              std::uint32_t game_tick = 0,
+                              bool taking_photo = false);
 
     // Synchronous RPCs.
     Status QuerySubmissionIdle(bool& idle);

@@ -31,6 +31,15 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     target_include_directories(test_aot_local_style PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_local_style COMMAND test_aot_local_style)
 
+    if(IS_DIRECTORY "${ARMGT_SHADGT_DIR}/externals/stb")
+        find_package(ZLIB REQUIRED)
+        add_executable(test_aot_garage_pictures test_aot_garage_pictures.cpp)
+        target_include_directories(test_aot_garage_pictures PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64"
+            "${ARMGT_SHADGT_DIR}/externals/stb")
+        target_link_libraries(test_aot_garage_pictures PRIVATE ZLIB::ZLIB)
+        add_test(NAME aot_garage_pictures COMMAND test_aot_garage_pictures)
+    endif()
+
     add_executable(test_aot_debug_settings test_aot_debug_settings.cpp)
     target_include_directories(test_aot_debug_settings PRIVATE "${PROJECT_SOURCE_DIR}/cpu-arm64")
     add_test(NAME aot_debug_settings COMMAND test_aot_debug_settings)
@@ -286,6 +295,10 @@ if(TARGET armgt_metal_backend)
     add_executable(test_metal_cache_limits test_metal_cache_limits.cpp)
     target_include_directories(test_metal_cache_limits PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
     add_test(NAME metal_cache_limits COMMAND test_metal_cache_limits)
+
+    add_executable(test_metal_frame_pacer test_metal_frame_pacer.cpp)
+    target_include_directories(test_metal_frame_pacer PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")
+    add_test(NAME metal_frame_pacer COMMAND test_metal_frame_pacer)
 
     add_executable(test_metal_retained_textures test_metal_retained_textures.cpp)
     target_include_directories(test_metal_retained_textures PRIVATE "${PROJECT_SOURCE_DIR}/metal-backend/src")

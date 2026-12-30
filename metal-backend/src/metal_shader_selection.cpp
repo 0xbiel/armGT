@@ -700,7 +700,8 @@ bool MaySampleDrawColor(const MetalShaderInputMemory& memory, const MetalGraphic
                            image.format == MetalGuestTextureFormat::Depth32;
         const auto data_format = (descriptor[1] >> 20) & 63u;
         const bool null_image = !(descriptor[0] | (descriptor[1] & 63u)) || !(descriptor[3] & (1u << 31)) ||
-                                data_format == 0u || (!image.writable && HasInvalidMsaaArrayLevels(descriptor[3])) ||
+                                data_format == 0u || (!image.writable && (HasInvalidMsaaArrayLevels(descriptor[3]) ||
+                                                     IsUnusableMsaaArray(descriptor[3], image.type))) ||
                                 (depth && data_format != 2u && data_format != 4u);
         if (null_image && image.allow_null) return false;
         if (!has_aliases && !depth && MetalGuestTextureAddress(descriptor[0], descriptor[1]) >= max_color_end) {

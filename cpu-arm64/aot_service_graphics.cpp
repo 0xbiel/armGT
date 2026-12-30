@@ -804,6 +804,21 @@ uint64_t EnsureGpuReadable(const void* ptr, size_t bytes) {
     return reinterpret_cast<uint64_t>(dst);
 }
 
+// GT7 counts 60 Hz ticks from the vblank event and moves the world by whole ticks. When it submits
+// a flip it has just compared the current tick with the tick of that frame, in R14. The renderer
+// needs it to keep every frame on screen for as long as the time that it moved.
+thread_local u32 g_flip_game_tick = 0;
+bool SubmitFlipWithTick(ServiceCall& call) {
+    constexpr u64 kReturn = 0x30546bc;  // GT7 1.71, after its call to sceVideoOutSubmitFlip.
+    u64 from = 0;
+    std::memcpy(&from, reinterpret_cast<const void*>(call.cpu.gpr[SP]), sizeof(from));
+    const u64 tick = call.cpu.gpr[14];
+    g_flip_game_tick = (from & 0x3fff) == (kReturn & 0x3fff) && tick < (u64{1} << 32) ? static_cast<u32>(tick) : 0;
+    const bool serviced = SysVTrampoline<Libraries::VideoOut::sceVideoOutSubmitFlip>::invoke(call);
+    g_flip_game_tick = 0;
+    return serviced;
+}
+
 // --- Static registration of ALL shadGT VideoOut + GnmDriver NIDs ---
 const bool g_graphics_registered = [] {
     static Frontend::WindowSDL dummy_window;
@@ -814,6 +829,7 @@ const bool g_graphics_registered = [] {
     Core::Loader::SymbolsResolver resolver;
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
+    register_nid_service("U46NwOiJpys", SubmitFlipWithTick);
     return true;
 }();
 
@@ -1169,7 +1185,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, boo
     // its result before this call returns; only that reader may retire the flip,
     // release the previous buffer and wake display waiters.
     const auto result = armgt::aot::EnsureClientConnected()
-        ? armgt::aot::g_client.VideoOutSubmitFlip(1, index, flip_arg, is_eop)
+        ? armgt::aot::g_client.VideoOutSubmitFlip(1, index, flip_arg, is_eop, armgt::aot::g_flip_game_tick,
+                                                      armgt::aot::taking_garage_photo())
         : armgt::Status::Disconnected;
     {
         std::scoped_lock lk{port->port_mutex};

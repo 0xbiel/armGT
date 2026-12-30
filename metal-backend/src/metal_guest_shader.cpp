@@ -580,12 +580,13 @@ void ConvertSampledCube(std::array<std::uint32_t, 8>& image) {
     image[4] = (image[4] & ~0x1fffu) | ((cubes * 6u - 1u) & 0x1fffu);
 }
 
-bool NullShaderImage(std::span<const std::uint32_t, 8> image, bool depth, bool writable) {
+bool NullShaderImage(std::span<const std::uint32_t, 8> image, bool depth, bool writable,
+                     MetalGuestTextureType compiled) {
     const auto data_format = (image[1] >> 20) & 63u;
     const auto address = MetalGuestTextureAddress(image[0], image[1]);
     return !IsAddressableMetalGuestTexture(address) || !(image[3] & (1u << 31)) ||
            data_format == 0u || HasNonSquareCubeFaces(image) ||
-           (!writable && HasInvalidMsaaArrayLevels(image[3])) ||
+           (!writable && (HasInvalidMsaaArrayLevels(image[3]) || IsUnusableMsaaArray(image[3], compiled))) ||
            (depth && data_format != 2u && data_format != 4u);
 }
 
@@ -745,7 +746,7 @@ std::uint64_t MetalRasterBindingReuse::StableInactiveImages(
         std::array<std::uint32_t, 8> image;
         if (!source.ReadWords(current, image)) return 0;
         if (source.convert_cube_to_2d_array) ConvertSampledCube(image);
-        if (!NullShaderImage(image, depth, false)) return 0;
+        if (!NullShaderImage(image, depth, false, source.type)) return 0;
         inactive |= std::uint64_t{1} << entry.binding;
     }
     return inactive;
@@ -783,12 +784,12 @@ bool MetalRasterBindingReuse::ResolveSampled(
         if (source.format == MetalGuestTextureFormat::Depth16 ||
             source.format == MetalGuestTextureFormat::Depth32) {
             if constexpr (refresh) return false;
-            if (!depth || NullShaderImage(image, true, false)) return false;
+            if (!depth || NullShaderImage(image, true, false, source.type)) return false;
             const auto view = DecodeMetalGuestSampledDepth(image, source.format, source.type);
             if (!view || !depth(resolver.ctx, entry.binding, *view)) return false;
             continue;
         }
-        if (!resolver.try_texture || NullShaderImage(image, false, false)) return false;
+        if (!resolver.try_texture || NullShaderImage(image, false, false, source.type)) return false;
         if (!resolver.try_texture(resolver.ctx, entry.binding, image, LiveImageFormat(source, image[1], false),
                                   source.type, source.sampled_layer_prefix.value_or(0))) return false;
     }
@@ -1005,7 +1006,7 @@ bool PrepareMetalShaderStageInputsInto(
             }
             const bool depth = source->format == MetalGuestTextureFormat::Depth16 ||
                                source->format == MetalGuestTextureFormat::Depth32;
-            const bool null_image = NullShaderImage(image, depth, binding.writable);
+            const bool null_image = NullShaderImage(image, depth, binding.writable, source->type);
             const auto bind_null_image = [&](MetalGuestTextureFormat format) {
                 if (fast_resolver && binding.kind == Kind::Texture && !binding.writable) {
                     add_pending(Inputs::InactiveSampledImage{format, source->type});

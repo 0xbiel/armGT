@@ -624,6 +624,8 @@ public:
                                 std::uint32_t tiling_mode);
     bool VideoOutSubmitFlip(int handle, int buffer_index, std::int64_t flip_arg, bool is_eop);
     Status QueueVideoOutFlip(const VideoOutFlipPayload& flip);
+    // Wait for shaders instead of leaving draws out.
+    void SetTakingPhoto(bool taking);
 
     // Presents the current VideoOut framebuffer or GT7 splash texture directly via CAMetalLayer.
     bool PresentCurrentFrame();

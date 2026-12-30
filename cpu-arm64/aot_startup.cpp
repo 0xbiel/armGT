@@ -9,6 +9,7 @@
 #include <mach-o/loader.h>
 #include "aot_livery.hpp"
 #include "aot_local_shop.hpp"
+#include "aot_garage_pictures.hpp"
 #include "aot_local_style.hpp"
 #include "aot_race_display.hpp"
 #include "aot_race_options.hpp"
@@ -1176,6 +1177,8 @@ bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t ar
     return ok;
 }
 
+bool taking_garage_photo() { return garage_pictures::takingPhoto(); }
+
 uint64_t current_guest_thread() {
     return t_current_thread ? t_current_thread->handle() : 0;
 }
@@ -1433,7 +1436,33 @@ extern "C" int armgt_aot_main(int argc, char** argv, const AotImageDesc* desc) {
             inspected = runtime.override_fast_target(base + style::inspected, [](ThreadState* s) {
                 if (!style::approve(*s, base, store, call)) inspected(s);
             });
+            namespace pictures = armgt::aot::garage_pictures;
+            static pictures::Album album{data};
+            static Runtime::TargetFn picture, changed, photograph;
+            if (runtime.lookup_fast_target(base + pictures::picture) && pictures::compatible(base)) {
+                picture = runtime.override_fast_target(base + pictures::picture, [](ThreadState* s) {
+                    if (!pictures::answer(*s, base, album, [](Address function, uint64_t a, uint64_t b) {
+                            return call(function, a, b, 0); })) picture(s);
+                });
+                changed = runtime.override_fast_target(base + pictures::changed, [](ThreadState* s) {
+                    const auto* arguments = reinterpret_cast<const Address*>(s->gpr[SI]);
+                    if (armgt::aot::accessible(arguments, 16, VM_PROT_READ) &&
+                        armgt::aot::accessible(reinterpret_cast<const void*>(arguments[1]), 2, VM_PROT_READ))
+                        pictures::changedCar = *reinterpret_cast<const uint16_t*>(arguments[1]);
+                    changed(s);
+                });
+                photograph = runtime.override_fast_target(base + pictures::photograph, [](ThreadState* s) {
+                    pictures::startPhoto();
+                    photograph(s);
+                });
+            }
             finished = runtime.override_fast_target(base + style::finished, [](ThreadState* s) {
+                // The style of a car that leaves GT Auto comes with a photo of it.
+                if (changed) for (const auto& file : style::uploads(s->gpr[DI])) {
+                    if (!file.path.ends_with("/thumbnail.png")) continue;
+                    if (album.keep(pictures::changedCar.exchange(pictures::noCar), store.host(file.path)))
+                        std::fprintf(stderr, "[armgt-garage] Updated a car's picture.\n");
+                }
                 if (style::succeed(*s, base, store, call))
                     std::fprintf(stderr, "[armgt-style] Kept a new look on this Mac.\n");
                 else finished(s);

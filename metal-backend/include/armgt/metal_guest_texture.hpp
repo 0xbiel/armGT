@@ -48,6 +48,13 @@ constexpr std::uint32_t MetalGuestArrayBackingLayers(std::span<const std::uint32
 }
 
 enum class MetalGuestTextureType { Texture2D, Texture2DArray, Texture3D, Texture2DMultisample };
+
+// GT7 leaves old data in slots that a draw doesn't use. Read as a T#, it can name a multisampled
+// array, which no translated shader samples as an array: such a slot is compiled and bound as an
+// empty texture. A shader without an array read samples the same T# as a plain multisampled one.
+constexpr bool IsUnusableMsaaArray(std::uint32_t word3, MetalGuestTextureType compiled) noexcept {
+    return (word3 >> 28) == 15u && compiled != MetalGuestTextureType::Texture2DMultisample;
+}
 enum class MetalGuestTextureFormat {
     Rgba8Unorm, Rgba8Srgb, Bc7Unorm, Bc7Srgb, Rg11b10Float, Rgba16Float, Rg32Uint,
     Depth16, Depth32, Bc3Unorm, R8Unorm, R32Float,

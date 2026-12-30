@@ -231,6 +231,20 @@ void CheckGuestPatchScanout(const std::array<std::vector<std::uint32_t>, 4>& sha
         0xc0012d00u, 3u, 2u,
     };
 
+    {
+        // A shadow map with layers that were never drawn is empty there. It must not cost the draw.
+        DirectMetalBackend partial;
+        ARMGT_CHECK(partial.Initialize(config, &memory));
+        const int handle = partial.VideoOutOpen();
+        ARMGT_CHECK(partial.VideoOutRegisterBuffers(handle, 0, &scanout, 1, kExtent, kExtent, kExtent,
+                                                    0x80000000u, 1) == 0);
+        partial.SubmitGfx(depth_dcb.data(), depth_dcb.size(), nullptr, 0);
+        partial.SubmitGfx(dcb.data(), dcb.size(), nullptr, 0);
+        if (!partial.GetTelemetry().tessellation_draws_encoded) std::fprintf(stderr, "%s\n", partial.LastError().c_str());
+        ARMGT_CHECK(partial.GetTelemetry().tessellation_draws_encoded > 0);
+        ARMGT_CHECK(partial.GetTelemetry().graphics_submissions_rejected == 0);
+        ARMGT_CHECK(partial.VideoOutSubmitFlip(handle, 0, 0, false));
+    }
     DirectMetalBackend backend;
     ARMGT_CHECK(backend.Initialize(config, &memory));
     const int handle = backend.VideoOutOpen();
@@ -270,12 +284,6 @@ void CheckGuestPatchScanout(const std::array<std::vector<std::uint32_t>, 4>& sha
     ARMGT_CHECK(!backend.VideoOutSubmitFlip(handle, 0, 0, false));
     memory.ClearGpuWritten(paint_data, white.size());
 
-    backend.SubmitGfx(depth_dcb.data(), depth_dcb.size(), nullptr, 0);
-    backend.SubmitGfx(dcb.data(), dcb.size(), nullptr, 0);
-    ARMGT_CHECK(backend.GetTelemetry().tessellation_draws_encoded == 0);
-    ARMGT_CHECK(backend.LastError().find("earlier Metal depth producer") != std::string::npos);
-    ARMGT_CHECK(!backend.VideoOutSubmitFlip(handle, 0, 0, false));
-
     submit_depth_array();
     const auto before_switch = backend.GetTelemetry();
     constexpr std::array shader_switch{
@@ -307,8 +315,9 @@ void CheckGuestPatchScanout(const std::array<std::vector<std::uint32_t>, 4>& sha
     constexpr auto depth_slice_bytes = kExtent * kExtent * sizeof(float);
     backend.NotifyGuestWrite(depth_data + 2 * depth_slice_bytes, sizeof(float));
     backend.SubmitGfx(dcb.data(), dcb.size(), nullptr, 0);
-    ARMGT_CHECK(!backend.VideoOutSubmitFlip(handle, 0, 3, false));
-    ARMGT_CHECK(backend.LastError().find("earlier Metal depth producer") != std::string::npos);
+    // The overwritten layer is empty until GT7 draws it again. The frame still appears.
+    ARMGT_CHECK(backend.VideoOutSubmitFlip(handle, 0, 3, false));
+    ARMGT_CHECK(backend.GetTelemetry().graphics_submissions_rejected == 3);
 
     auto repair = depth_dcb;
     constexpr std::array depth_view{0xc0016900u, 0x002u};
@@ -318,7 +327,7 @@ void CheckGuestPatchScanout(const std::array<std::vector<std::uint32_t>, 4>& sha
     backend.SubmitGfx(repair.data(), repair.size(), nullptr, 0);
     backend.SubmitGfx(dcb.data(), dcb.size(), nullptr, 0);
     ARMGT_CHECK(backend.VideoOutSubmitFlip(handle, 0, 4, false));
-    ARMGT_CHECK(backend.GetTelemetry().graphics_scanouts_completed == 3);
+    ARMGT_CHECK(backend.GetTelemetry().graphics_scanouts_completed == 4);
     ARMGT_CHECK(CaptureScanout(backend) == expected);
     std::puts("Reused depth across flips and repaired one invalidated slice with identical scanout pixels");
 

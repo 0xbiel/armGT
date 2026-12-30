@@ -52,13 +52,14 @@ armgt_shader_memory_replace("_adapt_${_shader_info}" [=[
 ]=] "${_shader_info}")
 
 # Unused read slots can hold constants with an MSAA array type but impossible sample bits.
+# Array reads of that type cannot be translated at all, so there it is always an unused slot.
 # Canonicalize before both resource patching and SPIR-V type selection.
 armgt_shader_memory_replace("_adapt_${_resource_header}" [=[
         if (!image.Valid()) {
             image = AmdGpu::Image::Null(is_depth);
 ]=] [=[
         if (!image.Valid() || (!is_written && image.GetType() == AmdGpu::ImageType::Color2DMsaaArray &&
-                               (image.base_level != 0 || image.last_level > 3))) {
+                               (is_array || image.base_level != 0 || image.last_level > 3))) {
             image = AmdGpu::Image::Null(is_depth);
 ]=] "${_resource_header}")
 

@@ -41,6 +41,7 @@
 #include "metal_compile_demand.h"
 #include "metal_pso_admission.h"
 #include "metal_cache_limits.h"
+#include "metal_frame_pacer.h"
 #include "metal_native_present_trace.h"
 #include "metal_pass_probe.h"
 #include "metal_compute_capture.h"
@@ -3388,6 +3389,9 @@ struct DirectMetalBackend::Impl {
     std::shared_ptr<NativePresentTrace> native_present_trace;
     MetalFxPipeline metalfx;
     std::uint64_t last_present_ns = 0;
+    std::shared_ptr<FramePacer> frame_pacer = std::make_shared<FramePacer>();
+    std::uint32_t present_tick = 0;  // GT7's tick for the flip being presented.
+    dispatch_queue_t show_queue = nil;
     std::shared_ptr<std::atomic<int>> in_flight_drawables = std::make_shared<std::atomic<int>>(0);
     dispatch_queue_t real_present_queue = nil;
     std::shared_ptr<std::atomic<bool>> real_present_pending = std::make_shared<std::atomic<bool>>(false);
@@ -7392,6 +7396,7 @@ struct DirectMetalBackend::Impl {
     bool EncodeAndCommitPresent(id<MTLCommandBuffer> commands, id<MTLTexture> source,
                                 __strong id<MTLTexture>& out_capture_tex, PresentSource present_source,
                                 std::uint64_t* out_present_read_event = nullptr);
+    void ShowPaced(id<MTLCommandBuffer> commands, id<CAMetalDrawable> drawable);
     void RecordNativeScanout(int index, NativeScanout& scanout);
     bool PresentRaster(const NativeRasterFrame::Color& color, id<MTLCommandBuffer> commands, PresentSource source);
     bool PresentRasterAsync(const std::shared_ptr<NativeScanout>& scanout,
@@ -17396,6 +17401,31 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
                 const auto upload = PrepareDepthUpload(frame, pass, depth->slices, &*found, {}, bytes);
                 if (!upload || !EncodeDepthUpload(frame, *found, *upload, bytes)) return report_stage_failure();
             }
+            // GT7 can sample a shadow map before it has drawn every layer, for example while it takes a
+            // livery picture. Like a map that was never drawn, those layers are empty. Rejecting the
+            // draw would lose the whole picture.
+            if (found != frame.depths.end() && !active_write && !found->contents.Has(depth->slices) &&
+                !found->borrowed_backing && found->surface.sample_count == 1 && depth->slices.Valid() &&
+                (depth->slices.End() <= found->texture.arrayLength || found->texture != target.depth)) {
+                if (!GrowDepthTexture(frame, *found, depth->slices.End())) return report_stage_failure();
+                DepthUpload empty{};
+                for (auto slice = depth->slices.first; slice < depth->slices.End(); ++slice) {
+                    if (found->contents.Has({slice, 1})) continue;
+                    // GT7 usually fills the whole map first. Use that value when it is the far one.
+                    const auto at = found->surface.address + slice * found->guest_slice_bytes;
+                    const bool far = found->surface.format == MetalGuestTextureFormat::Depth32 &&
+                        IsCoveredByKnownUniformFill(at, found->guest_slice_bytes, std::bit_cast<std::uint32_t>(1.0f));
+                    empty.clears.emplace_back(slice, far ? 1.0 : 0.0);
+                }
+                static std::atomic<std::uint32_t> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::fprintf(stderr, "[armgt-metal] Using %zu empty layers for a partly drawn depth sample "
+                                 "(addr=%#llx %ux%u slices=%u+%u)\n", empty.clears.size(),
+                                 static_cast<unsigned long long>(depth->surface.address), depth->surface.width,
+                                 depth->surface.height, depth->slices.first, depth->slices.count);
+                }
+                if (!EncodeDepthUpload(frame, *found, empty, bytes)) return report_stage_failure();
+            }
             if (found == frame.depths.end() && depth->surface.address && depth->slices.Valid()) {
                 const auto transfer = [&]() -> id<MTLCommandBuffer> {
                     frame.EndActiveRenderPass();
@@ -17427,13 +17457,16 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
                 char detail[320];
                 std::snprintf(detail, sizeof(detail),
                               "Guest shader depth sample requires a separate, earlier Metal depth producer for each slice "
-                              "(found=%d active_write=%d has=%d addr=%#llx %ux%u fmt=%u slices=%u+%u)",
+                              "(found=%d active_write=%d has=%d addr=%#llx %ux%u fmt=%u slices=%u+%u layers=%u samples=%u borrowed=%d)",
                               found != frame.depths.end() ? 1 : 0, active_write ? 1 : 0,
                               (found != frame.depths.end() && found->contents.Has(depth->slices)) ? 1 : 0,
                               static_cast<unsigned long long>(depth->surface.address),
                               depth->surface.width, depth->surface.height,
                               static_cast<unsigned>(depth->surface.format),
-                              depth->slices.first, depth->slices.count);
+                              depth->slices.first, depth->slices.count,
+                              found != frame.depths.end() ? static_cast<unsigned>(found->texture.arrayLength) : 0u,
+                              found != frame.depths.end() ? static_cast<unsigned>(found->surface.sample_count) : 0u,
+                              found != frame.depths.end() && found->borrowed_backing ? 1 : 0);
                 last_error = detail;
                 return false;
             }
@@ -33274,6 +33307,10 @@ bool DirectMetalBackend::VideoOutSubmitFlip(int handle, int buffer_index, std::i
     }
 }
 
+void DirectMetalBackend::SetTakingPhoto(bool taking) {
+    g_taking_photo.store(taking, std::memory_order_relaxed);
+}
+
 Status DirectMetalBackend::QueueVideoOutFlip(const VideoOutFlipPayload& flip) {
     auto lock = impl_->LockGuestAccess();
     if (!impl_->initialized || !impl_->memory_map || !impl_->config.publish_queued_flip_result) {
@@ -33299,6 +33336,9 @@ bool DirectMetalBackend::Impl::PresentNonEopFlipAsync(const VideoOutFlipPayload&
     if (!HasNativeGraphics() || std::holds_alternative<RejectedRasterFrame>(pending_raster)) {
         return false;
     }
+    present_tick = flip.game_tick;
+    const auto clear_tick = std::unique_ptr<std::uint32_t, void (*)(std::uint32_t*)>(
+        &present_tick, [](std::uint32_t* tick) { *tick = 0; });
     const auto index = flip.buffer_index;
     auto* frame = std::get_if<NativeRasterFrame>(&pending_raster);
     const auto* color = frame ? frame->Scanout(slot) : nullptr;
@@ -33671,6 +33711,49 @@ bool DirectMetalBackend::Impl::EncodeTiledScanout(const MetalColorSurface& surfa
     return true;
 }
 
+static bool FramePacingEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("ARMGT_FRAME_PACING");
+        return !env || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+// Shows a finished frame at its time in the game's rhythm. presentDrawable:atTime: would add about
+// two refreshes of input delay, so wait here and present at the last moment instead.
+void DirectMetalBackend::Impl::ShowPaced(id<MTLCommandBuffer> commands, id<CAMetalDrawable> drawable) {
+    static const bool trace = std::getenv("ARMGT_TRACE_FRAME_PACING") != nullptr;
+    if (!show_queue) {
+        show_queue = dispatch_queue_create("armgt.show", dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    }
+    const double at = frame_pacer->Schedule(present_tick, CACurrentMediaTime());
+    const auto pacer = frame_pacer;
+    const auto tick = present_tick;
+    dispatch_queue_t queue = show_queue;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        const double ready = completed.GPUEndTime;
+        pacer->Ready(tick, ready);
+        dispatch_async(queue, ^{
+            if (at > CACurrentMediaTime()) {
+                static const double ticks_per_second = [] {
+                    mach_timebase_info_data_t base;
+                    mach_timebase_info(&base);
+                    return 1e9 * base.denom / base.numer;
+                }();
+                mach_wait_until(static_cast<std::uint64_t>(at * ticks_per_second));
+            }
+            if (trace) {
+                [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                    std::fprintf(stderr, "[armgt-pace] tick=%u at=%.6f ready=%.6f shown=%.6f delay=%.4f\n",
+                                 tick, at, ready, presented.presentedTime, pacer->Delay());
+                }];
+            }
+            [drawable present];
+        });
+    }];
+}
+
 bool DirectMetalBackend::Impl::EncodeAndCommitPresent(id<MTLCommandBuffer> commands,
                                                      id<MTLTexture> source,
                                                      __strong id<MTLTexture>& out_capture_tex,
@@ -33941,7 +34024,12 @@ bool DirectMetalBackend::Impl::EncodeAndCommitPresent(id<MTLCommandBuffer> comma
                         }];
                     }
                 }
-                [commands presentDrawable:drawable];
+                // Frame generation spaces its real and generated frames itself.
+                if (present_tick && FramePacingEnabled() && !config.metalfx_frame_interpolation) {
+                    ShowPaced(commands, drawable);
+                } else {
+                    [commands presentDrawable:drawable];
+                }
             } else if (!capture_tex) {
                 return false;
             }

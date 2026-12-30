@@ -87,6 +87,8 @@ inline uint64_t ps4_pro_memory() { return ps4_pro() ? uint64_t(640) << 20 : 0; }
 uint64_t active_process_time_us();
 uint64_t active_tsc_frequency();
 uint64_t active_read_tsc();
+// Whether GT7 is photographing a car for a menu picture.
+bool taking_garage_photo();
 bool run_guest_callback(Address entry, uint64_t arg0 = 0);
 bool run_guest_callback(Address entry, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t& result);
 // Loads a game module outside the stage, such as Logitech's wheel driver. Returns its ID, or 0.

@@ -16,11 +16,12 @@ struct MetalSampledImageGuard {
     std::array<std::uint32_t, 4> fields{};
     std::uint8_t load_mask = 0xf;
     bool null_only;
+    MetalGuestTextureType type;
     std::uint16_t inline_mask = 0;
     std::uint32_t last_word = 0;
 
     MetalSampledImageGuard(const MetalVerifiedShaderImage& image, bool require_null)
-        : null_only(require_null) {
+        : null_only(require_null), type(image.type) {
         if (image.multi_load) {
             load_mask = image.multi_load->load_mask & 0xf;
             for (unsigned i = 0; i < 8; ++i) {
@@ -45,6 +46,7 @@ struct MetalSampledImageGuard {
         const auto control = (load_mask & 8u) ? flat[fields[3]] : fields[3];
         if (!(control & 0x80000000u)) return true;
         if (!null_only && !HasReservedTextureSelector(control)) return true;
+        if (!null_only && IsUnusableMsaaArray(control, type)) return true;
         std::array<std::uint32_t, 8> words{};
         words[3] = control;
         for (unsigned i = 0; i < 3; ++i) {

@@ -678,6 +678,7 @@ Status RendererBridge::ProcessPacket(const CommandPacket& pkt, RpcMailbox* rpc_r
     case Opcode::VideoOutSubmitFlip: {
         const auto& f = pkt.payload.video_flip;
         ++stats_.flip_calls;
+        if (target_) target_->SetTakingPhoto((pkt.flags & kFlipTakingPhoto) != 0);
         if (target_ && !rpc_reply && !f.is_eop) {
             if (const auto queued = target_->QueueVideoOutFlip(f)) {
                 st = *queued;

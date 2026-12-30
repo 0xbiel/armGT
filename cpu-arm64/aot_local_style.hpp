@@ -180,17 +180,18 @@ public:
             call(base + look.kind->remember, look.full(), Address(parts.data()), Address(parts.data() + parts.size()));
     }
 
-private:
-    void add(const Look& look) {
-        looks_.push_back(look);
-        last_ = std::max(last_, look.number);
-    }
-
+    // The place of a guest file on this Mac.
     std::filesystem::path host(const std::string& guest) const {
         const auto path = std::filesystem::path(guest).lexically_normal().generic_string();
         for (const auto& [prefix, place] : {std::pair{"/APP_CACHE/", "temp0/"}, {"/APP_DATA/", "download0/APP_DATA/"}})
             if (path.starts_with(prefix)) return data_ / (place + path.substr(std::strlen(prefix)));
         return {};
+    }
+
+private:
+    void add(const Look& look) {
+        looks_.push_back(look);
+        last_ = std::max(last_, look.number);
     }
 
     std::filesystem::path data_;

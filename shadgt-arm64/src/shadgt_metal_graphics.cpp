@@ -820,6 +820,17 @@ bool SetStageBindings(MetalVerifiedShaderStage& stage, const Shader::Info& info,
             remember(word3, kImageValidBit);
             continue;
         }
+        if (has_word3 && word3 < info.flattened_ud_buf.size() && !image.writable && image.shader_image_index &&
+            info.images[*image.shader_image_index].is_array && (info.flattened_ud_buf[word3] >> 28) == 15u) {
+            remember(word3, 0xf0000000u); // Empty for this type, whatever the other bits say.
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+                std::fprintf(stderr, "[armgt-metal] Unused array texture %u ignored in shader %#llx at %#llx\n",
+                             *image.shader_image_index, static_cast<unsigned long long>(info.pgm_hash),
+                             static_cast<unsigned long long>(info.pgm_base));
+            }
+            continue;
+        }
         if (has_word3 && word3 < info.flattened_ud_buf.size() && !image.writable &&
             HasInvalidMsaaArrayLevels(info.flattened_ud_buf[word3])) {
             // A legal sample count must trigger a new specialization.

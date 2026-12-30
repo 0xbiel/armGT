@@ -4,6 +4,8 @@
 #include "armgt/metal_graphics_pm4.hpp"
 #include "armgt/metal_shader_selection.hpp"
 
+#include <atomic>
+
 namespace armgt {
 
 // In preview mode an indexed mesh can miss its program on the first use
@@ -56,12 +58,20 @@ inline bool NeedsHdrProducer(const MetalGuestDraw& draw) {
            ((target.info >> 8) & 7u) == number_float;
 }
 
+// Set while GT7 photographs a car for a menu picture.
+inline std::atomic<bool> g_taking_photo{false};
+
 // The game reads some images on the CPU, once: liveries and thumbnails in large linear targets, and
 // the point under the crosshair from a tiny position and normal target. A skipped draw would be saved
 // to disk, or put a decal on the wrong side of the car, and nothing draws it again. It also paints a
 // car's skin just once, when the car loads: the body, then its decals, into large square textures.
+// It photographs a car in four tiles. Each is drawn as a normal frame, but copied into a 4K image and
+// scaled down by plain full-screen quads just once.
 inline bool DrawnOnce(const MetalGuestDraw& draw) {
-    constexpr unsigned linear_aligned = 8, format16x4 = 12, number_float = 7;
+    constexpr unsigned linear_aligned = 8, format16x4 = 12, format8x4 = 10, number_float = 7;
+    constexpr unsigned triangle_strip = 5;
+    if (g_taking_photo.load(std::memory_order_relaxed)) return true;
+    const bool copy = draw.count == 4 && draw.state.primitive == triangle_strip && !(draw.state.depth.control & 4u);
     for (std::size_t slot = 0; slot < kMetalColorTargetCount; ++slot) {
         const auto& target = draw.state.ColorTarget(slot);
         if (!(draw.state.color_target_mask & draw.state.color_export & (0xfu << (slot * 4))) || !target.IsBound()) continue;
@@ -70,6 +80,7 @@ inline bool DrawnOnce(const MetalGuestDraw& draw) {
         // The models fill a tiled image, and a quad copies it to a linear one for the CPU.
         const auto width = target.extent & 0xffffu, height = target.extent >> 16;
         if (width == height && width >= 1024) return true;
+        if (copy && width >= 1920 && height >= 1080 && ((target.info >> 2) & 31u) == format8x4) return true;
         if ((linear || draw.count > 6) && width && height && width <= 32 && height <= 32 &&
             ((target.info >> 2) & 31u) == format16x4 && ((target.info >> 8) & 7u) == number_float) return true;
     }

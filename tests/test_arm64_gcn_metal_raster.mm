@@ -1215,6 +1215,20 @@ void CheckAsyncGeometryTargets() {
     ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
     st.ColorTarget(1).extent = 0x08701000;
     ARMGT_CHECK(!DrawnOnce(draw));
+    // The tiles of a car's photo are copied once, by a quad, into a large color image.
+    st.ColorTarget(1).extent = 0x08700f00;
+    st.ColorTarget(1).info = 10u << 2;
+    draw.count = 4;
+    st.primitive = 5;
+    const auto depth_control = std::exchange(st.depth.control, 0u);
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    st.ColorTarget(1).extent = 0x021c03c0;
+    ARMGT_CHECK(!DrawnOnce(draw));
+    g_taking_photo = true;
+    ARMGT_CHECK(DrawnOnce(draw) && !can_defer());
+    g_taking_photo = false;
+    st.primitive = 4;
+    st.depth.control = depth_control;
     st.ColorTarget(1).attrib = 8;
     st.ColorTarget(1).extent = 0;
     ARMGT_CHECK(!DrawnOnce(draw));
@@ -2767,6 +2781,42 @@ void CheckRasterImageBindings() {
     present(outside, {0, 0, 0, 255});
     present(stale, {0, 0, 0, 255});
     present(color, {255, 0, 0, 255});
+
+    // On Lago Maggiore an unused array slot holds GT7's own command words. Read as a T# they
+    // name a multisampled array with believable levels, which the shader builder cannot express.
+    {
+        auto array_fragment = fragment;
+        const auto sample = std::ranges::find_if(array_fragment, [](std::uint32_t word) {
+            return (word >> 26) == 0x3cu;
+        });
+        ARMGT_CHECK(sample != array_fragment.end());
+        *sample |= 1u << 14; // da
+        WriteGuestGcn(memory, kAlternateFragmentAddress, array_fragment);
+        auto leftover = color;
+        leftover[3] = (leftover[3] & 0x0ff00fffu) | (15u << 28);
+        std::uint64_t built = 0;
+        for (const auto& [format, control] : {std::pair{leftover[1], leftover[3]},
+                                              std::pair{0x32800000u, 0xf0030924u},
+                                              std::pair{0xc0001000u, 0xf0021000u},
+                                              std::pair{leftover[1], 0xf0010492u}}) {
+            leftover[1] = format;
+            leftover[3] = control;
+            auto draw = make_draw(leftover);
+            *std::ranges::find(draw, std::uint32_t(kFragmentAddress >> 8)) =
+                std::uint32_t(kAlternateFragmentAddress >> 8);
+            backend.SubmitGfx(draw.data(), draw.size(), nullptr, 0);
+            if (!backend.VideoOutSubmitFlip(handle, 0, 0, false)) {
+                std::fprintf(stderr, "Leftover array draw failed: %s\n", backend.LastError().c_str());
+                ARMGT_CHECK(false);
+            }
+            CheckCapturedPixels(backend, {0, 0, 0, 255});
+            // Later leftovers must reuse the shader that ignores this slot.
+            const auto compiles = backend.GetTelemetry().spirv_to_msl_compiles;
+            ARMGT_CHECK(!built || compiles == built);
+            built = compiles;
+        }
+        present(color, {255, 0, 0, 255});
+    }
 
     // Sample (-0.5, -0.5) from a white image. Mirroring reaches its center,
     // while ordinary border addressing returns transparent black.
