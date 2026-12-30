@@ -1,5 +1,10 @@
 # armGT releases
 
+## 0.3.25 · Test version
+
+- **Black spots on cars.** GT7 first draws a simplified, invisible shell of each car, so it can skip what the car hides. On M1 Macs, parts of that shell can end up in front of the paint and leave small black spots. armGT now pushes the shell back a little. I could only imitate the spots on an M3 Pro, so this still needs a test on an M1. Needs shadGT.
+- You don’t need to rebuild your stage.
+
 ## 0.3.24 · December 30, 2026
 
 - **Smoother motion.** GT7 moves everything in steps of 1/60 second, but armGT showed each frame the moment it was ready. A frame that moved 17 ms could stay on screen for 37 ms, so races looked uneven even at a good frame rate. Frames now stay on screen for as long as the time they moved. This doesn’t raise the frame rate, and it adds about 10 ms before a frame appears. It’s off when **Frame generation** is on. Needs shadGT.

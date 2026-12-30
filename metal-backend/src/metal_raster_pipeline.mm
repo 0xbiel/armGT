@@ -460,6 +460,24 @@ MetalDepthBiasState ResolveMetalDepthBias(const MetalGraphicsState& state) {
     return {true, constant, slope, state.poly_offset.clamp};
 }
 
+MetalDepthBiasState PushBackMetalCarShell(MetalDepthBiasState bias, std::uint64_t vertex_hash,
+                                          const MetalGraphicsState& state) {
+    constexpr std::uint64_t kCarShellVertexShader = 0xddec0839;
+    // Units of the last place of a reversed float depth: about 0.2 to 0.4% of the distance.
+    // ARMGT_CAR_SHELL_BIAS=N replaces it. 0 turns this off and 10000 shows the spots on any Mac.
+    static const float offset = [] {
+        const char* text = std::getenv("ARMGT_CAR_SHELL_BIAS");
+        return text ? std::strtof(text, nullptr) : -32768.0f;
+    }();
+    // Depth test and write on, comparison GREATER or GREATER_EQUAL (reversed depth).
+    const auto compare = (state.depth.control >> 4) & 7u;
+    if (vertex_hash != kCarShellVertexShader || bias.enabled || offset == 0.0f ||
+        (state.depth.control & 6u) != 6u || (compare != 4 && compare != 6)) {
+        return bias;
+    }
+    return {true, offset, 0.0f, 0.0f};
+}
+
 bool ResolveMetalDepthClamp(const MetalGraphicsState& state) {
     // Matches shadGT vk_pipeline_cache.cpp:2837-2838:
     // depth_clamp_enable = !DB_RENDER_OVERRIDE.disable_viewport_clamp (bit 15)

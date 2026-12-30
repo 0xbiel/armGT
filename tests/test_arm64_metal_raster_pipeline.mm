@@ -3896,6 +3896,23 @@ void CheckMixedArrayComputeAndChunkedBlit(id<MTLDevice> device, id<MTLCommandQue
     std::printf("CheckMixedArrayComputeAndChunkedBlit: PASS (64-layer compute copy + in-place patch + chunked sRGB blit)\n");
 }
 
+// GT7's depth-only car shell must stay behind the paint that is drawn after it.
+static bool TestCarShellStaysBehind() {
+    constexpr std::uint64_t shell = 0xddec0839;
+    armgt::MetalGraphicsState state{};
+    state.depth.control = 0x7007c7;  // depth test and write, GREATER
+    const auto moved = armgt::PushBackMetalCarShell({}, shell, state);
+    const auto other_shader = armgt::PushBackMetalCarShell({}, shell + 1, state);
+    const armgt::MetalDepthBiasState guest{true, 4.0f, 1.0f, 0.0f};
+    const auto own_bias = armgt::PushBackMetalCarShell(guest, shell, state);
+    state.depth.control = 0x7007a7;  // EQUAL needs the exact depth
+    const auto equal = armgt::PushBackMetalCarShell({}, shell, state);
+    state.depth.control = 0x7007c3;  // no depth write
+    const auto read_only = armgt::PushBackMetalCarShell({}, shell, state);
+    return moved.enabled && moved.constant < 0.0f && !other_shader.enabled && own_bias == guest &&
+           !equal.enabled && !read_only.enabled;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--write-fixtures") {
         const std::filesystem::path directory = argv[2];
@@ -3914,6 +3931,10 @@ void main() { storage_out.data[0] = 1u; output_color = vec4(0.0); }
 )glsl");
         WriteFixture(directory / "masked_color.frag", kMaskedColorFragmentSource);
         return 0;
+    }
+    if (!TestCarShellStaysBehind()) {
+        std::fprintf(stderr, "The car shell is not pushed back correctly\n");
+        return 1;
     }
     const bool prepare_only = argc > 1 && std::string_view(argv[1]) == "--prepare-only";
     const int input = prepare_only ? 2 : 1;

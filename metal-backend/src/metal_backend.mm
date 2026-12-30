@@ -14322,7 +14322,8 @@ bool DirectMetalBackend::Impl::EncodeRasterSubmission(
         const auto blend_alpha = std::bit_cast<float>(state.blend_alpha_bits);
         const auto guest_scissor = state.scissor.programmed
             ? std::optional{ResolveMetalGuestScissor(state, raster_bounds)} : std::nullopt;
-        const auto depth_bias = ResolveMetalDepthBias(state);
+        const auto depth_bias = PushBackMetalCarShell(
+            ResolveMetalDepthBias(state), verified.vertex.program.orb_hash.value_or(0), state);
         const bool depth_clamp = ResolveMetalDepthClamp(state);
         if (draw.indirect_args_address && draw.indices && draw.indices->capacity > 0) {
             if (!EnsureComputeCommittedBeforeRaster()) return false;

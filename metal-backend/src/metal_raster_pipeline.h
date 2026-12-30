@@ -140,6 +140,11 @@ struct MetalDepthBiasState {
 };
 MTLScissorRect ResolveMetalGuestScissor(const MetalGraphicsState& state, MTLScissorRect pass_bounds);
 MetalDepthBiasState ResolveMetalDepthBias(const MetalGraphicsState& state);
+// GT7 first draws a simplified shell of each car into the depth buffer to save shading work. On M1 GPUs
+// parts of it can end up in front of the paint and leave black spots. Push it back a little: the real
+// body is drawn afterwards and covers it.
+MetalDepthBiasState PushBackMetalCarShell(MetalDepthBiasState bias, std::uint64_t vertex_hash,
+                                          const MetalGraphicsState& state);
 bool ResolveMetalDepthClamp(const MetalGraphicsState& state);
 id<MTLDepthStencilState> CreateMetalDepthState(id<MTLDevice> device, MetalDepthCompare compare,
                                                bool write, const std::optional<MetalStencilState>& stencil = {});
