@@ -297,12 +297,17 @@ std::optional<MetalGuestShaderBuffer> DecodeMetalGuestShaderBuffer(
             w2 = UINT32_MAX;
             w3 = 0;
         }
-        if ((w3 >> 30) != 0u) return std::nullopt;
+        // An empty buffer has no stride or format to compare. GT7 leaves old data in the slots that a draw
+        // doesn't use, and it changes all the time. Comparing it asked for a new shader on every change.
+        const auto empty = [&]() -> std::optional<MetalGuestShaderBuffer> {
+            if (!source.null_descriptor) return std::nullopt;
+            return MetalGuestShaderBuffer{0, 0, source.stride, source.control_word, source.swizzled, false};
+        };
         const std::uint32_t stride = (w1 >> 16) & kBufferStrideMask;
         const bool swizzled = ((w1 >> 31) & 1u) != 0;
-        if (stride != source.stride || w3 != source.control_word || swizzled != source.swizzled) {
-            return std::nullopt;
-        }
+        if (source.fast_graphics && source.fast_address_mode == MetalVerifiedShaderBuffer::AddressMode::Descriptor &&
+            IsImpossibleGuestBuffer(w0, w1, w2, w3)) return empty();
+        if ((w3 >> 30) != 0u) return std::nullopt;
         std::uint64_t address = (std::uint64_t{w1 & 0xffu} << 32) | w0;
         if (source.fast_address_mode == MetalVerifiedShaderBuffer::AddressMode::ProgramRelative) {
             const std::uint64_t prog_addr = program.Address();
@@ -323,12 +328,13 @@ std::optional<MetalGuestShaderBuffer> DecodeMetalGuestShaderBuffer(
             } else if (!skip_mapping_check || source.null_descriptor) {
                 unmapped = !memory->IsValidMapping(address, 1) && memory->MappedRanges(address, raw_size).empty();
             }
+            if (!open_ended && raw_size > kHugeGuestBuffer) {
+                unmapped |= cached_mapped_area_end(*memory, address, address + raw_size) < address + raw_size;
+            }
         }
-        if (!w2 || !address || unmapped) {
-            if (!source.null_descriptor) return std::nullopt;
-            return MetalGuestShaderBuffer{0, 0, stride, w3, swizzled, false};
-        }
-        if (source.null_descriptor) return std::nullopt;
+        if (!w2 || !address || unmapped) return empty();
+        if (source.null_descriptor || stride != source.stride || w3 != source.control_word ||
+            swizzled != source.swizzled) return std::nullopt;
         std::uint64_t byte_size = raw_size;
         if (open_ended) {
             if (!memory) return std::nullopt;
@@ -386,10 +392,17 @@ std::optional<MetalGuestShaderBuffer> DecodeMetalGuestShaderBuffer(
     return descriptor;
 }
 
+static bool IsEmptyBufferSlot(const MetalVerifiedShaderBuffer& buffer) noexcept {
+    return buffer.null_descriptor && buffer.fast_graphics &&
+           buffer.fast_address_mode == MetalVerifiedShaderBuffer::AddressMode::Descriptor;
+}
+
 bool MatchMetalGuestShaderBuffers(std::span<const MetalVerifiedShaderBuffer> buffers,
                                  const MetalGuestGraphicsProgram& program,
-                                 std::span<const std::uint32_t> words, const GuestMemoryMap& memory) {
+                                 std::span<const std::uint32_t> words, const GuestMemoryMap& memory,
+                                 bool ignore_empty_slots) {
     for (const auto& buffer : buffers) {
+        if (ignore_empty_slots && IsEmptyBufferSlot(buffer)) continue;
         if (buffer.kind == MetalVerifiedShaderBuffer::Kind::Guest &&
             !ResolveBufferDescriptor(buffer, program, words, &memory, false)) return false;
     }
@@ -418,6 +431,15 @@ std::optional<MetalGuestShaderBuffer> ResolveMetalGuestShaderBuffer(
     descriptor->byte_size = extent->byte_size;
     descriptor->open_ended = false;
     return descriptor;
+}
+
+std::optional<MetalGuestShaderBuffer> ResolveBoundMetalGuestShaderBuffer(
+    const MetalVerifiedShaderBuffer& source, const MetalGuestGraphicsProgram& program,
+    std::span<const std::uint32_t> words, const GuestMemoryMap* memory, bool specialization_verified) {
+    if (specialization_verified && IsEmptyBufferSlot(source)) {
+        return MetalGuestShaderBuffer{0, 0, source.stride, source.control_word, source.swizzled, false};
+    }
+    return ResolveMetalGuestShaderBuffer(source, program, words, memory, specialization_verified);
 }
 
 std::atomic<std::uint64_t> g_metal_missing_binding_fallbacks{0};
@@ -1181,7 +1203,7 @@ bool PrepareMetalShaderStageInputsInto(
             specialization_verified && verified.srt && static_cast<bool>(verified.program.matches_specialization);
         std::int16_t& index = indices_ptr[buf_i];
         if (index < 0) {
-            const auto descriptor = ResolveMetalGuestShaderBuffer(*source, program, words, &memory.map,
+            const auto descriptor = ResolveBoundMetalGuestShaderBuffer(*source, program, words, &memory.map,
                                                                   skip_buf_map_check);
             if (!descriptor) {
                 if (!source->resolve && !HasBufferDescriptorWords(words, source->descriptor_dword)) {

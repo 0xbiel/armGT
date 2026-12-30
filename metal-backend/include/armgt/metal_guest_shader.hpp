@@ -44,6 +44,9 @@ struct MetalShaderInputMemory {
     std::uint64_t reuse_write_sequence = 0;
     enum class Queue { Graphics, Compute };
     Queue queue = Queue::Graphics;
+    // Accept a shader built with an empty buffer even if the slot now looks like a real one.
+    // Only for a draw whose own shader is still being built. Never combine it with a reuse epoch.
+    bool ignore_empty_slots = false;
 
     MetalShaderInputMemory(const GuestMemoryMap& memory, MetalShaderInputReader reader = {},
                            std::uint64_t epoch = 0, std::uint64_t write_sequence = 0)
@@ -234,11 +237,33 @@ struct MetalComputeBufferCheck {
     std::span<const std::uint32_t> words, const GuestMemoryMap* memory = nullptr,
     bool skip_mapping_check = false);
 
+// Same, for a draw whose shader is already chosen. If that shader has no buffer in a slot, nothing is bound,
+// whatever GT7 left there. An error here would drop everything that was submitted together with the draw.
+[[nodiscard]] std::optional<MetalGuestShaderBuffer> ResolveBoundMetalGuestShaderBuffer(
+    const MetalVerifiedShaderBuffer& source, const MetalGuestGraphicsProgram& program,
+    std::span<const std::uint32_t> words, const GuestMemoryMap* memory, bool specialization_verified);
+
 // Check specialization guards without computing the final upload extents.
+// GT7 leaves old data in the slots of buffers that a draw doesn't use. A V# with an invalid type or a
+// range outside the 40-bit address space is an empty buffer. The shader compiler and the check before
+// every draw must agree on this, or the draw could never use the shader that was just built for it.
+[[nodiscard]] constexpr bool IsImpossibleGuestBuffer(std::uint32_t w0, std::uint32_t w1, std::uint32_t records,
+                                                     std::uint32_t control) noexcept {
+    constexpr auto limit = std::uint64_t{1} << 40;
+    const auto base = (std::uint64_t{w1 & 0xfffu} << 32) | w0;
+    const std::uint64_t stride = (w1 >> 16) & 0x3fffu;
+    if ((control >> 30) != 0 || base >= limit) return true;
+    return records != UINT32_MAX && (stride ? stride * records : std::uint64_t{records}) > limit - base;
+}
+
+// No real buffer is this big and also runs past the end of the memory that it starts in.
+inline constexpr std::uint64_t kHugeGuestBuffer = std::uint64_t{2} << 30;
+
 [[nodiscard]] bool MatchMetalGuestShaderBuffers(std::span<const MetalVerifiedShaderBuffer> buffers,
                                                 const MetalGuestGraphicsProgram& program,
                                                 std::span<const std::uint32_t> words,
-                                                const GuestMemoryMap& memory);
+                                                const GuestMemoryMap& memory,
+                                                bool ignore_empty_slots = false);
 
 // Returns owned shader code and its OrbShdr hash, or an empty result for an invalid or unmapped binary.
 [[nodiscard]] std::optional<MetalGuestShader> ReadMetalGuestShader(const GuestMemoryMap& memory,

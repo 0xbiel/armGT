@@ -437,9 +437,13 @@ std::optional<MetalGuestShaderBuffer> FetchGuestBuffer(const Shader::BufferResou
     // shadGT has already lowered formatting and swizzled addressing for this V#.
     // The transport supplies raw bytes and specializes on the same descriptor controls.
     const std::uint64_t address = sharp.base_address;
+    if (graphics && resource.post_op == Shader::SharpFetchPostOp::None &&
+        IsImpossibleGuestBuffer(words[0], words[1], words[2], words[3])) return MetalGuestShaderBuffer{};
     if (!sharp.Valid()) return std::nullopt;
+    const bool huge = sharp.num_records != std::numeric_limits<u32>::max() && sharp.GetSize() > kHugeGuestBuffer;
     const bool unmapped = graphics && memory && address && sharp.num_records &&
-        !memory->IsValidMapping(address, 1) && memory->MappedRanges(address, sharp.GetSize()).empty();
+        ((!memory->IsValidMapping(address, 1) && memory->MappedRanges(address, sharp.GetSize()).empty()) ||
+         (huge && memory->MappedAreaEnd(address, address + sharp.GetSize()) < address + sharp.GetSize()));
     if (!sharp.num_records || !address || unmapped) {
         return MetalGuestShaderBuffer{0, 0, static_cast<u32>(sharp.stride), words[3], bool(sharp.swizzle_enable)};
     }
@@ -1399,7 +1403,7 @@ void AttachStageClosures(MetalVerifiedShaderStage& stage, const StageClosureSpec
 
         bool BuffersMatch(const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& program,
                           std::span<const u32> flat) const {
-            return MatchMetalGuestShaderBuffers(buffers, program, flat, memory.map);
+            return MatchMetalGuestShaderBuffers(buffers, program, flat, memory.map, memory.ignore_empty_slots);
         }
 
         bool Match(const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& program,

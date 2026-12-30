@@ -16066,7 +16066,7 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
                 for (const auto& entry : layout.Buffers()) {
                     const auto& source = verified.buffers[entry.source];
                     if (!layout.BufferChanged(source, previous->words, words)) continue;
-                    const auto buffer = ResolveMetalGuestShaderBuffer(source, program, words, memory_map, skip_mapping);
+                    const auto buffer = ResolveBoundMetalGuestShaderBuffer(source, program, words, memory_map, skip_mapping);
                     if (!buffer || (!source.null_descriptor && !fast_resolver.try_buffer(
                             &fast_ctx, entry.binding, buffer->address, buffer->byte_size))) {
                         valid = false;
@@ -16166,7 +16166,7 @@ bool DirectMetalBackend::Impl::SnapshotShaderStageTo(
                                                         reuse_depth ? bind_depth : nullptr, reuse_null)) &&
             std::ranges::all_of(layout.Buffers(), [&](const auto& entry) {
                 const auto& source = verified.buffers[entry.source];
-                const auto buffer = ResolveMetalGuestShaderBuffer(source, program, words, memory_map, skip_mapping);
+                const auto buffer = ResolveBoundMetalGuestShaderBuffer(source, program, words, memory_map, skip_mapping);
                 if (!buffer) return false;
                 if (source.null_descriptor) {
                     if (!null_zero_buffer || buffer->address || buffer->byte_size) return false;

@@ -1669,6 +1669,56 @@ void TestShaderSelection() {
                         result.built == (recover ? 1 : 0) && result.serial_failed == (recover ? 0 : 1));
         }
 
+        // GT7 left something that looks like a real buffer in an unused slot. The draw needs a new shader,
+        // but it is drawn with the finished one for an empty slot until then, instead of being left out.
+        {
+            std::atomic<bool> release{false};
+            std::atomic<bool> leftovers{false};
+            auto empty = from_variants(fixture.memory, patch, error);
+            MetalVerifiedShaderBuffer slot{0, 0, 0, 0, 0, 0};
+            slot.null_descriptor = true;
+            empty->fragment.buffers = {slot};
+            empty->fragment.program.matches_specialization = [&](const MetalShaderInputMemory& memory,
+                                                                 const MetalGuestGraphicsProgram&) {
+                ARMGT_CHECK(!memory.ignore_empty_slots || !memory.reuse_epoch);
+                return !leftovers || memory.ignore_empty_slots;
+            };
+            auto exact = *empty;
+            exact.fragment.buffers.front().null_descriptor = false;
+            exact.fragment.program.matches_specialization = [&](const auto&, const auto&) { return leftovers.load(); };
+            auto slow = background;
+            slow.patch = [&](const GuestMemoryMap&, const MetalGuestDraw&, std::string&) {
+                while (!release) usleep(500);
+                return std::optional{exact};
+            };
+            MetalAsyncProgramCompiler building{1, slow, [](bool) {}};
+            MetalGraphicsProgramCompilers with_building = parallel;
+            with_building.async = &building;
+            MetalGraphicsProgramIndex index;
+            const std::array one{patch};
+            const auto draw = [&](std::vector<MetalVerifiedTessellationPrograms>& cache) {
+                return ResolveMetalGraphicsBatches(fixture.memory, one, raster, cache, with_building, error, nullptr, &index);
+            };
+            std::vector<MetalVerifiedTessellationPrograms> cache{*empty};
+            const auto normal = draw(cache);
+            ARMGT_CHECK(normal && normal->size() == 1 && normal->front().shader_set == 0 && !building.Busy());
+            leftovers = true;
+            for (unsigned i = 0; i < 5; ++i) {
+                const auto meanwhile = draw(cache);
+                ARMGT_CHECK(meanwhile && meanwhile->size() == 1 && meanwhile->front().shader_set == 0);
+                ARMGT_CHECK(building.Busy());
+            }
+            release = true;
+            std::optional<std::vector<MetalGraphicsBatch>> built;
+            for (int spin = 0; spin < 2000 && (!built || cache.size() < 2); ++spin) {
+                built = draw(cache);
+                ARMGT_CHECK(built && built->size() == 1);
+                usleep(1000);
+            }
+            built = draw(cache);
+            ARMGT_CHECK(cache.size() == 2 && built && built->size() == 1 && built->front().shader_set == 1);
+        }
+
         // Retrying the same failed inputs falls back immediately.
         std::vector<MetalVerifiedTessellationPrograms> failing_cache;
         auto failing_background = background;
@@ -3309,6 +3359,71 @@ void TestScalarPointerBuffer() {
     ARMGT_CHECK(smaller && smaller->byte_size == kPage - 0x180);
 }
 
+// GT7 leaves old data in buffer slots that a draw doesn't use (the 3D trophy logo blinked). The shader
+// was built with an empty buffer, so the check before every draw has to see the same words as empty.
+void TestLeftoverBufferWords() {
+    using namespace armgt;
+    ShaderMemory fixture;
+    fixture.Map(0, kBase, 2 * kPage);
+    MetalGuestGraphicsProgram program{};
+    MetalVerifiedShaderBuffer source{0, 0, 0, 0, 0, 0};
+    source.relaxed_bounds = true;
+    source.null_descriptor = true;
+    source.fast_graphics = true;
+    source.fast_single_load_offset = 0;
+    const auto matches = [&](std::array<std::uint32_t, 4> words) {
+        const std::span sources{&source, 1};
+        const auto buffer = ResolveMetalGuestShaderBuffer(source, program, words, &fixture.memory);
+        const bool ok = MatchMetalGuestShaderBuffers(sources, program, words, fixture.memory);
+        ARMGT_CHECK(ok == buffer.has_value());
+        ARMGT_CHECK(!buffer || (!buffer->address && !buffer->byte_size));
+        return ok;
+    };
+    constexpr std::array<std::array<std::uint32_t, 4>, 8> leftovers{{
+        {0x00000000, 0x20027204, 0x800da100, 0x1c400000}, {0x000000f7, 0x20027204, 0x80028000, 0x1c600000},
+        {0x3abd4499, 0x3f800000, 0x3f800000, 0x00000000}, {0xbf800000, 0xbf800000, 0x3b800000, 0x3b800000},
+        {0x438c8213, 0xc39bab15, 0xc38757db, 0x3f800000}, {0xbc8d14e7, 0xbe3df6a7, 0xbf7b848a, 0x00000000},
+        {0x421c24e7, 0x418db4e8, 0xffffffff, 0x00000000}, {0x00000000, 0xffffffff, 0xffffffff, 0x00000102},
+    }};
+    for (const auto& words : leftovers) ARMGT_CHECK(matches(words));
+    // Memory that doesn't exist. The stride and format of an empty buffer don't matter.
+    constexpr std::array<std::array<std::uint32_t, 4>, 4> unmapped{{
+        {7, 6, 2, 3}, {5, 6, 5, 4}, {0x0203a340, 0x00800070, 0, 0x20027204}, {0x5d0a1cac, 0x00240080, 5, 0x20077fac},
+    }};
+    for (const auto& words : unmapped) ARMGT_CHECK(matches(words));
+    source.stride = 16, source.control_word = 0x20077fac, source.swizzled = true;
+    for (const auto& words : unmapped) ARMGT_CHECK(matches(words));
+    for (const auto& words : leftovers) ARMGT_CHECK(matches(words));
+    source.stride = 0, source.control_word = 0, source.swizzled = false;
+    ARMGT_CHECK(matches({0, 0, 0, 0}));
+    ARMGT_CHECK(matches({std::uint32_t(kBase), std::uint32_t(kBase >> 32), 64, 0xc0000000u})); // Invalid type.
+    // Starts in mapped memory, but is far bigger than it.
+    ARMGT_CHECK(matches({std::uint32_t(kBase), std::uint32_t(kBase >> 32), 0xf0000000u, 0}));
+
+    // A draw that waits for its own shader may use this one. Then nothing is bound, whatever the slot holds.
+    const std::array<std::uint32_t, 4> looks_real{std::uint32_t(kBase), std::uint32_t(kBase >> 32) | (8u << 16), 4, 0x2005f22c};
+    ARMGT_CHECK(!matches(looks_real));
+    ARMGT_CHECK(MatchMetalGuestShaderBuffers({&source, 1}, program, looks_real, fixture.memory, true));
+    const auto unbound = ResolveBoundMetalGuestShaderBuffer(source, program, looks_real, &fixture.memory, true);
+    ARMGT_CHECK(!ResolveBoundMetalGuestShaderBuffer(source, program, looks_real, &fixture.memory, false));
+    ARMGT_CHECK(unbound && !unbound->address && !unbound->byte_size);
+
+    // A real buffer still needs a shader of its own, and that one never accepts leftovers.
+    const std::array<std::uint32_t, 4> real{std::uint32_t(kBase), std::uint32_t(kBase >> 32), 64, 0};
+    ARMGT_CHECK(!matches(real));
+    source.null_descriptor = false;
+    const auto live = ResolveMetalGuestShaderBuffer(source, program, real, &fixture.memory);
+    ARMGT_CHECK(live && live->address == kBase && live->byte_size == 64);
+    for (const auto& words : unmapped) {
+        ARMGT_CHECK(!ResolveMetalGuestShaderBuffer(source, program, words, &fixture.memory));
+    }
+    for (const auto& words : leftovers) {
+        ARMGT_CHECK(!ResolveMetalGuestShaderBuffer(source, program, words, &fixture.memory));
+    }
+    ARMGT_CHECK(!ResolveMetalGuestShaderBuffer(source, program,
+        std::array<std::uint32_t, 4>{std::uint32_t(kBase), std::uint32_t(kBase >> 32), 0xf0000000u, 0}, &fixture.memory));
+}
+
 void TestFastSingleLoadBufferAndColorCache() {
     using namespace armgt;
     ShaderMemory fixture;
@@ -4209,6 +4324,7 @@ int main() {
     TestGuestSamplerState();
     TestScalarPointerBuffer();
     TestFastSingleLoadBufferAndColorCache();
+    TestLeftoverBufferWords();
     std::puts("[PASS] test_metal_guest_shader");
     return 0;
 }

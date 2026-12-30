@@ -871,8 +871,8 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
 
     std::vector<MetalGraphicsBatch> batches;
     batches.reserve(std::min<std::size_t>(draws.size(), 64));
-    const auto matches = [&](const MetalGuestGraphicsProgram& guest, const MetalVerifiedShaderProgram& expected,
-                             bool copy_shader = false) {
+    const auto matches_in = [&](const MetalShaderInputMemory& memory, const MetalGuestGraphicsProgram& guest,
+                                const MetalVerifiedShaderProgram& expected, bool copy_shader = false) {
         const auto address = guest.Address();
         if (!address || expected.gcn.empty() || (!copy_shader && expected.spirv.empty()) ||
             guest.Resources1() != expected.resources1 || guest.Resources2() != expected.resources2) {
@@ -899,6 +899,8 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
         g_selection_scan_stats.closures.fetch_add(1, std::memory_order_relaxed);
         return ok;
     };
+    const auto matches = [&](const MetalGuestGraphicsProgram& guest, const MetalVerifiedShaderProgram& expected,
+                             bool copy_shader = false) { return matches_in(memory, guest, expected, copy_shader); };
 
     const auto draw_hint_key = [](const MetalGraphicsState& st, std::uint64_t tag) {
         std::uint64_t h = 1469598103934665603ull ^ (tag * 0x9e3779b97f4a7c15ull);
@@ -1242,6 +1244,45 @@ std::optional<std::vector<MetalGraphicsBatch>> SelectBatches(
                                            stages, "patch");
                 tessellation = cache->tessellation;
                 if (idx) idx->SyncTessellation(tessellation);
+                if (deferred && idx) {
+                    // GT7 leaves old data in the slots of buffers that a draw doesn't use. If it looks like a
+                    // real buffer, the draw needs a new shader. Until that is ready, draw with a finished
+                    // shader that has no buffer there. Without this, the 3D trophy logo blinks.
+                    auto relaxed = memory;
+                    relaxed.reuse_epoch = 0;
+                    relaxed.ignore_empty_slots = true;
+                    const auto matches_empty_slots = [&](const MetalVerifiedTessellationPrograms& profile) {
+                        return std::ranges::any_of(profile.fragment.buffers, &MetalVerifiedShaderBuffer::null_descriptor) &&
+                               (profile.ls_hs_config & ~0xffu) == (state.ls_hs_config & ~0xffu) &&
+                               profile.tess_config == state.tess_config &&
+                               (!profile.matches_context || profile.matches_context(state)) &&
+                               matches(state.Program(Stage::Vs), profile.domain.program) &&
+                               matches(state.Program(Stage::Ls), profile.local.program) &&
+                               matches(state.Program(Stage::Hs), profile.hull.program) &&
+                               matches_in(relaxed, state.Program(Stage::Ps), profile.fragment.program);
+                    };
+                    const auto generation = idx->code_generation;
+                    const auto* ls = get_snapshot(state.Program(Stage::Ls).Address());
+                    const auto* hs = get_snapshot(state.Program(Stage::Hs).Address());
+                    const auto* vs = get_snapshot(state.Program(Stage::Vs).Address());
+                    const auto* ps = get_snapshot(state.Program(Stage::Ps).Address());
+                    if (idx->code_generation == generation && ls && hs && vs && ps) {
+                        const QuadStageKey key{std::array<StageKey, 4>{{
+                            {ls->code_hash, state.Program(Stage::Ls).Resources1(), state.Program(Stage::Ls).Resources2()},
+                            {hs->code_hash, state.Program(Stage::Hs).Resources1(), state.Program(Stage::Hs).Resources2()},
+                            {vs->code_hash, state.Program(Stage::Vs).Resources1(), state.Program(Stage::Vs).Resources2()},
+                            {ps->code_hash, state.Program(Stage::Ps).Resources1(), state.Program(Stage::Ps).Resources2()},
+                        }}};
+                        if (const auto b = idx->tess_buckets.find(key); b != idx->tess_buckets.end()) {
+                            const auto spare = FindProgramInBucket(tessellation, std::span<const std::size_t>{b->second},
+                                                                   matches_empty_slots, true);
+                            if (std::holds_alternative<std::size_t>(spare)) {
+                                selected = spare;
+                                deferred = false;
+                            }
+                        }
+                    }
+                }
             }
         } else if (state.stage_enable == 0) {
             const auto matches_raster = [&](const MetalVerifiedRasterPrograms& profile) {

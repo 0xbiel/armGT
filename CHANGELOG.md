@@ -1,5 +1,11 @@
 # armGT releases
 
+## 0.3.23 · December 30, 2026
+
+- **The 3D trophies after an event no longer blink.** GT7 leaves old data in parts of memory that the trophy doesn’t use. armGT took it for real data and left the trophy out while it prepared yet another shader. It now draws the trophy with a finished shader until the new one is ready. The first time a trophy appears, it can still come up to 2 seconds late. Needs shadGT.
+- **Fewer dropped images.** The same old data could also make armGT leave out everything that was drawn together with an object. Needs shadGT.
+- You don’t need to rebuild your stage.
+
 ## 0.3.22 · December 29, 2026
 
 - **Races work on M1 Macs.** armGT made GT7’s shadow maps in a way that needs an M2 or newer. On an M1, M1 Pro, M1 Max or M1 Ultra that could cause GPU errors, glitches, freezes and crashes when a race started. These Macs now get normal, full shadow maps. A player with an M1 Pro finished several races and license events with it. Needs shadGT.
