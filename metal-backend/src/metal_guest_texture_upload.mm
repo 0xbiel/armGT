@@ -1032,8 +1032,9 @@ id<MTLTexture> MetalSampledTextureCache::Upload(id<MTLDevice> device, const Gues
     if (ticket) *ticket = {};
     const std::size_t max_bytes = max_bytes_;
     const bool depth_snapshot = IsSparseDepthSnapshot(image);
-    // The full 7168x7168 depth layout needs 98 MiB including nonresident pages.
-    const std::size_t max_snapshot = (depth_snapshot ? 128u : 64u) * 1024 * 1024;
+    // The full 7168x7168 depth layout needs 98 MiB including nonresident pages. GT7's rain texture has
+    // 1264 layers of 128x128 (79 MiB). Without a cache entry it was uploaded again for every dispatch.
+    constexpr std::size_t max_snapshot = 128u * 1024 * 1024;
     const auto slot_index = FastSlotFor(image);
     auto& fast_slot = fast_cache_[slot_index];
     const auto reuse = [&](const Entry& entry) {

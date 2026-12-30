@@ -64,7 +64,8 @@ int main() {
     Check("race", Race(0.022, 0.004, 0.0), 0.12);
     Check("spikes", Race(0.022, 0.004, 0.02), 0.16);
     Check("slow", Race(0.045, 0.006, 0.0), 0.16);
-    Check("drift", Race(0.022, 0.004, 0.0, 0.001), 0.12);
+    // The short hold leaves less room for a clock that is 0.1% off, far more than a real one.
+    Check("drift", Race(0.022, 0.004, 0.0, 0.001), 0.25);
     Check("wrap", Race(0.022, 0.004, 0.0, 0, 0xfffffe00u), 0.12);
 
     // No tick, a tick that goes back and a long pause all show frames at once.

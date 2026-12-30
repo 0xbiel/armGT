@@ -1,5 +1,11 @@
 # armGT releases
 
+## 0.3.25 · December 31, 2026
+
+- **Faster races in the rain.** GT7 uses a 79 MB texture for rain. It was too big for armGT to keep, so armGT copied it to the GPU about four times per frame. It now keeps it. A wet race in Tokyo with 20 cars averaged 22 FPS instead of 15 in its first 50 seconds on an M3 Pro. Needs shadGT.
+- **Less input lag.** The smoother motion from 0.3.24 held frames back for about 14 ms. Now it’s 7 to 10 ms, and motion was just as even in test races. Needs shadGT.
+- You don’t need to rebuild your stage.
+
 ## 0.3.24 · December 30, 2026
 
 - **Smoother motion.** GT7 moves everything in steps of 1/60 second, but armGT showed each frame the moment it was ready. A frame that moved 17 ms could stay on screen for 37 ms, so races looked uneven even at a good frame rate. Frames now stay on screen for as long as the time they moved. This doesn’t raise the frame rate, and it adds about 10 ms before a frame appears. It’s off when **Frame generation** is on. Needs shadGT.

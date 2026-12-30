@@ -35,7 +35,7 @@ public:
         // Follow the previous frame by exactly the game's step, and correct the plan bit by bit.
         const double ideal = GameTime(tick) + delay_;
         const double next = last_target_ + step * kTick;
-        const bool jump = !last_target_ || std::abs(ideal - next) > kMaxExtra;
+        const bool jump = !last_target_ || std::abs(ideal - next) > kMaxDrift;
         last_target_ = jump ? ideal : next + std::clamp(ideal - next, -kNudge, kNudge);
         return last_target_ > now && last_target_ < now + kMaxWait ? last_target_ : 0;
     }
@@ -57,14 +57,16 @@ private:
     static constexpr std::size_t kWarmup = 20;
     static constexpr double kMargin = 0.001;
     static constexpr double kNudge = 0.0004;
-    static constexpr double kMaxExtra = 0.025;  // Never hold a typical frame for longer than this.
+    static constexpr double kMaxExtra = 0.008;  // Never hold a typical frame for longer than this.
+    static constexpr double kMaxDrift = 0.025;
     static constexpr double kMaxWait = 0.1;
 
     double GameTime(std::uint32_t tick) const {
         return origin_ + static_cast<std::int32_t>(tick - origin_tick_) * kTick;
     }
 
-    // Long enough for nine of ten recent frames. Grow at once, but only shrink after the delay
+    // Long enough for three of four recent frames. Waiting for nine of ten was hardly smoother in a race,
+    // but it held frames back for 14 ms. Grow at once, but only shrink after the delay
     // has been too long for a while, so one quick stretch doesn't make the next frames late.
     void MoveDelay() {
         auto recent = delays_;
@@ -74,7 +76,7 @@ private:
             std::nth_element(recent.begin(), it, recent.begin() + static_cast<std::ptrdiff_t>(size));
             return *it;
         };
-        const double wanted = std::min(at(90) + kMargin, at(50) + kMaxExtra);
+        const double wanted = std::min(at(75) + kMargin, at(50) + kMaxExtra);
         if (!last_target_ || wanted > delay_ + kSmall) {
             delay_ = wanted;
             shorter_ = 0;
